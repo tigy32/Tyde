@@ -239,6 +239,15 @@ admission and tears down the native process before closing output. A closed
 projection is not a closed backend. Its turn-state transitions precede their
 published idle/cancellation events.
 
+`real_resumed_background_child_reuses_relay` requires
+`ResumableBackgroundSubagents` (Claude). The parent starts one background
+child, waits for it to finish, then resumes that same child with Claude Code's
+`SendMessage`. The resumed run must reactivate the original relay, run its
+second command there, and settle idle on its completion notification; a
+second relay registration fails immediately. After the host closes that relay,
+a third resume must register exactly one fresh relay that runs its command and
+settles idle.
+
 `real_retained_child_relocation_followup` additionally requires
 `RetainedNativeSubagentSessions` (Codex and Grok). It closes downstream relays,
 starts another real turn in the original child, holds a real command on an

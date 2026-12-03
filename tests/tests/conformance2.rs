@@ -11781,6 +11781,141 @@ async fn real_native_wait_excludes_completed_children<B: Backend>(host: &mut Har
 }
 
 conformance2_scenario!(
+    real_resumed_background_child_reuses_relay,
+    [BackendCapability::ResumableBackgroundSubagents]
+);
+
+async fn real_resumed_background_child_reuses_relay<B: Backend>(host: &mut Harness<B>) {
+    let first = unique_payload();
+    let second = unique_payload();
+    let third = unique_payload();
+    let parent_first = unique_payload();
+    let parent_second = unique_payload();
+    let parent_third = unique_payload();
+    let child_task = |payload: &str| {
+        format!(
+            "Run the shell command `printf {payload}` exactly once, then reply exactly {payload}."
+        )
+    };
+    let claude = host.backend() == BackendKind::Claude;
+    let launch = if claude {
+        format!(
+            "Use the Agent tool exactly once with run_in_background true and this prompt: {} \
+             Use no other tool yourself. Wait for its completion notification, then reply \
+             exactly {parent_first}.",
+            child_task(&first)
+        )
+    } else {
+        format!(
+            "Start exactly one native background subagent with this task: {} Use no other \
+             tool yourself. Wait for it to complete, then reply exactly {parent_first}.",
+            child_task(&first)
+        )
+    };
+    let resume = |payload: &str, marker: &str| {
+        if claude {
+            format!(
+                "Use SendMessage exactly once, addressed to the agentId from that background \
+                 agent's launch result, to continue that SAME agent with this message: {} Do \
+                 not start a new agent and use no other tool yourself. Wait for its completion \
+                 notification, then reply exactly {marker}.",
+                child_task(payload)
+            )
+        } else {
+            format!(
+                "Resume that SAME finished background subagent with this task: {} Do not start \
+                 a new subagent and use no other tool yourself. Wait for it to complete, then \
+                 reply exactly {marker}.",
+                child_task(payload)
+            )
+        }
+    };
+    let agent = spawn_agent(host, &launch).await;
+    let launched = collect_native_subagent_turn(host, &agent, &launch, &[&parent_first]).await;
+    assert_final_text_contains(&launched, &parent_first);
+    let [original] = host
+        .observer
+        .completed_children(1)
+        .await
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("completed_children asserts the count"));
+    assert!(
+        original
+            .events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::ToolRequest(request)
+            if matches!(&request.tool_type, ToolRequestType::RunCommand { command, .. }
+                if command.contains(&first)))),
+        "the first background run did not reach its relay"
+    );
+    let resumed_from = original.events.len();
+
+    resume_native_child(
+        host,
+        &agent,
+        &resume(&second, &parent_second),
+        &parent_second,
+    )
+    .await;
+    let resumed = host.observer.resumed_child(1, resumed_from, &second).await;
+    assert_eq!(
+        resumed.id, original.id,
+        "the resumed run changed relay identity"
+    );
+    assert!(
+        resumed.events[resumed_from..]
+            .iter()
+            .any(|event| matches!(event, ChatEvent::TypingStatusChanged(true))),
+        "the resumed run never marked its existing relay active"
+    );
+
+    // A host that closed the finished child must see the next resume again.
+    host.observer.close_child_subscriptions().await;
+    resume_native_child(host, &agent, &resume(&third, &parent_third), &parent_third).await;
+    let reopened = host.observer.resumed_child(2, 0, &third).await;
+    assert_ne!(
+        reopened.id, original.id,
+        "a resume after the host closed the child reused the closed relay"
+    );
+    eprintln!(
+        "Resumed background child: single_relay=true reactivated=true settled_idle=true \
+         closed_relay_reregistered=true"
+    );
+    assert_clean_close(host, &agent).await;
+}
+
+/// Sends a resume prompt and drains the parent until it settles on `marker`,
+/// asserting the parent resumed rather than spawned a new native child.
+async fn resume_native_child<B: Backend>(
+    host: &mut Harness<B>,
+    agent: &Agent,
+    prompt: &str,
+    marker: &str,
+) {
+    send_prompt(host, agent, prompt).await;
+    let mut parent = host.turn(prompt);
+    loop {
+        let event = host.next_chat_unbounded().await;
+        let idle = matches!(event, ChatEvent::TypingStatusChanged(false));
+        parent.events.push(event);
+        if idle
+            && parent
+                .assistant_messages()
+                .last()
+                .is_some_and(|message| message.content.trim() == marker)
+        {
+            break;
+        }
+    }
+    assert!(
+        parent
+            .tool_requests()
+            .all(|request| !matches!(request.tool_type, ToolRequestType::AgentSpawn { .. })),
+        "the resume prompt spawned a new native child instead of resuming"
+    );
+}
+
+conformance2_scenario!(
     real_native_child_hierarchy,
     [
         BackendCapability::Subagents,

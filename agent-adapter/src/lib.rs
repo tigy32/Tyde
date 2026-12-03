@@ -150,6 +150,9 @@ exhaustive_capabilities! {
     NativeSubagentWaitProgress,
     ForegroundSubagents,
     BackgroundSubagents,
+    // A parent can resume a finished background child; the resumed run
+    // continues in that child's existing relay.
+    ResumableBackgroundSubagents,
     // Commands can outlive their launching turn. This does not promise that
     // interrupting a turn preserves them; cancellation scope is separate.
     BackgroundTasks,
@@ -322,6 +325,10 @@ impl BackendCapabilities {
         self.require(
             BackendCapability::BackgroundSubagents,
             BackendCapability::BackgroundTasks,
+        )?;
+        self.require(
+            BackendCapability::ResumableBackgroundSubagents,
+            BackendCapability::BackgroundSubagents,
         )?;
         self.require(
             BackendCapability::CancelsBackgroundTasks,

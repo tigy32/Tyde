@@ -2311,6 +2311,49 @@ impl Observer {
         }
     }
 
+    /// Waits for the newest of exactly `relays` native children to finish a
+    /// run, observed after `resumed_from` of its events, that executed
+    /// `command_fragment`. Any further registration fails immediately.
+    pub async fn resumed_child(
+        &self,
+        relays: usize,
+        resumed_from: usize,
+        command_fragment: &str,
+    ) -> ChildObservation {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let children = self
+                .children
+                .lock()
+                .expect("native child observations")
+                .clone();
+            assert!(
+                children.len() <= relays,
+                "resuming a native child registered {} relays, expected {relays}",
+                children.len()
+            );
+            if children.len() == relays {
+                let child = &children[relays - 1];
+                let resumed = &child.events[resumed_from.min(child.events.len())..];
+                let ran = resumed.iter().any(|event| {
+                    matches!(event, ChatEvent::ToolRequest(request)
+                        if matches!(&request.tool_type, ToolRequestType::RunCommand { command, .. }
+                            if command.contains(command_fragment)))
+                });
+                let idle = resumed.iter().rev().find_map(|event| match event {
+                    ChatEvent::TypingStatusChanged(typing) => Some(!typing),
+                    _ => None,
+                }) == Some(true);
+                if ran && idle {
+                    return child.clone();
+                }
+            }
+            changed.await;
+        }
+    }
+
     pub async fn completed_children(&self, count: usize) -> Vec<ChildObservation> {
         loop {
             let changed = self.changed.notified();

@@ -63,6 +63,8 @@ struct SubAgentStream {
     agent_id: protocol::AgentId,
     agent_name: String,
     name_update_tx: Option<mpsc::UnboundedSender<String>>,
+    /// Host side of the relay; closed once the host tears the child down.
+    relay_events: mpsc::UnboundedSender<ChatEvent>,
     /// Emitter of the PARENT agent, used for the progress updates above.
     parent_emitter: Arc<TurnEmitter>,
     last_progress_emit: std::time::Instant,
@@ -81,6 +83,34 @@ struct SubAgentStream {
     execution_failed: bool,
     pending_terminal: Option<(String, Option<String>)>,
     pending_parent_progress: VecDeque<ToolProgressData>,
+    /// Claude Code's native agent id (`task_id` of its `local_agent` task).
+    /// A `SendMessage` resume reuses it under a new `tool_use_id`.
+    native_task_id: Option<String>,
+}
+
+/// A finished background child whose relay stays open so a later
+/// `SendMessage` resume of the same native agent continues in the same Tyde
+/// agent instead of registering a duplicate.
+struct ParkedSubAgent {
+    /// The child's content frames keep the `parent_tool_use_id` of its
+    /// original spawn on every resumed run, so its stream stays keyed here.
+    route_key: String,
+    inner: Arc<ClaudeInner>,
+    agent_id: protocol::AgentId,
+    agent_name: String,
+    name_update_tx: Option<mpsc::UnboundedSender<String>>,
+    relay_events: mpsc::UnboundedSender<ChatEvent>,
+}
+
+/// Finished background children, keyed by native task id.
+type ParkedSubAgents = HashMap<String, ParkedSubAgent>;
+
+/// Child registration bookkeeping owned by the persistent stdout reader.
+#[derive(Default)]
+struct SubAgentLedger {
+    known: HashSet<String>,
+    pending_spawns: HashMap<String, SubAgentSpawnSpec>,
+    parked: ParkedSubAgents,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -7312,9 +7342,8 @@ async fn read_claude_stdout_persistent(
     let mut native_catalog_failure = None;
     let mut lines = BufReader::new(stdout).lines();
     let mut subagent_streams: HashMap<String, SubAgentStream> = HashMap::new();
-    let mut known_subagent_ids = HashSet::new();
     let mut pending_subagent_prompts: HashMap<u64, PendingSubAgentPrompt> = HashMap::new();
-    let mut pending_subagent_spawns: HashMap<String, SubAgentSpawnSpec> = HashMap::new();
+    let mut ledger = SubAgentLedger::default();
     let mut local_agent_tasks: HashMap<String, String> = HashMap::new();
     // Keyed by task_id; lives at loop scope (not per-turn) because a
     // workflow's task frames keep arriving after its turn completes.
@@ -7690,7 +7719,7 @@ async fn read_claude_stdout_persistent(
         }
         let handled_background_task = inner.handle_background_task_frame(&value, &subagent_streams);
         if handled_background_task {
-            finalize_ready_background_subagents(&mut subagent_streams);
+            finalize_ready_background_subagents(&mut subagent_streams, &mut ledger.parked);
             sync_persistent_background_activity(&inner, &subagent_streams, &workflow_runs).await;
             continue;
         }
@@ -7712,11 +7741,10 @@ async fn read_claude_stdout_persistent(
                 &inner,
                 &mut turn_state,
                 &mut subagent_streams,
-                &known_subagent_ids,
-                &mut pending_subagent_spawns,
+                &mut ledger,
             )
             .await;
-            known_subagent_ids.extend(subagent_streams.keys().cloned());
+            ledger.known.extend(subagent_streams.keys().cloned());
         }
         observe_local_agent_task_usage(
             &inner,
@@ -7728,14 +7756,18 @@ async fn read_claude_stdout_persistent(
             // A background sub-agent completes via `task_notification`, which
             // arrives on the parent stream after the parent's turn `result`.
             // Handle it pre-gate so it lands even with no active turn.
-            finalize_background_subagent_completion(&value, &mut subagent_streams);
+            finalize_background_subagent_completion(
+                &value,
+                &mut subagent_streams,
+                &mut ledger.parked,
+            );
             sync_persistent_background_activity(&inner, &subagent_streams, &workflow_runs).await;
         }
 
         if let Some(parent_id) = extract_parent_tool_use_id(&value) {
             handle_correlated_subagent_event(
                 &mut subagent_streams,
-                &known_subagent_ids,
+                &ledger.known,
                 &inner.emitter,
                 parent_id,
                 &value,
@@ -7850,11 +7882,11 @@ async fn read_claude_stdout_persistent(
             record_subagent_spawn_requests(
                 &value,
                 &mut pending_subagent_prompts,
-                &mut pending_subagent_spawns,
+                &mut ledger.pending_spawns,
             );
-            refine_confirmed_subagent_spawns(&mut subagent_streams, &mut pending_subagent_spawns);
-            finalize_ready_background_subagents(&mut subagent_streams);
-            known_subagent_ids.extend(subagent_streams.keys().cloned());
+            refine_confirmed_subagent_spawns(&mut subagent_streams, &mut ledger.pending_spawns);
+            finalize_ready_background_subagents(&mut subagent_streams, &mut ledger.parked);
+            ledger.known.extend(subagent_streams.keys().cloned());
             sync_persistent_background_activity(&inner, &subagent_streams, &workflow_runs).await;
         }
         {
@@ -7891,8 +7923,8 @@ async fn read_claude_stdout_persistent(
         }
     }
 
-    for (_tool_use_id, stream) in subagent_streams.drain() {
-        finalize_subagent_stream(stream, SubAgentFinalOutcome::default());
+    for (_tool_use_id, mut stream) in subagent_streams.drain() {
+        finalize_subagent_stream(&mut stream, SubAgentFinalOutcome::default());
     }
     inner.set_background_work_active(false);
 
@@ -9147,17 +9179,17 @@ async fn ensure_subagent_stream(
         ?confirmation,
         "Registering provider-confirmed Claude native child stream"
     );
-    let handle = match emitter
-        .on_subagent_spawned(
-            tool_use_id.clone(),
-            name.clone(),
-            description,
-            agent_type,
-            session_id_hint,
-        )
-        .await
+    let relay = match register_subagent_relay(
+        emitter,
+        tool_use_id.clone(),
+        name,
+        description,
+        agent_type,
+        session_id_hint,
+    )
+    .await
     {
-        Ok(handle) => handle,
+        Ok(relay) => relay,
         Err(error) => {
             parent_emitter.backend_error(&format!(
                 "Claude child relay registration failed for tool '{}': {error}",
@@ -9166,6 +9198,34 @@ async fn ensure_subagent_stream(
             return;
         }
     };
+    let stream = open_subagent_stream(
+        relay,
+        tool_use_id.clone(),
+        parent_tool_name,
+        parent_emitter,
+        execution,
+    );
+    streams.insert(tool_use_id, stream);
+}
+
+/// Register a host relay for a child whose content frames route by `route_key`.
+async fn register_subagent_relay(
+    emitter: &dyn SubAgentEmitter,
+    route_key: String,
+    name: String,
+    description: String,
+    agent_type: String,
+    session_id_hint: Option<protocol::SessionId>,
+) -> Result<ParkedSubAgent, String> {
+    let handle = emitter
+        .on_subagent_spawned(
+            route_key.clone(),
+            name.clone(),
+            description,
+            agent_type,
+            session_id_hint,
+        )
+        .await?;
     let (raw_event_tx, raw_event_rx) = mpsc::unbounded_channel();
     spawn_claude_subagent_event_bridge(
         raw_event_rx,
@@ -9173,23 +9233,39 @@ async fn ensure_subagent_stream(
         handle.model_usage_tx.clone(),
         handle.total_usage_tx.clone(),
     );
-
-    // Create a ClaudeInner that routes events to the sub-agent's channel.
-    let sa_inner = ClaudeInner::new(
+    // A ClaudeInner that routes events to the sub-agent's channel.
+    let inner = ClaudeInner::new(
         Arc::new(TurnEmitter::new_for_agent(
             raw_event_tx,
             AgentName(CLAUDE_AGENT_NAME),
         )),
         ClaudeState::default(),
     );
-    let sa_message_id = format!("subagent-{}", tool_use_id);
+    Ok(ParkedSubAgent {
+        route_key,
+        inner,
+        agent_id: handle.agent_id,
+        agent_name: name,
+        name_update_tx: handle.name_update_tx,
+        relay_events: handle.event_tx,
+    })
+}
 
+/// Start a run on a child relay: a fresh spawn, or a resumed parked child.
+fn open_subagent_stream(
+    relay: ParkedSubAgent,
+    tool_use_id: String,
+    parent_tool_name: Option<String>,
+    parent_emitter: &Arc<TurnEmitter>,
+    execution: SubAgentExecution,
+) -> SubAgentStream {
     // Relay agents start active in the host registry, so mirror that state in
     // the child emitter before any streamed output arrives. The terminal
     // typing(false) emitted by `finalize_subagent_stream` must be observable;
     // otherwise TurnEmitter correctly deduplicates it against its default
-    // idle state and the rendered child remains active forever.
-    sa_inner.emit_typing_status(true);
+    // idle state and the rendered child remains active forever. A resumed
+    // child was idle, so this also marks its new run active.
+    relay.inner.emit_typing_status(true);
 
     let mut stream = SubAgentStream {
         summary: ClaudeStdoutSummary::default(),
@@ -9197,9 +9273,8 @@ async fn ensure_subagent_stream(
             awaiting_stream_start: true,
             ..SegmentState::default()
         },
-        message_id: sa_message_id,
-        inner: sa_inner,
-        parent_tool_use_id: tool_use_id.clone(),
+        message_id: format!("subagent-{tool_use_id}"),
+        inner: relay.inner,
         // Prefer the caller-observed block name, then the emitted request
         // (lazy task_started registration may anchor to any agent-control
         // call, e.g. a SendMessage continuation). "Task" is only the seed
@@ -9208,9 +9283,11 @@ async fn ensure_subagent_stream(
         parent_tool_name: parent_tool_name
             .or_else(|| parent_emitter.tool_request_name(&tool_use_id))
             .unwrap_or_else(|| "Task".to_owned()),
-        agent_id: handle.agent_id,
-        agent_name: name,
-        name_update_tx: handle.name_update_tx,
+        parent_tool_use_id: tool_use_id,
+        agent_id: relay.agent_id,
+        agent_name: relay.agent_name,
+        name_update_tx: relay.name_update_tx,
+        relay_events: relay.relay_events,
         parent_emitter: parent_emitter.clone(),
         last_progress_emit: std::time::Instant::now(),
         execution,
@@ -9220,12 +9297,13 @@ async fn ensure_subagent_stream(
         execution_failed: false,
         pending_terminal: None,
         pending_parent_progress: VecDeque::new(),
+        native_task_id: None,
     };
     // Unthrottled spawn update: the Task card learns the sub-agent's id
     // (for its "Open agent" link) as soon as the agent exists.
     queue_subagent_progress(&mut stream, false);
     flush_subagent_progress(&mut stream);
-    streams.insert(tool_use_id, stream);
+    stream
 }
 
 // ============================================================================
@@ -10347,14 +10425,13 @@ async fn confirm_subagent_spawns(
     inner: &Arc<ClaudeInner>,
     turn: &mut PersistentStdoutTurnState,
     streams: &mut HashMap<String, SubAgentStream>,
-    known_subagent_ids: &HashSet<String>,
-    pending_spawns: &mut HashMap<String, SubAgentSpawnSpec>,
+    ledger: &mut SubAgentLedger,
 ) {
     let task_started = value.get("type").and_then(Value::as_str) == Some("system")
         && value.get("subtype").and_then(Value::as_str) == Some("task_started")
         && value.get("task_type").and_then(Value::as_str) == Some("local_agent");
     let correlated_spawn = extract_parent_tool_use_id(value)
-        .filter(|id| pending_spawns.contains_key(*id) && !known_subagent_ids.contains(*id));
+        .filter(|id| ledger.pending_spawns.contains_key(*id) && !ledger.known.contains(*id));
     let native_results = if value.get("type").and_then(Value::as_str) == Some("user")
         && extract_parent_tool_use_id(value).is_none()
     {
@@ -10366,7 +10443,7 @@ async fn confirm_subagent_spawns(
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
             .filter_map(|block| {
                 let id = block.get("tool_use_id").and_then(Value::as_str)?;
-                pending_spawns.contains_key(id).then(|| {
+                ledger.pending_spawns.contains_key(id).then(|| {
                     (
                         id.to_owned(),
                         block.get("is_error").and_then(Value::as_bool) == Some(true),
@@ -10390,19 +10467,11 @@ async fn confirm_subagent_spawns(
         &turn.current_message_id,
     );
     if task_started {
-        detect_subagent_task_system_spawns(
-            value,
-            emitter,
-            &inner.emitter,
-            streams,
-            known_subagent_ids,
-            pending_spawns,
-        )
-        .await;
+        detect_subagent_task_system_spawns(value, emitter, &inner.emitter, streams, ledger).await;
     }
     if let Some(parent_id) = correlated_spawn
         && inner.emitter.has_known_tool_request(parent_id)
-        && let Some(spec) = pending_spawns.remove(parent_id)
+        && let Some(spec) = ledger.pending_spawns.remove(parent_id)
     {
         ensure_subagent_stream(
             emitter,
@@ -10415,14 +10484,14 @@ async fn confirm_subagent_spawns(
     }
     for (id, failed) in native_results {
         if failed {
-            pending_spawns.remove(&id);
+            ledger.pending_spawns.remove(&id);
             tracing::info!(
                 relay_present = streams.contains_key(&id),
                 "Claude native child attempt failed"
             );
-        } else if !known_subagent_ids.contains(&id)
+        } else if !ledger.known.contains(&id)
             && inner.emitter.has_known_tool_request(&id)
-            && let Some(spec) = pending_spawns.remove(&id)
+            && let Some(spec) = ledger.pending_spawns.remove(&id)
         {
             ensure_subagent_stream(
                 emitter,
@@ -10441,9 +10510,13 @@ async fn detect_subagent_task_system_spawns(
     emitter: &dyn SubAgentEmitter,
     parent_emitter: &Arc<TurnEmitter>,
     streams: &mut HashMap<String, SubAgentStream>,
-    known_subagent_ids: &HashSet<String>,
-    pending_spawns: &mut HashMap<String, SubAgentSpawnSpec>,
+    ledger: &mut SubAgentLedger,
 ) {
+    let SubAgentLedger {
+        known: known_subagent_ids,
+        pending_spawns,
+        parked,
+    } = ledger;
     if value.get("type").and_then(Value::as_str) != Some("system") {
         return;
     }
@@ -10477,6 +10550,57 @@ async fn detect_subagent_task_system_spawns(
         tracing::warn!("Claude native start arrived after its confirmed child stream closed");
         return;
     }
+    let native_task_id = system.task_id.as_deref().and_then(normalize_nonempty);
+    if task_stream_mut(streams, &tool_use_id).is_none()
+        && let Some(mut relay) = native_task_id
+            .as_deref()
+            .and_then(|task_id| parked.remove(task_id))
+    {
+        // A `SendMessage` resume of a finished native agent: same task id,
+        // new anchoring tool call. Continue in the agent's existing relay,
+        // or register it again if the host closed that relay meanwhile.
+        pending_spawns.remove(&tool_use_id);
+        if relay.relay_events.is_closed() {
+            tracing::info!("Re-registering resumed Claude native child after its relay closed");
+            let description = system
+                .prompt
+                .as_deref()
+                .or(system.description.as_deref())
+                .and_then(normalize_nonempty)
+                .unwrap_or_else(|| relay.agent_name.clone());
+            relay = match register_subagent_relay(
+                emitter,
+                relay.route_key,
+                relay.agent_name,
+                description,
+                task_type,
+                None,
+            )
+            .await
+            {
+                Ok(relay) => relay,
+                Err(error) => {
+                    parent_emitter.backend_error(&format!(
+                        "Claude child relay registration failed for resumed tool '{tool_use_id}': {error}"
+                    ));
+                    return;
+                }
+            };
+        } else {
+            tracing::info!("Resuming Claude native child in its existing relay");
+        }
+        let route_key = relay.route_key.clone();
+        let mut stream = open_subagent_stream(
+            relay,
+            tool_use_id,
+            None,
+            parent_emitter,
+            SubAgentExecution::Background,
+        );
+        stream.native_task_id = native_task_id;
+        streams.insert(route_key, stream);
+        return;
+    }
 
     let task_name = system.description.as_deref().and_then(normalize_nonempty);
     let prompt = system.prompt.as_deref().and_then(normalize_nonempty);
@@ -10506,6 +10630,9 @@ async fn detect_subagent_task_system_spawns(
         SubAgentSpawnConfirmation::NativeTaskStarted,
     )
     .await;
+    if let Some(stream) = streams.get_mut(&tool_use_id) {
+        stream.native_task_id = native_task_id;
+    }
 }
 
 /// Captured Claude Code local-agent lifecycle:
@@ -10557,7 +10684,7 @@ fn observe_local_agent_task_usage(
         .map(str::to_owned);
     if let Some(tool_use_id) = tool_use_id
         && let Some(total_tokens) = system.usage.and_then(|usage| usage.total_tokens)
-        && let Some(stream) = streams.get_mut(&tool_use_id)
+        && let Some(stream) = task_stream_mut(streams, &tool_use_id)
         && stream
             .reported_total_tokens
             .is_none_or(|reported| total_tokens > reported)
@@ -10821,7 +10948,7 @@ async fn detect_subagent_completions(value: &Value, streams: &mut HashMap<String
             } else {
                 final_outcome.take().unwrap_or_default()
             };
-            finalize_subagent_stream(stream, outcome);
+            finalize_subagent_stream(&mut stream, outcome);
         }
     }
 }
@@ -10830,7 +10957,7 @@ async fn detect_subagent_completions(value: &Value, streams: &mut HashMap<String
 /// `outcome` carries the final assistant text/usage the CLI reports outside
 /// the correlated stream (see `SubAgentFinalOutcome`); callers with no such
 /// data (process exit) pass `SubAgentFinalOutcome::default()`.
-fn finalize_subagent_stream(mut stream: SubAgentStream, outcome: SubAgentFinalOutcome) {
+fn finalize_subagent_stream(stream: &mut SubAgentStream, outcome: SubAgentFinalOutcome) {
     flush_pending_tool_uses_with_fallback(&mut stream.summary, &mut stream.segment);
     if let Some(text) = outcome
         .text
@@ -10904,11 +11031,12 @@ fn finalize_subagent_stream(mut stream: SubAgentStream, outcome: SubAgentFinalOu
     // Child liveness is owned by the child stream, not by the parent Task
     // card's completed progress snapshot. Without an explicit idle marker the
     // relay agent can remain Active after its final StreamEnd (or forever when
-    // the notification has no renderable text/usage).
-    stream.inner.emitter.typing_status_changed(false);
+    // the notification has no renderable text/usage). Through the inner so a
+    // resumed run of this child can mark the relay active again.
+    stream.inner.emit_typing_status(false);
     // Unthrottled final update with the closing stats.
-    queue_subagent_progress(&mut stream, true);
-    flush_subagent_progress(&mut stream);
+    queue_subagent_progress(stream, true);
+    flush_subagent_progress(stream);
 }
 
 fn close_current_subagent_phase(
@@ -10950,6 +11078,7 @@ fn subagent_terminal_usage(
 fn finalize_background_subagent_completion(
     value: &Value,
     streams: &mut HashMap<String, SubAgentStream>,
+    parked: &mut ParkedSubAgents,
 ) {
     if value.get("type").and_then(Value::as_str) != Some("system") {
         return;
@@ -10964,8 +11093,7 @@ fn finalize_background_subagent_completion(
     else {
         return;
     };
-    if let Some(stream) = streams
-        .get_mut(tool_use_id)
+    if let Some(stream) = task_stream_mut(streams, tool_use_id)
         .filter(|stream| stream.execution != SubAgentExecution::Foreground)
     {
         let status = value
@@ -10982,11 +11110,37 @@ fn finalize_background_subagent_completion(
             .flatten()
             .map(str::to_owned);
         stream.pending_terminal = Some((status.to_string(), text));
+        // Only background runs report completion through task_notification.
+        // A run anchored to a non-spawn call (a `SendMessage` resume) never
+        // learns its execution from a spawn block, so the notification
+        // settles it.
+        stream.execution = SubAgentExecution::Background;
+        if let Some(task_id) = value
+            .get("task_id")
+            .and_then(Value::as_str)
+            .and_then(normalize_nonempty)
+        {
+            stream.native_task_id = Some(task_id);
+        }
     }
-    finalize_ready_background_subagents(streams);
+    finalize_ready_background_subagents(streams, parked);
 }
 
-fn finalize_ready_background_subagents(streams: &mut HashMap<String, SubAgentStream>) {
+/// The run a `task_*` frame's `tool_use_id` anchors. A resumed run is keyed
+/// by its original route but anchored to the resuming call.
+fn task_stream_mut<'a>(
+    streams: &'a mut HashMap<String, SubAgentStream>,
+    tool_use_id: &str,
+) -> Option<&'a mut SubAgentStream> {
+    streams
+        .values_mut()
+        .find(|stream| stream.parent_tool_use_id == tool_use_id)
+}
+
+fn finalize_ready_background_subagents(
+    streams: &mut HashMap<String, SubAgentStream>,
+    parked: &mut ParkedSubAgents,
+) {
     let ready = streams
         .iter()
         .filter(|(_, stream)| {
@@ -11006,7 +11160,20 @@ fn finalize_ready_background_subagents(streams: &mut HashMap<String, SubAgentStr
         let parent_emitter = stream.parent_emitter.clone();
         let parent_tool_use_id = stream.parent_tool_use_id.clone();
         let parent_tool_name = stream.parent_tool_name.clone();
-        finalize_subagent_stream(stream, SubAgentFinalOutcome { text, usage: None });
+        finalize_subagent_stream(&mut stream, SubAgentFinalOutcome { text, usage: None });
+        if let Some(task_id) = stream.native_task_id.take() {
+            parked.insert(
+                task_id,
+                ParkedSubAgent {
+                    route_key: id,
+                    inner: stream.inner,
+                    agent_id: stream.agent_id,
+                    agent_name: stream.agent_name,
+                    name_update_tx: stream.name_update_tx,
+                    relay_events: stream.relay_events,
+                },
+            );
+        }
         if succeeded {
             let _ = emit_tool_completion_for_known_request(
                 &parent_emitter,
@@ -16799,6 +16966,7 @@ impl Backend for ClaudeBackend {
             tyde_agent_adapter::BackendCapability::ExcludeAgentDelegation,
             tyde_agent_adapter::BackendCapability::ForegroundSubagents,
             tyde_agent_adapter::BackendCapability::BackgroundSubagents,
+            tyde_agent_adapter::BackendCapability::ResumableBackgroundSubagents,
             tyde_agent_adapter::BackendCapability::BackgroundTasks,
             tyde_agent_adapter::BackendCapability::InterruptPreservesBackgroundTasks,
             tyde_agent_adapter::BackendCapability::CancelsBackgroundTasks,
