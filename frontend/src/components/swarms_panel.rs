@@ -46,29 +46,6 @@ fn constraints_in_project(
         == Some(&filter.project_id)
 }
 
-/// The number of rows the Swarms panel shows when filtered to `filter`.
-pub(crate) fn project_swarm_count(state: &AppState, filter: &ActiveProjectRef) -> usize {
-    state.projects.with(|projects| {
-        let swarms = state.swarms.with(|map| {
-            map.get(&filter.host_id).map_or(0, |swarms| {
-                swarms
-                    .values()
-                    .filter(|swarm| constraints_in_project(projects, &swarm.constraints, filter))
-                    .count()
-            })
-        });
-        let drafts = state.swarm_drafts.with(|map| {
-            map.get(&filter.host_id).map_or(0, |drafts| {
-                drafts
-                    .values()
-                    .filter(|draft| constraints_in_project(projects, &draft.constraints, filter))
-                    .count()
-            })
-        });
-        swarms + drafts
-    })
-}
-
 #[component]
 pub fn SwarmsPanel() -> impl IntoView {
     let state = expect_context::<AppState>();

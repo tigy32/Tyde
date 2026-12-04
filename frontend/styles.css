@@ -18385,21 +18385,19 @@ button.swarm-card-member:hover { background: var(--surface-hover); }
 /* Project page */
 .pp-page { flex: 1; min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; font-variant-numeric: tabular-nums; }
 .pp-ic { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.pp-head { height: 48px; flex: none; padding: 0 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--border-primary); }
+.pp-head { height: 48px; flex: none; padding: 0 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--border-primary); container-type: inline-size; }
 .pp-title { margin: 0; min-width: 0; font-size: 16px; line-height: 24px; font-weight: 500; color: var(--text-bright); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pp-title-input { flex: 1; min-width: 0; max-width: 480px; height: 32px; padding: 0 8px; font: inherit; font-size: 16px; font-weight: 500; color: var(--text-bright); background: var(--surface-1); border: 0; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--border-secondary); outline: none; }
 .pp-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .pp-btn { height: 32px; padding: 0 12px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 6px; font: inherit; font-weight: 500; cursor: pointer; }
-.pp-btn-icon { width: 32px; padding: 0; color: var(--text-secondary); background: var(--surface-1); box-shadow: inset 0 0 0 1px var(--border-primary); }
-.pp-btn-icon:hover { color: var(--text-primary); background: var(--surface-2); }
 .pp-btn:disabled { opacity: .5; cursor: default; }
 .pp-btn-plain { color: var(--text-primary); background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--border-secondary); }
 .pp-btn-plain:hover:not(:disabled) { box-shadow: inset 0 0 0 1px var(--text-tertiary); }
 .pp-btn-primary { color: var(--text-on-accent); background: var(--accent-primary); }
 .pp-btn-primary:hover { background: var(--accent-hover); }
-.pp-body { flex: 1; min-height: 0; display: flex; }
-.pp-board { flex: 1; min-width: 0; padding: 16px; overflow: auto; }
-.pp-lanes { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(240px, calc((100% - 48px) / 4)); column-gap: 16px; align-items: stretch; min-height: 100%; }
+@container (max-width: 420px) { .pp-settings-label { display: none; } }
+.pp-board { flex: 1; min-width: 0; min-height: 0; padding: 16px; overflow: auto; }
+.pp-lanes { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(240px, calc((100% + 16px) / var(--pp-visible-lanes) - 16px)); column-gap: 16px; align-items: stretch; min-height: 100%; }
 .pp-lane { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin: -4px; padding: 4px; border-radius: 6px; }
 .pp-lane-drop { background: var(--surface-1); box-shadow: inset 0 0 0 1px var(--border-secondary); }
 .pp-lane-head { height: 24px; display: flex; align-items: center; gap: 6px; }
@@ -18433,26 +18431,27 @@ button.swarm-card-member:hover { background: var(--surface-hover); }
 .pp-state-await { color: var(--warning); font-weight: 500; }
 .pp-state-fail { color: var(--error); font-weight: 500; }
 .pp-branch { font-family: inherit; font-size: 12px; line-height: 16px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pp-details { width: 288px; flex: none; min-height: 0; display: flex; flex-direction: column; gap: 16px; padding: 8px 12px 16px; background: var(--surface-1); border-left: 1px solid var(--border-primary); }
-.pp-details-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; margin: 0 -8px; padding: 0 8px; }
-.pp-details-foot { flex: none; }
-.pp-kv { width: 100%; height: 28px; display: flex; align-items: center; gap: 8px; padding: 0; border: 0; font: inherit; font-weight: 500; color: var(--text-bright); background: none; cursor: pointer; }
-.pp-kv:hover .pp-kv-value { color: var(--text-primary); }
-.pp-kv-value { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--text-secondary); white-space: nowrap; }
-.pp-sec-head { height: 28px; display: flex; align-items: center; gap: 6px; font-weight: 500; color: var(--text-bright); }
-.pp-sec-add { margin-left: auto; width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 4px; color: var(--text-secondary); background: none; cursor: pointer; }
-.pp-sec-add:hover { color: var(--text-primary); background: var(--surface-2); }
-.pp-list { display: flex; flex-direction: column; padding-left: 12px; }
-.pp-row { height: 28px; display: flex; align-items: center; gap: 4px; min-width: 0; margin: 0 -8px; padding: 0 8px; border-radius: 4px; }
+.pp-settings-menu { animation: none; min-width: 208px; max-height: calc(100dvh - 16px); overflow-y: auto; }
+.pp-settings-menu > * { flex-shrink: 0; }
+.pp-settings-menu .pp-menu-item { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 8px; line-height: 1.25; }
+.pp-menu-item:focus-visible, .pp-btn:focus-visible, .pp-row-act:focus-visible { outline: 1px solid var(--accent-primary); outline-offset: -1px; }
+.pp-dialog.pp-inventory { width: 480px; max-width: calc(100% - 24px); max-height: calc(100% - 24px); margin: auto; padding: 12px; border: 0; color: var(--text-primary); }
+.pp-dialog.pp-inventory:not([open]) { display: none; }
+.pp-inventory::backdrop { background: rgba(0, 0, 0, .62); }
+.pp-inventory-head, .pp-inventory-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px; }
+.pp-inventory-head h2 { margin: 0; font-size: 16px; font-weight: 500; }
+.pp-inventory-actions { justify-content: flex-end; padding-top: 12px; }
+.pp-inventory-empty { padding: 8px; color: var(--text-secondary); }
+.pp-list { display: flex; flex-direction: column; overflow-y: auto; margin-top: 8px; }
+.pp-row { min-height: 32px; display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 8px; border-radius: 4px; }
 .pp-row-main { flex: 1; min-width: 64px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pp-branch-primary { font: inherit; }
 .pp-row-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; line-height: 16px; color: var(--text-secondary); white-space: nowrap; }
 .pp-dirty { color: var(--text-primary); }
-.pp-row-act { display: none; width: 20px; height: 20px; flex: none; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 4px; color: var(--text-secondary); background: none; cursor: pointer; }
+.pp-row-act { display: flex; width: 24px; height: 24px; flex: none; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 4px; color: var(--text-secondary); background: none; cursor: pointer; }
 .pp-row-act:hover { color: var(--text-primary); background: var(--surface-3); }
 .pp-row:hover, .pp-row:focus-within { background: var(--surface-2); }
-.pp-row:hover .pp-row-act, .pp-row:focus-within .pp-row-act { display: flex; }
-.pp-row-swap:hover .pp-row-meta, .pp-row-swap:focus-within .pp-row-meta { display: none; }
+.pp-row-act:disabled { opacity: .5; cursor: default; }
 .pp-scrim { position: fixed; inset: 0; z-index: 1100; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(0, 0, 0, .62); }
 .pp-dialog { width: 640px; max-width: 100%; max-height: 100%; display: flex; flex-direction: column; padding: 16px; border-radius: 8px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border-primary), 0 8px 32px rgba(0, 0, 0, .5); outline: none; }
 .pp-dialog-title { flex: none; margin-bottom: 12px; font-size: 16px; font-weight: 500; color: var(--text-bright); }

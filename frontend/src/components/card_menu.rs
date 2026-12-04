@@ -51,6 +51,8 @@ pub(crate) fn CardContextMenu(
     menu: CardMenuPosition,
     #[prop(into)] label: String,
     anchor: NodeRef<leptos::html::Div>,
+    #[prop(optional)] end_anchor: Option<NodeRef<leptos::html::Button>>,
+    #[prop(optional)] panel_class: &'static str,
     children: ChildrenFn,
 ) -> impl IntoView {
     let menu_ref = NodeRef::<leptos::html::Div>::new();
@@ -81,11 +83,13 @@ pub(crate) fn CardContextMenu(
         const MARGIN: f64 = 8.0;
         let rect = element.get_bounding_client_rect();
         let (x, y) = requested;
-        let left = if x + rect.width() + MARGIN > view_width {
-            (view_width - rect.width() - MARGIN).max(MARGIN)
-        } else {
-            x
-        };
+        let left = end_anchor
+            .and_then(|button| button.get())
+            .map_or(x, |button| {
+                button.get_bounding_client_rect().right() - rect.width()
+            })
+            .min(view_width - rect.width() - MARGIN)
+            .max(MARGIN);
         let top = if y + rect.height() + MARGIN > view_height {
             (view_height - rect.height() - MARGIN).max(MARGIN)
         } else {
@@ -115,7 +119,9 @@ pub(crate) fn CardContextMenu(
 
     let close = move || {
         menu.set(None);
-        if let Some(card) = anchor.get_untracked() {
+        if let Some(button) = end_anchor.and_then(|button| button.get_untracked()) {
+            let _ = button.focus();
+        } else if let Some(card) = anchor.get_untracked() {
             let _ = card.focus();
         }
     };
@@ -142,7 +148,7 @@ pub(crate) fn CardContextMenu(
                 }
             />
             <div
-                class="context-menu sidebar-card-menu"
+                class=format!("context-menu sidebar-card-menu {panel_class}")
                 role="menu"
                 aria-label=label.clone()
                 tabindex="-1"

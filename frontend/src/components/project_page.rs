@@ -29,10 +29,7 @@ use crate::components::project_rail::{
     WorkbenchCreateModal, WorkbenchCreatePrompt, failed_workbench_removal, request_delete_project,
     request_remove_workbench,
 };
-use crate::components::review_view::{open_comments_for_project, pick_workspace_draft};
-use crate::components::settings_panel::steering_in_project;
-use crate::components::swarms_panel::project_swarm_count;
-use crate::components::workflows_panel::effective_summaries;
+use crate::components::review_view::open_comments_for_project;
 use crate::sidebar_layout::SidebarTab;
 use crate::state::{
     ActiveProjectRef, AppState, BoardLanesSave, ProjectInfo, TabContent, root_display_name,
@@ -51,6 +48,19 @@ const CLOSE: &str = r#"<path d="m4.5 4.5 7 7M11.5 4.5l-7 7"/>"#;
 const OPEN: &str = r#"<path d="M6 3.5H3.5v9h9V10M9 3.5h3.5V7M12.5 3.5 7.5 8.5"/>"#;
 const GRIP: &str =
     r#"<path d="M6 3.5h.01M10 3.5h.01M6 8h.01M10 8h.01M6 12.5h.01M10 12.5h.01" stroke-width="2"/>"#;
+
+const SETTINGS: &str = r#"<path d="m6.5 2-.4 1.5-1 .6-1.5-.4-1.2 2.1 1.1 1.1v1.2L2.4 9.2l1.2 2.1 1.5-.4 1 .6.4 1.5h2.4l.4-1.5 1-.6 1.5.4L13 9.2l-1.1-1.1V6.9L13 5.8l-1.2-2.1-1.5.4-1-.6L8.9 2z" transform="translate(.3 .5)"/><circle cx="8" cy="8" r="1.7"/>"#;
+const REVIEWS: &str = r#"<path d="M2.5 3.5h11v8H7l-3 2.5v-2.5H2.5z"/>"#;
+const WORKBENCHES: &str = r#"<path d="m2 5.5 6-3 6 3-6 3zM2 8.5l6 3 6-3m-12 3 6 3 6-3"/>"#;
+const ROOTS: &str = r#"<path d="M2 4h5l1.5 1.5H14v7H2z"/>"#;
+const STEERING: &str =
+    r#"<circle cx="8" cy="8" r="5.5"/><path d="m10.5 5.5-1.4 3.6-3.6 1.4 1.4-3.6z"/>"#;
+const SKILLS: &str = r#"<path d="m8.8 2-5 7h3.6l-.2 5 5-7H8.6z"/>"#;
+const WORKFLOWS: &str = r#"<rect x="6.5" y="2.5" width="3" height="3" rx=".5"/><rect x="2.5" y="10.5" width="3" height="3" rx=".5"/><rect x="10.5" y="10.5" width="3" height="3" rx=".5"/><path d="M8 5.5v2.5m-4 2.5V8h8v2.5"/>"#;
+const SWARMS: &str = r#"<circle cx="6" cy="5" r="2"/><path d="M2 13v-1a4 4 0 0 1 8 0v1m1-10a2 2 0 0 1 0 4m1 2a3 3 0 0 1 2 3v1"/>"#;
+const RENAME: &str = r#"<path d="m3 10.5 7.5-7.5 2.5 2.5L5.5 13H3zm6-6 2.5 2.5"/>"#;
+const DELETE: &str =
+    r#"<path d="M2.5 4.5h11m-9.5 0 .6 9h6.8l.6-9M6 4.5v-2h4v2m-3.5 2.5v4m3-4v4"/>"#;
 
 fn glyph(paths: &'static str) -> impl IntoView {
     view! { <svg class="pp-ic" viewBox="0 0 16 16" aria-hidden="true" inner_html=paths></svg> }
@@ -1144,16 +1154,77 @@ fn LanesModal(board: BoardView, on_close: Callback<()>) -> impl IntoView {
 }
 
 #[component]
-fn KvRow(
-    #[prop(into)] label: String,
-    #[prop(into)] value: Signal<String>,
+fn ProjectMenuItem(
+    label: &'static str,
+    icon: &'static str,
     on_open: Callback<()>,
+    #[prop(optional, into)] disabled: Signal<bool>,
+    #[prop(optional)] title: Option<Signal<&'static str>>,
 ) -> impl IntoView {
     view! {
-        <button class="pp-kv" on:click=move |_| on_open.run(())>
-            <span>{label}</span>
-            <span class="pp-kv-value">{move || value.get()}</span>
+        <button
+            type="button"
+            class="context-menu-item pp-menu-item"
+            role="menuitem"
+            disabled=move || disabled.get()
+            title=move || title.map(|title| title.get())
+            on:click=move |_| on_open.run(())
+        >
+            {glyph(icon)}
+            {label}
         </button>
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProjectInventory {
+    Roots,
+    Workbenches,
+}
+
+impl ProjectInventory {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Roots => "Repository roots",
+            Self::Workbenches => "Workbenches",
+        }
+    }
+}
+
+#[component]
+fn ProjectInventoryDialog(
+    inventory: ProjectInventory,
+    on_close: Callback<()>,
+    dialog: NodeRef<leptos::html::Dialog>,
+    children: ChildrenFn,
+) -> impl IntoView {
+    Effect::new(move |_| {
+        if let Some(element) = dialog.get()
+            && let Err(error) = element.show_modal()
+        {
+            report_user_error(format!("Could not open {}: {error:?}", inventory.title()));
+            on_close.run(());
+        }
+    });
+    view! {
+        <dialog
+            class="pp-dialog pp-inventory"
+            aria-label=inventory.title()
+            node_ref=dialog
+            on:close=move |_| on_close.run(())
+        >
+            <div class="pp-inventory-head">
+                <h2>{inventory.title()}</h2>
+                <button
+                    type="button"
+                    class="pp-row-act"
+                    aria-label="Close"
+                    autofocus
+                    on:click=move |_| on_close.run(())
+                >{glyph(CLOSE)}</button>
+            </div>
+            {children()}
+        </dialog>
     }
 }
 
@@ -1177,6 +1248,7 @@ fn RootRow(
     project: ActiveProjectRef,
     root: ProjectRootPath,
     can_remove: Signal<bool>,
+    on_leave: Callback<()>,
 ) -> impl IntoView {
     let state = expect_context::<AppState>();
     let meta = {
@@ -1196,6 +1268,7 @@ fn RootRow(
     let on_remove = {
         let root = root.clone();
         move |_| {
+            on_leave.run(());
             confirm_and_remove_root(
                 state.clone(),
                 project.host_id.clone(),
@@ -1205,7 +1278,7 @@ fn RootRow(
         }
     };
     view! {
-        <div class="pp-row" class:pp-row-swap=move || can_remove.get()>
+        <div class="pp-row">
             <span class="pp-row-main" title=root.0.clone()>{name}</span>
             {move || meta.get().map(|(text, dirty)| view! {
                 <span class="pp-row-meta">
@@ -1223,7 +1296,7 @@ fn RootRow(
 }
 
 #[component]
-fn WorkbenchRow(host_id: String, workbench_id: ProjectId) -> impl IntoView {
+fn WorkbenchRow(host_id: String, workbench_id: ProjectId, on_leave: Callback<()>) -> impl IntoView {
     let state = expect_context::<AppState>();
     let branch = {
         let projects = state.projects;
@@ -1260,13 +1333,17 @@ fn WorkbenchRow(host_id: String, workbench_id: ProjectId) -> impl IntoView {
             host_id: host_id.clone(),
             project_id: workbench_id.clone(),
         };
-        move |_| state.switch_active_project(Some(project.clone()))
+        move |_| {
+            on_leave.run(());
+            state.switch_active_project(Some(project.clone()));
+        }
     };
     let on_remove = move |_| {
+        on_leave.run(());
         request_remove_workbench(state.clone(), host_id.clone(), workbench_id.clone());
     };
     view! {
-        <div class="pp-row pp-row-swap">
+        <div class="pp-row">
             <span class="pp-row-main pp-branch-primary" title=move || branch.get()>{move || branch.get()}</span>
             <Show when=move || !has_agents.get()>
                 <span class="pp-row-meta">"No agents"</span>
@@ -1378,59 +1455,6 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
         }
     });
 
-    let review_count = {
-        let review_summaries = state.review_summaries;
-        Signal::derive(move || {
-            let open = target.with_value(|target| {
-                review_summaries.with(|map| {
-                    map.get(&target.project_id)
-                        .and_then(|summaries| pick_workspace_draft(summaries))
-                        .map_or(0, |draft| {
-                            draft.user_comment_count + draft.pending_suggestion_count
-                        })
-                })
-            });
-            format!("{open} open")
-        })
-    };
-    let steering_count = {
-        let steering = state.steering;
-        Signal::derive(move || {
-            let steering_project = board_project.get();
-            target
-                .with_value(|target| {
-                    steering.with(|map| {
-                        map.get(&target.host_id).map_or(0, |items| {
-                            items
-                                .values()
-                                .filter(|item| steering_in_project(item, &steering_project))
-                                .count()
-                        })
-                    })
-                })
-                .to_string()
-        })
-    };
-    let workflow_count = {
-        let workflow_summaries = state.workflow_summaries;
-        Signal::derive(move || {
-            target
-                .with_value(|target| {
-                    workflow_summaries.with(|map| {
-                        map.get(&target.host_id).map_or(0, |summaries| {
-                            effective_summaries(summaries, Some(&target.project_id)).len()
-                        })
-                    })
-                })
-                .to_string()
-        })
-    };
-    let swarm_count = Signal::derive(move || {
-        state_sv
-            .with_value(|state| target.with_value(|target| project_swarm_count(state, target)))
-            .to_string()
-    });
-
     let roots = Memo::new(move |_| {
         project
             .get()
@@ -1479,6 +1503,26 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
 
     let menu: CardMenuPosition = RwSignal::new(None);
     let menu_anchor = NodeRef::<leptos::html::Div>::new();
+    let settings_button = NodeRef::<leptos::html::Button>::new();
+    let close_menu = move || {
+        menu.set(None);
+        if let Some(button) = settings_button.get_untracked() {
+            let _ = button.focus();
+        }
+    };
+    let inventory = RwSignal::new(None::<ProjectInventory>);
+    let inventory_dialog = NodeRef::<leptos::html::Dialog>::new();
+    let close_inventory = Callback::new(move |()| {
+        if let Some(dialog) = inventory_dialog.get_untracked()
+            && dialog.open()
+        {
+            dialog.close();
+        }
+        inventory.set(None);
+        if let Some(button) = settings_button.get_untracked() {
+            let _ = button.focus();
+        }
+    });
     let renaming = RwSignal::new(false);
     let rename_input = NodeRef::<leptos::html::Input>::new();
     Effect::new(move |_| {
@@ -1526,6 +1570,7 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
 
     let workbench_prompt = RwSignal::new(None::<WorkbenchCreatePrompt>);
     let on_new_workbench = move |_| {
+        close_inventory.run(());
         target.with_value(|target| {
             workbench_prompt.set(Some(WorkbenchCreatePrompt {
                 host_id: target.host_id.clone(),
@@ -1535,19 +1580,22 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
         });
     };
     let on_add_root = move |_| {
+        close_inventory.run(());
         state_sv.with_value(|state| {
             target.with_value(|target| open_add_root_browser_for(state, target.clone()))
         });
     };
 
     let open_review = Callback::new(move |_| {
+        close_menu();
         state_sv.with_value(|state| {
             target.with_value(|target| {
                 open_comments_for_project(state, &target.host_id, &target.project_id)
             })
         });
     });
-    let open_steering = Callback::new(move |_| {
+    let open_settings_tab = move |tab| {
+        close_menu();
         let (state, mut target) = (state_sv.get_value(), target.get_value());
         target.project_id = board_project.get_untracked();
         spawn_local(async move {
@@ -1556,15 +1604,19 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
                 report_user_error(format!("Could not switch host: {error}"));
                 return;
             }
-            state.steering_project_filter.set(Some(target));
-            state.settings_tab_request.set(Some("Steering"));
+            if tab == "Steering" {
+                state.steering_project_filter.set(Some(target));
+            }
+            state.settings_tab_request.set(Some(tab));
             state.settings_open.set(true);
         });
-    });
+    };
     let open_workflows = Callback::new(move |_| {
+        close_menu();
         state_sv.with_value(|state| state.activate_sidebar_tab(SidebarTab::Workflows));
     });
     let open_swarms = Callback::new(move |_| {
+        close_menu();
         state_sv.with_value(|state| {
             state.swarm_project_filter.set(Some(target.get_value()));
             state.activate_sidebar_tab(SidebarTab::Swarms);
@@ -1601,42 +1653,52 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
                     >
                         "Lanes"
                     </button>
-                    <div node_ref=menu_anchor>
-                        <button
-                            class="pp-btn pp-btn-icon"
-                            aria-label="Project menu"
-                            on:click=move |ev| open_card_menu_below(menu, &ev)
-                        >
-                            {glyph(MORE)}
-                        </button>
-                    </div>
                     <button class="pp-btn pp-btn-primary" on:click=new_agent>
                         {glyph(PLUS)}
                         "New agent"
                     </button>
+                    <div node_ref=menu_anchor>
+                        <button
+                            class="pp-btn pp-btn-plain"
+                            node_ref=settings_button
+                            aria-label="Project settings"
+                            aria-haspopup="menu"
+                            aria-expanded=move || if menu.with(Option::is_some) { "true" } else { "false" }
+                            on:click=move |ev| open_card_menu_below(menu, &ev)
+                        >
+                            {glyph(SETTINGS)}
+                            <span class="pp-settings-label">"Project settings"</span>
+                        </button>
+                    </div>
                 </div>
             </header>
-            <CardContextMenu menu=menu label="Project actions" anchor=menu_anchor>
-                <button
-                    type="button"
-                    class="context-menu-item"
-                    role="menuitem"
-                    disabled=move || busy.get()
-                    on:click=move |_| {
-                        menu.set(None);
-                        renaming.set(true);
-                    }
-                >
-                    "Rename"
-                </button>
-                <button
-                    type="button"
-                    class="context-menu-item"
-                    role="menuitem"
-                    disabled=move || has_workbenches.get() || busy.get()
-                    title=move || if has_workbenches.get() { "Remove its workbenches first" } else { "" }
-                    on:click=move |_| {
-                        menu.set(None);
+            <CardContextMenu menu=menu label="Project settings" anchor=menu_anchor end_anchor=settings_button panel_class="pp-settings-menu">
+                <ProjectMenuItem label="Reviews" icon=REVIEWS on_open=open_review />
+                <ProjectMenuItem label="Workbenches" icon=WORKBENCHES on_open=Callback::new(move |()| {
+                    close_menu();
+                    inventory.set(Some(ProjectInventory::Workbenches));
+                }) />
+                <ProjectMenuItem label="Repository roots" icon=ROOTS on_open=Callback::new(move |()| {
+                    close_menu();
+                    inventory.set(Some(ProjectInventory::Roots));
+                }) />
+                <div class="context-menu-separator" role="separator"></div>
+                <ProjectMenuItem label="Steering" icon=STEERING on_open=Callback::new(move |()| open_settings_tab("Steering")) />
+                <ProjectMenuItem label="Skills" icon=SKILLS on_open=Callback::new(move |()| open_settings_tab("Skills")) />
+                <ProjectMenuItem label="Workflows" icon=WORKFLOWS on_open=open_workflows />
+                <ProjectMenuItem label="Swarms" icon=SWARMS on_open=open_swarms />
+                <div class="context-menu-separator" role="separator"></div>
+                <ProjectMenuItem label="Rename project" icon=RENAME disabled=busy on_open=Callback::new(move |()| {
+                    close_menu();
+                    renaming.set(true);
+                }) />
+                <ProjectMenuItem
+                    label="Delete project"
+                    icon=DELETE
+                    disabled=Signal::derive(move || has_workbenches.get() || busy.get())
+                    title=Signal::derive(move || if has_workbenches.get() { "Remove its workbenches first" } else { "" })
+                    on_open=Callback::new(move |()| {
+                        close_menu();
                         target.with_value(|target| {
                             request_delete_project(
                                 state_sv.get_value(),
@@ -1644,82 +1706,63 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
                                 target.project_id.clone(),
                             )
                         });
-                    }
-                >
-                    "Delete Project"
-                </button>
+                    })
+                />
             </CardContextMenu>
-            <div class="pp-body">
-                <div class="pp-board" on:dragover=move |_| board.set_drop_target(None)>
-                    <div class="pp-lanes">
-                        <For
-                            each=move || lane_ids.get()
-                            key=|id| id.clone()
-                            let:lane_id
-                        >
-                            <LaneColumn board=board lane_id=lane_id />
-                        </For>
-                    </div>
+            <div class="pp-board" on:dragover=move |_| board.set_drop_target(None)>
+                <div class="pp-lanes" style=move || lane_ids.with(|ids| format!("--pp-visible-lanes: {}", ids.len().clamp(1, 4)))>
+                    <For each=move || lane_ids.get() key=|id| id.clone() let:lane_id>
+                        <LaneColumn board=board lane_id=lane_id />
+                    </For>
                 </div>
-                <aside class="pp-details">
-                    <KvRow label="Review" value=review_count on_open=open_review />
-                    <div class="pp-details-scroll">
-                        <section>
-                            <div class="pp-sec-head">
-                                "Roots"
-                                <span class="pp-count">{move || roots.with(Vec::len)}</span>
-                                <Show when=move || can_manage_roots.get()>
-                                    <button class="pp-sec-add" aria-label="Add root" title="Add root" on:click=on_add_root>
-                                        {glyph(PLUS)}
-                                    </button>
-                                </Show>
-                            </div>
+            </div>
+            {move || inventory.get().map(|inventory| view! {
+                <ProjectInventoryDialog inventory=inventory on_close=close_inventory dialog=inventory_dialog>
+                    {match inventory {
+                        ProjectInventory::Roots => view! {
                             <div class="pp-list">
-                                <For
-                                    each=move || roots.get()
-                                    key=|root| root.0.clone()
-                                    let:root
-                                >
+                                <For each=move || roots.get() key=|root| root.clone() let:root>
                                     <RootRow
                                         project=target.get_value()
                                         root=root
                                         can_remove=Signal::derive(move || can_manage_roots.get() && roots.with(|roots| roots.len() > 1))
+                                        on_leave=close_inventory
                                     />
                                 </For>
+                                <Show when=move || roots.with(Vec::is_empty)>
+                                    <div class="pp-inventory-empty">"No repository roots"</div>
+                                </Show>
                             </div>
-                        </section>
-                        <section>
-                            <div class="pp-sec-head">
-                                "Workbenches"
-                                <span class="pp-count">{move || workbenches.with(Vec::len)}</span>
-                                <button
-                                    class="pp-sec-add"
-                                    aria-label="New workbench"
-                                    title="New workbench"
-                                    disabled=move || busy.get()
-                                    on:click=on_new_workbench
-                                >
-                                    {glyph(PLUS)}
+                            <Show when=move || can_manage_roots.get()>
+                                <div class="pp-inventory-actions">
+                                    <button type="button" class="pp-btn pp-btn-plain" on:click=on_add_root>
+                                        {glyph(PLUS)} "Add root"
+                                    </button>
+                                </div>
+                            </Show>
+                        }.into_any(),
+                        ProjectInventory::Workbenches => view! {
+                            <div class="pp-list">
+                                <For each=move || workbenches.get() key=|id| id.clone() let:workbench_id>
+                                    <WorkbenchRow
+                                        host_id=target.with_value(|target| target.host_id.clone())
+                                        workbench_id=workbench_id
+                                        on_leave=close_inventory
+                                    />
+                                </For>
+                                <Show when=move || workbenches.with(Vec::is_empty)>
+                                    <div class="pp-inventory-empty">"No workbenches"</div>
+                                </Show>
+                            </div>
+                            <div class="pp-inventory-actions">
+                                <button type="button" class="pp-btn pp-btn-plain" disabled=move || busy.get() on:click=on_new_workbench>
+                                    {glyph(PLUS)} "New workbench"
                                 </button>
                             </div>
-                            <div class="pp-list">
-                                <For
-                                    each=move || workbenches.get()
-                                    key=|id| id.clone()
-                                    let:workbench_id
-                                >
-                                    <WorkbenchRow host_id=target.with_value(|target| target.host_id.clone()) workbench_id=workbench_id />
-                                </For>
-                            </div>
-                        </section>
-                    </div>
-                    <div class="pp-details-foot">
-                        <KvRow label="Steering" value=steering_count on_open=open_steering />
-                        <KvRow label="Workflows" value=workflow_count on_open=open_workflows />
-                        <KvRow label="Swarms" value=swarm_count on_open=open_swarms />
-                    </div>
-                </aside>
-            </div>
+                        }.into_any(),
+                    }}
+                </ProjectInventoryDialog>
+            })}
             <Show when=move || lanes_open.get()>
                 <LanesModal board=board on_close=close_lanes />
             </Show>
@@ -1766,7 +1809,7 @@ mod wasm_tests {
         let container = document.create_element("div").unwrap();
         document.body().unwrap().append_child(&container).unwrap();
         container
-            .set_attribute("style", "display:flex;width:1200px;height:680px;")
+            .set_attribute("style", "display:flex;position:fixed;inset:0 auto auto 0;width:min(1200px, 100vw);height:680px;")
             .unwrap();
         container.dyn_into::<HtmlElement>().unwrap()
     }
@@ -1956,7 +1999,7 @@ mod wasm_tests {
     }
 
     fn row_with(container: &HtmlElement, label: &str) -> Element {
-        elements(container, "aside button, aside section > div > div")
+        elements(container, "dialog[open] .pp-list > div")
             .into_iter()
             .find(|row| text(row).starts_with(label))
             .unwrap_or_else(|| panic!("no details row starts with {label}"))
@@ -2194,6 +2237,44 @@ mod wasm_tests {
         elements(container, "[role='menuitem']")
     }
 
+    async fn open_project_settings(container: &HtmlElement) -> Element {
+        let settings = container
+            .query_selector("button[aria-label='Project settings']")
+            .unwrap()
+            .unwrap();
+        click(&settings);
+        next_tick().await;
+        settings
+    }
+
+    async fn choose_project_setting(container: &HtmlElement, label: &str) {
+        open_project_settings(container).await;
+        click(
+            &menu_items(container)
+                .into_iter()
+                .find(|item| text(item) == label)
+                .unwrap_or_else(|| panic!("Project settings has no {label} action")),
+        );
+        next_tick().await;
+    }
+
+    fn inventory_dialog(container: &HtmlElement) -> Element {
+        container
+            .query_selector("dialog[open]")
+            .unwrap()
+            .expect("inventory is open")
+    }
+
+    async fn close_inventory(container: &HtmlElement) {
+        click(
+            &inventory_dialog(container)
+                .query_selector("button[aria-label='Close']")
+                .unwrap()
+                .unwrap(),
+        );
+        next_tick().await;
+    }
+
     fn set_field(field: &Element, value: &str) {
         match field.dyn_ref::<web_sys::HtmlInputElement>() {
             Some(input) => input.set_value(value),
@@ -2248,13 +2329,7 @@ mod wasm_tests {
             view! { <ProjectPage host_id=HOST.to_owned() project_id=ProjectId("wb-busy".to_owned()) /> }
         });
         next_tick().await;
-        let steering_row = row_with(&container, "Steering");
-        assert_eq!(
-            text(&steering_row).trim_start_matches("Steering").trim(),
-            "1",
-            "a workbench inherits its parent project's steering"
-        );
-        click(&steering_row);
+        choose_project_setting(&container, "Steering").await;
         settled_commands(&state).await;
         assert_eq!(
             state
@@ -2267,7 +2342,7 @@ mod wasm_tests {
     }
 
     #[wasm_bindgen_test]
-    async fn page_projects_board_and_details_and_routes_clicks() {
+    async fn page_projects_board_and_on_demand_tools_and_routes_clicks() {
         install_frame_capture();
         reset_user_notice_for_tests();
         let container = make_container();
@@ -2287,7 +2362,7 @@ mod wasm_tests {
         let mounted = state.clone();
         let _surfaces = mount_to(surfaces.clone(), move || {
             provide_context(mounted.clone());
-            view! { <SteeringTab /> <SwarmsPanel /> }
+            view! { <SteeringTab /> <SwarmsPanel /> <crate::notices::ProjectDialogs /> }
         });
         next_tick().await;
 
@@ -2422,12 +2497,34 @@ mod wasm_tests {
             lane_tops.windows(2).all(|pair| pair[0] == pair[1]),
             "every lane starts on the same line: {lane_tops:?}"
         );
-        let board_height = container
-            .query_selector("aside")
+        let page = container
+            .query_selector(".pp-page")
             .unwrap()
             .unwrap()
-            .get_bounding_client_rect()
-            .height();
+            .get_bounding_client_rect();
+        let header = container
+            .query_selector("header")
+            .unwrap()
+            .unwrap()
+            .get_bounding_client_rect();
+        let board_height = page.bottom() - header.bottom();
+        let last_lane = lane(&container, "Done").get_bounding_client_rect();
+        let board_rect = container
+            .query_selector(".pp-board")
+            .unwrap()
+            .unwrap()
+            .get_bounding_client_rect();
+        assert_eq!(
+            board_rect.right(),
+            page.right(),
+            "the board uses the full project width"
+        );
+        if page.width() >= 784.0 {
+            assert!(
+                (page.right() - last_lane.right() - 12.0).abs() < 1.0,
+                "the lanes fill the board when they fit"
+            );
+        }
         assert!(
             lane(&container, "Done").get_bounding_client_rect().height() > board_height - 96.0,
             "a short lane is still a full-height drop target"
@@ -2466,66 +2563,162 @@ mod wasm_tests {
             "a nested card renders inside its parent"
         );
 
-        assert_eq!(text(&row_with(&container, "Review")), "Review0 open");
-        let aside = container.query_selector("aside").unwrap().unwrap();
-        let aside_text = text(&aside);
-        let positions: Vec<usize> = [
-            "Review",
-            "Roots2",
-            "Workbenches2",
-            "Steering1",
-            "Workflows0",
-            "Swarms2",
-        ]
-        .iter()
-        .map(|label| {
-            aside_text
-                .find(label)
-                .unwrap_or_else(|| panic!("details show {label}: {aside_text}"))
-        })
-        .collect();
         assert!(
-            positions.windows(2).all(|pair| pair[0] < pair[1]),
-            "details order: {aside_text}"
+            !text(&container).contains("feat/empty"),
+            "unused workbenches are not on the board"
+        );
+        assert!(
+            !text(&container).contains("3 changed"),
+            "repository status is not on the board"
+        );
+        let settings = open_project_settings(&container).await;
+        assert_eq!(
+            menu_items(&container).iter().map(text).collect::<Vec<_>>(),
+            [
+                "Reviews",
+                "Workbenches",
+                "Repository roots",
+                "Steering",
+                "Skills",
+                "Workflows",
+                "Swarms",
+                "Rename project",
+                "Delete project"
+            ]
+        );
+        let menu = container
+            .query_selector("[role='menu'][aria-label='Project settings']")
+            .unwrap()
+            .unwrap();
+        let menu_rect = menu.get_bounding_client_rect();
+        let settings_rect = settings.get_bounding_client_rect();
+        assert!(
+            (menu_rect.right() - settings_rect.right()).abs() < 1.0,
+            "the menu aligns to its trigger"
+        );
+        assert!(
+            (menu_rect.top() - settings_rect.bottom()).abs() < 1.0,
+            "the menu opens under its trigger"
+        );
+        assert_eq!(
+            lane(&container, "Done").get_bounding_client_rect().right(),
+            last_lane.right(),
+            "the menu overlays the board without moving a lane"
+        );
+        key(&menu, "Escape");
+        next_tick().await;
+        assert!(menu_items(&container).is_empty());
+        let focused = web_sys::window()
+            .unwrap()
+            .document()
+            .unwrap()
+            .active_element()
+            .unwrap();
+        assert!(
+            settings.is_same_node(Some(&focused)),
+            "Escape returns focus to Project settings"
         );
 
-        let dirty = row_with(&container, "tyde");
-        assert_eq!(text(&dirty), "tydemain · 3 changed");
+        choose_project_setting(&container, "Repository roots").await;
+        assert_eq!(
+            inventory_dialog(&container)
+                .get_attribute("aria-label")
+                .as_deref(),
+            Some("Repository roots")
+        );
+        assert_eq!(text(&row_with(&container, "tyde")), "tydemain · 3 changed");
         assert_eq!(text(&row_with(&container, "docs")), "docsmain · clean");
-        assert_eq!(text(&row_with(&container, "feat/busy")), "feat/busy");
-        let empty = row_with(&container, "feat/empty");
-        assert_eq!(text(&empty), "feat/emptyNo agents");
+        close_inventory(&container).await;
 
-        for row in [&dirty, &empty] {
-            let row_rect = row.get_bounding_client_rect();
-            let meta = elements(&container, "aside span")
-                .into_iter()
-                .filter(|span| {
-                    row.contains(Some(span)) && span.get_bounding_client_rect().width() > 0.0
-                })
-                .last()
-                .unwrap();
-            let gap = row_rect.right() - meta.get_bounding_client_rect().right();
-            assert!(
-                (gap - 8.0).abs() < 0.5,
-                "metadata is right-aligned, gap {gap}"
-            );
-        }
-        let actions = elements(&container, "aside button[aria-label='Remove workbench']");
+        choose_project_setting(&container, "Workbenches").await;
+        let dialog = inventory_dialog(&container);
+        assert_eq!(
+            dialog.get_attribute("aria-label").as_deref(),
+            Some("Workbenches")
+        );
+        assert_eq!(text(&row_with(&container, "feat/busy")), "feat/busy");
+        assert_eq!(
+            text(&row_with(&container, "feat/empty")),
+            "feat/emptyNo agents"
+        );
+        let actions = elements(
+            &container,
+            "dialog[open] button[aria-label='Remove workbench']",
+        );
         assert_eq!(actions.len(), 2);
         assert!(
             actions
                 .iter()
-                .all(|action| action.get_bounding_client_rect().width() == 0.0),
-            "row actions stay hidden until hover"
+                .all(|action| action.get_bounding_client_rect().width() > 0.0),
+            "workbench actions can be reached without hovering"
         );
+        close_inventory(&container).await;
+        assert!(container.query_selector("dialog[open]").unwrap().is_none());
+        assert!(!text(&container).contains("feat/empty"));
 
-        let swarms = row_with(&container, "Swarms").get_bounding_client_rect();
-        let aside_rect = aside.get_bounding_client_rect();
-        assert!(
-            (aside_rect.bottom() - 16.0 - swarms.bottom()).abs() < 0.5,
-            "Swarms is pinned to the bottom of the details column"
+        host.send(
+            FrameKind::ProjectOperation,
+            &protocol::ProjectOperationPayload {
+                host_id: protocol::HostFilterId(HOST.to_owned()),
+                stream: StreamPath("/project-operation/remove-workbench".to_owned()),
+                mutation: protocol::ProjectMutation::RemoveWorkbench(
+                    protocol::WorkbenchRemovePayload {
+                        id: ProjectId("wb-empty".to_owned()),
+                        force: false,
+                    },
+                ),
+                state: protocol::ProjectOperationState::Failed {
+                    code: protocol::CommandErrorCode::Conflict,
+                    message: "This workbench contains uncommitted changes".to_owned(),
+                    cleanup_may_be_partial: false,
+                },
+            },
+        )
+        .await;
+        choose_project_setting(&container, "Workbenches").await;
+        click(
+            &row_with(&container, "feat/empty")
+                .query_selector("button[aria-label='Remove workbench']")
+                .unwrap()
+                .unwrap(),
         );
+        next_tick().await;
+        assert!(
+            container.query_selector("dialog[open]").unwrap().is_none(),
+            "the inventory must release the top layer for removal recovery"
+        );
+        let recovery = surfaces
+            .query_selector("[role='alertdialog']")
+            .unwrap()
+            .unwrap();
+        assert!(text(&recovery).contains("This workbench contains uncommitted changes"));
+        let cancel = elements(&surfaces, "[role='alertdialog'] button")
+            .into_iter()
+            .find(|button| text(button) == "Cancel")
+            .unwrap();
+        let rect = cancel.get_bounding_client_rect();
+        let hit = web_sys::window()
+            .unwrap()
+            .document()
+            .unwrap()
+            .element_from_point(
+                (rect.x() + rect.width() / 2.0) as f32,
+                (rect.y() + rect.height() / 2.0) as f32,
+            );
+        assert!(
+            cancel.is_same_node(hit.as_ref().map(|element| element.as_ref())),
+            "the recovery action is not behind another dialog"
+        );
+        click(&cancel);
+        next_tick().await;
+
+        choose_project_setting(&container, "Skills").await;
+        assert_eq!(state.settings_tab_request.get_untracked(), Some("Skills"));
+        assert!(
+            state.settings_open.get_untracked(),
+            "Skills opens the host's settings"
+        );
+        state.settings_open.set(false);
 
         click(&card_el(&container, "Older card"));
         next_tick().await;
@@ -2905,20 +3098,14 @@ mod wasm_tests {
             "lanes render in server order"
         );
 
-        click(&row_with(&container, "Steering"));
-        next_tick().await;
+        choose_project_setting(&container, "Steering").await;
         assert_eq!(state.settings_tab_request.get_untracked(), Some("Steering"));
         assert!(state.settings_open.get_untracked());
-        let steering_row = row_with(&container, "Steering");
-        assert_eq!(
-            text(&steering_row).trim_start_matches("Steering").trim(),
-            "1"
-        );
         let surface_text = text(&surfaces);
         assert!(surface_text.contains("Project rule"));
         assert!(
             !surface_text.contains("Host rule"),
-            "Steering shows only what the page counted"
+            "Steering shows only this project’s rules"
         );
         click(
             &elements(&surfaces, "button")
@@ -2937,16 +3124,13 @@ mod wasm_tests {
             "steering scopes are top-level projects; workbenches inherit them"
         );
 
-        click(&row_with(&container, "Swarms"));
-        next_tick().await;
-        let swarms_row = row_with(&container, "Swarms");
-        assert_eq!(text(&swarms_row).trim_start_matches("Swarms").trim(), "2");
+        choose_project_setting(&container, "Swarms").await;
         let surface_text = text(&surfaces);
         assert!(surface_text.contains("Page crew"));
         assert!(surface_text.contains("Workbench crew"));
         assert!(
             !surface_text.contains("Other crew"),
-            "Swarms shows only what the page counted"
+            "Swarms shows only this project and its workbenches"
         );
         let chips = elements(&surfaces, "button[aria-label='Clear project filter']");
         assert_eq!(chips.iter().map(text).collect::<Vec<_>>(), ["Tyde", "Tyde"]);

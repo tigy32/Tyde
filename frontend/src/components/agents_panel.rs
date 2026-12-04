@@ -13298,6 +13298,22 @@ mod wasm_tests {
         click("button[aria-label='Project: Header project']");
         next_tick().await;
         assert!(has_page(), "The project name opens its page tab");
+        let select_project_tool = |label: &str| {
+            let item = container
+                .query_selector_all(
+                    "[role='menu'][aria-label='Project settings'] [role='menuitem']",
+                )
+                .unwrap();
+            (0..item.length())
+                .filter_map(|index| item.item(index)?.dyn_into::<HtmlElement>().ok())
+                .find(|item| item.text_content().as_deref() == Some(label))
+                .unwrap()
+                .click();
+        };
+        click("button[aria-label='Project settings']");
+        next_tick().await;
+        select_project_tool("Workbenches");
+        next_tick().await;
         let branch = container
             .query_selector(".pp-branch-primary")
             .unwrap()
@@ -13320,25 +13336,33 @@ mod wasm_tests {
             font(&container.query_selector(".pp-page").unwrap().unwrap()),
             "Workbench branch names use the surrounding UI font"
         );
+        let value = |element: &web_sys::Element, property: &str| {
+            window
+                .get_computed_style(element)
+                .unwrap()
+                .unwrap()
+                .get_property_value(property)
+                .unwrap()
+        };
+        let properties = ["font-size", "line-height"];
+        let branch_type = properties.map(|property| value(&branch, property));
+        click("dialog[open] button[aria-label='Close']");
+        next_tick().await;
+        click("button[aria-label='Project settings']");
+        next_tick().await;
+        select_project_tool("Repository roots");
+        next_tick().await;
         let root_name = container
-            .query_selector(".pp-row-main:not(.pp-branch-primary)")
+            .query_selector("dialog[open] .pp-row-main")
             .unwrap()
             .unwrap();
-        for property in ["font-size", "line-height"] {
-            let value = |element: &web_sys::Element| {
-                window
-                    .get_computed_style(element)
-                    .unwrap()
-                    .unwrap()
-                    .get_property_value(property)
-                    .unwrap()
-            };
-            assert_eq!(
-                value(&branch),
-                value(&root_name),
-                "Workbench branch names match neighboring root names"
-            );
-        }
+        assert_eq!(
+            branch_type,
+            properties.map(|property| value(&root_name, property)),
+            "Workbench branch names match root names"
+        );
+        click("dialog[open] button[aria-label='Close']");
+        next_tick().await;
         assert!(
             has_member("header-member"),
             "Navigation leaves project members visible"
