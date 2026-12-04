@@ -5276,6 +5276,8 @@ mod wasm_tests {
     }
 
     async fn assert_rendered_pixel(image: &web_sys::HtmlImageElement, expected: [u8; 4]) {
+        // A lazy thumbnail outside the viewport can leave decode pending.
+        image.scroll_into_view();
         wasm_bindgen_futures::JsFuture::from(image.decode())
             .await
             .expect("native image decodes in the mounted DOM");

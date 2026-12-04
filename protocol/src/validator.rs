@@ -830,6 +830,12 @@ impl ProtocolValidator {
                 envelope,
                 "InvokeSettingsAction",
             ),
+            FrameKind::SettingsRecordWrite => parse_host_payload::<crate::SettingsRecordWritePayload>(
+                self, envelope, "SettingsRecordWrite",
+            ),
+            FrameKind::SettingsRecordWriteResult => parse_host_payload::<crate::SettingsRecordWriteResultPayload>(
+                self, envelope, "SettingsRecordWriteResult",
+            ),
             FrameKind::SettingsWriteResult => parse_host_payload::<SettingsWriteResultPayload>(
                 self,
                 envelope,

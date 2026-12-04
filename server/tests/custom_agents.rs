@@ -1083,22 +1083,46 @@ async fn host_customization_upsert_delete_round_trip_and_notify() {
         }
     );
 
+    let write_id = SettingsWriteId("settings-record-steering".to_owned());
     fixture
         .client
-        .steering_upsert(SteeringUpsertPayload {
-            steering: steering.clone(),
+        .settings_record_write(protocol::SettingsRecordWritePayload {
+            write_id: write_id.clone(),
+            action: protocol::SettingsRecordAction::UpsertSteering(SteeringUpsertPayload {
+                steering: steering.clone(),
+            }),
         })
         .await
-        .expect("steering_upsert failed");
-    let env = expect_next_event(&mut fixture.client, "SteeringNotify upsert").await;
-    assert_eq!(env.kind, FrameKind::SteeringNotify);
-    assert_eq!(
-        env.parse_payload::<SteeringNotifyPayload>()
-            .expect("parse SteeringNotifyPayload"),
-        SteeringNotifyPayload::Upsert {
-            steering: steering.clone()
+        .expect("send steering settings write");
+    let mut saw_inventory = false;
+    let mut saw_receipt = false;
+    while !saw_inventory || !saw_receipt {
+        let env = expect_next_event(&mut fixture.client, "steering edit and receipt").await;
+        match env.kind {
+            FrameKind::SteeringNotify => {
+                assert_eq!(
+                    env.parse_payload::<SteeringNotifyPayload>()
+                        .expect("parse steering notification"),
+                    SteeringNotifyPayload::Upsert {
+                        steering: steering.clone()
+                    }
+                );
+                saw_inventory = true;
+            }
+            FrameKind::SettingsRecordWriteResult => {
+                let receipt = env
+                    .parse_payload::<protocol::SettingsRecordWriteResultPayload>()
+                    .expect("parse settings record receipt");
+                assert!(
+                    receipt.write_id == write_id,
+                    "receipt identifies this write"
+                );
+                assert!(receipt.outcome.is_ok(), "steering edit was accepted");
+                saw_receipt = true;
+            }
+            kind => panic!("unexpected steering event: {kind}"),
         }
-    );
+    }
 
     fixture
         .client

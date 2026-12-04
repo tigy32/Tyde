@@ -323,6 +323,15 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
             state.connection_statuses.update(|map| {
                 map.insert(host.clone(), ConnectionStatus::Bootstrapping);
             });
+            state.settings_writes.update(|writes| {
+                if let Some(write) = writes.get_mut(host)
+                    && write.outcome.is_none()
+                {
+                    write.outcome = Some(Err(
+                        "Connection replaced before the host confirmed this save.".into(),
+                    ));
+                }
+            });
             // Sessions/projects/teams etc. arrive via HostBootstrap (seq 1
             // on the host stream).  We do not pre-clear anything here because
             // apply_host_bootstrap replaces each collection atomically, so
@@ -442,6 +451,19 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                     payload.operation, payload.stream, payload.message
                 );
                 log::error!("command error on {host}: {message}");
+                if matches!(
+                    payload.request_kind,
+                    FrameKind::SettingsWrite | FrameKind::SettingsRecordWrite
+                ) {
+                    state.settings_writes.update(|writes| {
+                        if let Some(write) = writes.get_mut(host)
+                            && write.request_kind == payload.request_kind
+                            && write.outcome.is_none()
+                        {
+                            write.outcome = Some(Err(payload.message.clone()));
+                        }
+                    });
+                }
                 if matches!(payload.request_kind, FrameKind::SpawnAgent)
                     && state
                         .native_chat_destination
@@ -479,6 +501,58 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                 state.host_settings_by_host.update(|map| {
                     map.insert(host.clone(), payload.settings);
                 });
+            }
+        }
+        FrameKind::SettingsRecordWriteResult => {
+            match envelope.parse_payload::<protocol::SettingsRecordWriteResultPayload>() {
+                Ok(result) => {
+                    state.settings_writes.update(|writes| {
+                        if let Some(write) = writes.get_mut(host)
+                            && write.id == result.write_id
+                        {
+                            write.outcome = Some(result.outcome.map_err(|error| error.message));
+                        }
+                    });
+                }
+                Err(error) => report_protocol_error(
+                    state,
+                    host,
+                    bridge::ConnectionInvalidation::ProtocolViolation {
+                        message: format!("Invalid settings record write result: {error}"),
+                    },
+                ),
+            }
+        }
+        FrameKind::SettingsWriteResult => {
+            match envelope.parse_payload::<protocol::SettingsWriteResultPayload>() {
+                Ok(result) => {
+                    state.settings_writes.update(|writes| {
+                        if let Some(write) = writes.get_mut(host)
+                            && write.id == result.write_id
+                        {
+                            write.outcome =
+                                Some(if result.applied && result.field_errors.is_empty() {
+                                    Ok(())
+                                } else if result.field_errors.is_empty() {
+                                    Err("The host rejected the settings change.".into())
+                                } else {
+                                    Err(result
+                                        .field_errors
+                                        .into_iter()
+                                        .map(|error| error.message)
+                                        .collect::<Vec<_>>()
+                                        .join(" "))
+                                });
+                        }
+                    });
+                }
+                Err(error) => report_protocol_error(
+                    state,
+                    host,
+                    bridge::ConnectionInvalidation::ProtocolViolation {
+                        message: format!("Invalid settings write result: {error}"),
+                    },
+                ),
             }
         }
         FrameKind::VoiceCapabilities => {

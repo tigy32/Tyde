@@ -303,6 +303,15 @@ async fn send_action<T: serde::Serialize>(
         .map_err(|error| error.to_string())
 }
 
+pub async fn send_host_action<T: serde::Serialize>(
+    state: &AppState,
+    host: &LocalHostId,
+    kind: protocol::FrameKind,
+    payload: &T,
+) -> Result<(), String> {
+    send_action(host, host_stream(state, host)?, kind, payload).await
+}
+
 pub async fn load_agent(state: &AppState, agent_ref: &AgentRef) -> Result<(), String> {
     let stream = agent_instance_stream(state, agent_ref).ok_or("agent not found")?;
     send_action(

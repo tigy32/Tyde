@@ -26,6 +26,13 @@ use protocol::{
 };
 use settings_model::HostSettings;
 
+#[derive(Clone)]
+pub struct SettingsWrite {
+    pub id: protocol::SettingsWriteId,
+    pub request_kind: protocol::FrameKind,
+    pub outcome: Option<Result<(), String>>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SwarmComposerDraft {
     pub publication: Option<protocol::SwarmHumanPost>,
@@ -1025,6 +1032,7 @@ pub struct AppState {
     pub heartbeat_pending_since_by_host: RwSignal<HashMap<LocalHostId, u64>>,
     pub heartbeat_round_trip_ms_by_host: RwSignal<HashMap<LocalHostId, u64>>,
     pub host_settings_by_host: RwSignal<HashMap<LocalHostId, HostSettings>>,
+    pub settings_writes: RwSignal<HashMap<LocalHostId, SettingsWrite>>,
     pub command_errors_by_host: RwSignal<HashMap<LocalHostId, String>>,
     /// Agent subtrees each host's restoration pass could not bring back, as
     /// last reported by `HostBootstrap` or `AgentRestorationStatus`.
@@ -1472,6 +1480,7 @@ impl AppState {
             heartbeat_pending_since_by_host: RwSignal::new(HashMap::new()),
             heartbeat_round_trip_ms_by_host: RwSignal::new(HashMap::new()),
             host_settings_by_host: RwSignal::new(HashMap::new()),
+            settings_writes: RwSignal::new(HashMap::new()),
             command_errors_by_host: RwSignal::new(HashMap::new()),
             agent_restoration_failures_by_host: RwSignal::new(HashMap::new()),
             voice_capabilities_by_host: RwSignal::new(HashMap::new()),
@@ -2364,6 +2373,9 @@ impl AppState {
             m.remove(host);
         });
         self.host_settings_by_host.update(|m| {
+            m.remove(host);
+        });
+        self.settings_writes.update(|m| {
             m.remove(host);
         });
         self.command_errors_by_host.update(|m| {

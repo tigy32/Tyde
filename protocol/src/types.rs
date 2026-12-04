@@ -13,7 +13,7 @@ use serde_json::Value;
 /// `protocol::TydeReleaseVersion`.
 pub use host_config::{LOCAL_HOST_ID, TydeReleaseVersion};
 
-pub const PROTOCOL_VERSION: u32 = 101;
+pub const PROTOCOL_VERSION: u32 = 102;
 
 // Exported verbatim to TydeMobileService by tools/export-mobile-rtc.py.
 pub mod mobile_rtc {
@@ -1196,6 +1196,8 @@ pub enum FrameKind {
     TerminalBootstrap,
     HostSettings,
     SettingsWriteResult,
+    SettingsRecordWrite,
+    SettingsRecordWriteResult,
     AgentsViewPreferencesNotify,
     BackendSetup,
     NewAgent,
@@ -1301,6 +1303,8 @@ impl fmt::Display for FrameKind {
             Self::BackendNativeSettingsWrite => f.write_str("backend_native_settings_write"),
             Self::InvokeSettingsAction => f.write_str("invoke_settings_action"),
             Self::SettingsWriteResult => f.write_str("settings_write_result"),
+            Self::SettingsRecordWrite => f.write_str("settings_record_write"),
+            Self::SettingsRecordWriteResult => f.write_str("settings_record_write_result"),
             Self::SetAgentsViewPreferences => f.write_str("set_agents_view_preferences"),
             Self::SetAgentsSmartViews => f.write_str("set_agents_smart_views"),
             Self::SetAgentTags => f.write_str("set_agent_tags"),
@@ -2600,6 +2604,31 @@ pub struct InvokeSettingsActionPayload {
     pub action: String,
     #[serde(default)]
     pub arguments: Value,
+}
+
+/// A catalog edit with a requester-only receipt; catalog notifications remain
+/// the authoritative state shared with other subscribers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsRecordWritePayload {
+    pub write_id: SettingsWriteId,
+    pub action: SettingsRecordAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub enum SettingsRecordAction {
+    UpsertAgent(CustomAgentUpsertPayload),
+    DeleteAgent(CustomAgentDeletePayload),
+    UpsertSteering(SteeringUpsertPayload),
+    DeleteSteering(SteeringDeletePayload),
+    UpsertMcp(McpServerUpsertPayload),
+    DeleteMcp(McpServerDeletePayload),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsRecordWriteResultPayload {
+    pub write_id: SettingsWriteId,
+    pub outcome: Result<(), CommandErrorPayload>,
 }
 
 /// Maximum operations one [`SettingsWritePayload`] may carry.

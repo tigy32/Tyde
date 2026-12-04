@@ -5565,6 +5565,13 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
         margin: 0;
     }
 
+    .settings-body .mobile-host-section {
+        grid-column: 1 / -1;
+        justify-self: center;
+        inline-size: 100%;
+        max-inline-size: 44rem;
+    }
+
     .home-layout:has(> .home-recents) {
         grid-template-columns: repeat(2, minmax(0, 1fr));
         align-items: start;
@@ -6011,4 +6018,140 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
     .mobile-project-page .board-lanes { display: flex; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; align-items: stretch; max-width: none; }
     .board-lane { flex: 0 0 320px; overflow-y: auto; }
     .board-lane + .board-lane { margin-top: 0; }
+}
+
+.mobile-settings-category > summary {
+    min-height: var(--hit-area);
+    padding: var(--space-3) var(--space-4);
+    cursor: pointer;
+    color: var(--text-primary);
+}
+
+.mobile-settings-category fieldset {
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.mobile-settings-category .settings-row,
+.settings-editor-checklist {
+    border-top: 1px solid var(--border-default);
+}
+
+.mobile-settings-category input.settings-select {
+    box-sizing: border-box;
+    inline-size: 44%;
+}
+
+.settings-editor-checklist {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-inline: var(--space-4);
+}
+
+.settings-editor-checklist label {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: var(--hit-area);
+}
+
+.settings-edit-actions {
+    justify-content: end;
+}
+
+.settings-editor-button {
+    min-height: var(--hit-area);
+    padding-inline: var(--space-3);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-button);
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+}
+
+.settings-editor-save:not(:disabled) {
+    border-color: var(--accent-primary);
+}
+
+.settings-editor-button:disabled {
+    opacity: 0.5;
+}
+
+.settings-save-status:not(:empty) {
+    padding: 0 var(--space-4) var(--space-3);
+    overflow-wrap: anywhere;
+}
+
+button.settings-record-button {
+    width: 100%;
+    min-height: var(--hit-area);
+    text-align: start;
+    color: var(--text-primary);
+    background: none;
+}
+button.settings-record-button:disabled {
+    opacity: 0.65;
+}
+.settings-record-form {
+    min-inline-size: 0;
+    padding: 0;
+    margin: 0;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+}
+.settings-editor-field {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-3) var(--space-4);
+}
+.settings-editor-field :is(input, textarea) {
+    min-width: 0;
+    box-sizing: border-box;
+    width: 100%;
+    min-height: var(--hit-area);
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-button);
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: max(16px, 1rem);
+}
+.settings-editor-delete:not(:disabled) {
+    margin-inline-end: auto;
+    color: var(--status-error);
+}
+
+.settings-record-categories {
+    margin-top: var(--space-3);
+}
+
+.settings-ordered h3 {
+    margin: var(--space-3) var(--space-4) 0;
+    font-size: var(--text-base);
+}
+
+.settings-ordered ol {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.settings-ordered li {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-4);
+}
+
+.settings-ordered li span {
+    flex: 1;
+    overflow-wrap: anywhere;
+}
+
+.settings-ordered li button {
+    min-width: var(--hit-area);
+    padding: 0;
 }

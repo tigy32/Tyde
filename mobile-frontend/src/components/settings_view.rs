@@ -307,28 +307,7 @@ pub fn SettingsView() -> impl IntoView {
 
                 <Show when=|| !crate::native::is_native()><NotificationsSection /></Show>
 
-                <section class="settings-section" data-mobile-test="settings-host">
-                    <h2 class="settings-section-title">"Host"</h2>
-                    {let state = state.clone(); move || {
-                        match state.active_host_settings() {
-                            Some(hs) => {
-                                let backends: Vec<String> = hs.enabled_backends.iter().map(|b| format!("{b:?}")).collect();
-                                let default = hs.default_backend.map(|b| format!("{b:?}")).unwrap_or_else(|| "None".to_string());
-                                view! {
-                                    <div class="settings-group">
-                                        <SettingsRow label="Enabled backends">
-                                            <span class="settings-value">{backends.join(", ")}</span>
-                                        </SettingsRow>
-                                        <SettingsRow label="Default backend">
-                                            <span class="settings-value">{default}</span>
-                                        </SettingsRow>
-                                    </div>
-                                }.into_any()
-                            }
-                            None => view! { <SettingsEmpty text="Not connected to a host" /> }.into_any(),
-                        }
-                    }}
-                </section>
+                <super::host_settings_editor::HostSettingsEditor />
 
                 <section class="settings-section" data-mobile-test="settings-backend-setup">
                     <h2 class="settings-section-title">"Backend setup"</h2>
@@ -354,80 +333,8 @@ pub fn SettingsView() -> impl IntoView {
 
                 <SubscriptionCapacitySection />
 
-                <section class="settings-section" data-mobile-test="settings-custom-agents">
-                    <h2 class="settings-section-title">"Custom agents"</h2>
-                    {let state = state.clone(); move || {
-                        let agents = state.active_host_custom_agents();
-                        if agents.is_empty() {
-                            return view! {
-                                <SettingsEmpty
-                                    text="No custom agents configured"
-                                    data_mobile_test="settings-custom-agents-empty"
-                                />
-                            }.into_any();
-                        }
-                        let mut sorted: Vec<_> = agents.into_values().collect();
-                        sorted.sort_by(|a, b| a.name.cmp(&b.name));
-                        view! {
-                            <div class="settings-group settings-list" data-mobile-test="settings-custom-agents-list">
-                                {sorted.into_iter().map(|agent| {
-                                    let name = agent.name.clone();
-                                    let desc = agent.description.clone();
-                                    view! {
-                                        <div class="settings-item" data-mobile-test="settings-custom-agent-row">
-                                            <span class="settings-item-title">{name}</span>
-                                            <span class="settings-item-subtitle">{desc}</span>
-                                        </div>
-                                    }
-                                }).collect::<Vec<_>>()}
-                            </div>
-                        }.into_any()
-                    }}
-                </section>
-
-                <McpServersSection />
-                <SteeringSection />
                 <SkillsSection />
                 <HostToolsSection />
-
-                <section class="settings-section" data-mobile-test="settings-native-voice">
-                    <h2 class="settings-section-title">"Native voice"</h2>
-                    {move || {
-                        let settings = state
-                            .active_local_host_id
-                            .get()
-                            .and_then(|host| state.host_settings_by_host.with(|values| values.get(&host).cloned()));
-                        match settings {
-                            Some(settings) => {
-                                let status = if settings.voice.enabled { "Enabled" } else { "Disabled" };
-                                let turn_ending = match settings.voice.endpointing_sensitivity {
-                                    settings_model::VoiceEndpointingSensitivity::High => "Fast",
-                                    settings_model::VoiceEndpointingSensitivity::Medium => "Balanced",
-                                    settings_model::VoiceEndpointingSensitivity::Low => "Patient",
-                                };
-                                view! {
-                                    <div class="settings-group">
-                                        <SettingsRow label="Status">
-                                            <span class="settings-value">{status}</span>
-                                        </SettingsRow>
-                                        <SettingsRow label="Model">
-                                            <span class="settings-value">{settings.voice.nova_model}</span>
-                                        </SettingsRow>
-                                        <SettingsRow label="Turn ending">
-                                            <span class="settings-value">{turn_ending}</span>
-                                        </SettingsRow>
-                                    </div>
-                                    <p class="settings-footnote">
-                                        "Voice capture is foreground-only and uses this device’s echo cancellation, noise suppression, and gain control. Configure AWS profile and region on the desktop host."
-                                    </p>
-                                }.into_any()
-                            }
-                            None => view! {
-                                <SettingsEmpty text="Connect a host to see voice availability." />
-                            }.into_any(),
-                        }
-                    }}
-                </section>
 
                 <section class="settings-section" data-mobile-test="settings-about">
                     <h2 class="settings-section-title">"About"</h2>
@@ -611,110 +518,6 @@ fn PairedHostCard(host: PairedHostSummary) -> impl IntoView {
 /// editing happens on desktop; the mobile UI surfaces the inventory so
 /// users can confirm what's installed before spawning a chat that
 /// depends on it.
-#[component]
-fn McpServersSection() -> impl IntoView {
-    let state = use_context::<AppState>().unwrap();
-    view! {
-        <section class="settings-section" data-mobile-test="settings-mcp-servers">
-            <h2 class="settings-section-title">"MCP servers"</h2>
-            {move || {
-                let Some(host) = state.active_local_host_id.get() else {
-                    return view! { <SettingsEmpty text="Not connected to a host" /> }.into_any();
-                };
-                let servers = state
-                    .mcp_servers_by_host
-                    .with(|m| m.get(&host).cloned())
-                    .unwrap_or_default();
-                if servers.is_empty() {
-                    return view! {
-                        <SettingsEmpty
-                            text="No MCP servers configured"
-                            data_mobile_test="settings-mcp-servers-empty"
-                        />
-                    }.into_any();
-                }
-                let mut sorted: Vec<_> = servers.into_values().collect();
-                sorted.sort_by(|a, b| a.name.cmp(&b.name));
-                view! {
-                    <div class="settings-group settings-list" data-mobile-test="settings-mcp-servers-list">
-                        {sorted.into_iter().map(|server| {
-                            let name = server.name.clone();
-                            let transport = mcp_transport_label(&server.transport);
-                            view! {
-                                <div class="settings-item" data-mobile-test="settings-mcp-server-row">
-                                    <span class="settings-item-title">{name}</span>
-                                    <span class="settings-item-subtitle">{transport}</span>
-                                </div>
-                            }
-                        }).collect::<Vec<_>>()}
-                    </div>
-                }.into_any()
-            }}
-        </section>
-    }
-}
-
-fn mcp_transport_label(transport: &protocol::McpTransportConfig) -> String {
-    match transport {
-        protocol::McpTransportConfig::Http { url, .. } => format!("HTTP — {url}"),
-        protocol::McpTransportConfig::Stdio { command, args, .. } => {
-            if args.is_empty() {
-                format!("stdio — {command}")
-            } else {
-                format!("stdio — {command} {}", args.join(" "))
-            }
-        }
-    }
-}
-
-/// Lists every steering document on the active host, scoped by host or
-/// per-project so users can tell which projects each one influences.
-#[component]
-fn SteeringSection() -> impl IntoView {
-    let state = use_context::<AppState>().unwrap();
-    view! {
-        <section class="settings-section" data-mobile-test="settings-steering">
-            <h2 class="settings-section-title">"Steering"</h2>
-            {move || {
-                let Some(host) = state.active_local_host_id.get() else {
-                    return view! { <SettingsEmpty text="Not connected to a host" /> }.into_any();
-                };
-                let docs = state
-                    .steering_by_host
-                    .with(|m| m.get(&host).cloned())
-                    .unwrap_or_default();
-                if docs.is_empty() {
-                    return view! {
-                        <SettingsEmpty
-                            text="No steering documents configured"
-                            data_mobile_test="settings-steering-empty"
-                        />
-                    }.into_any();
-                }
-                let mut sorted: Vec<_> = docs.into_values().collect();
-                sorted.sort_by(|a, b| a.title.cmp(&b.title));
-                view! {
-                    <div class="settings-group settings-list" data-mobile-test="settings-steering-list">
-                        {sorted.into_iter().map(|doc| {
-                            let title = doc.title.clone();
-                            let scope_label = match doc.scope {
-                                protocol::SteeringScope::Host => "Host-wide".to_string(),
-                                protocol::SteeringScope::Project(pid) => format!("Project: {}", pid.0),
-                            };
-                            view! {
-                                <div class="settings-item" data-mobile-test="settings-steering-row">
-                                    <span class="settings-item-title">{title}</span>
-                                    <span class="settings-item-subtitle">{scope_label}</span>
-                                </div>
-                            }
-                        }).collect::<Vec<_>>()}
-                    </div>
-                }.into_any()
-            }}
-        </section>
-    }
-}
-
 /// Lists every skill available on the active host. Mostly informational
 /// for v1; users can spawn a chat that uses them via custom agents.
 #[component]
@@ -897,22 +700,29 @@ mod wasm_tests {
         let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
     }
 
-    /// Verifies the MCP / Steering / Skills sections render their
-    /// per-row selectors when state is populated. Confirms the
-    /// settings surface is wired to the dispatch outputs.
+    /// Project steering remains project-scoped when it is edited on a phone,
+    /// and the list updates only when the host publishes the changed rule.
     #[wasm_bindgen_test]
-    async fn settings_renders_mcp_steering_skills_when_populated() {
-        let host = LocalHostId("host-1".to_owned());
+    async fn settings_lists_host_inventory_and_edits_project_steering() {
+        let _capture = crate::bridge::test_capture_sends();
+        let host = LocalHostId("host-settings-steering".to_owned());
         let host_for_mount = host.clone();
+        let state = AppState::new();
+        let state_for_mount = state.clone();
+        let stream = protocol::StreamPath("/host/settings-steering".to_owned());
+        let stream_for_mount = stream.clone();
         let container = make_container();
-        let _h = mount_to(container.clone(), move || {
-            let state = AppState::new();
+        let mounted = mount_to(container.clone(), move || {
+            let state = state_for_mount.clone();
+            state.connection_statuses.update(|statuses| {
+                statuses.insert(
+                    host_for_mount.clone(),
+                    crate::state::ConnectionStatus::Connected,
+                );
+            });
             state.active_local_host_id.set(Some(host_for_mount.clone()));
             state.host_streams.update(|streams| {
-                streams.insert(
-                    host_for_mount.clone(),
-                    protocol::StreamPath("/host/host-1".to_owned()),
-                );
+                streams.insert(host_for_mount.clone(), stream_for_mount.clone());
             });
             // MCP server (http transport).
             let mut mcp = HashMap::new();
@@ -973,7 +783,7 @@ mod wasm_tests {
             provide_context(state);
             view! { <SettingsView /> }
         });
-        next_tick().await;
+        leptos::task::tick().await;
 
         let text = container.text_content().unwrap_or_default();
         // MCP row visible with transport label.
@@ -1016,6 +826,113 @@ mod wasm_tests {
             text.contains("Code review"),
             "Skill display title must render"
         );
+
+        let steering: web_sys::HtmlDetailsElement = container
+            .query_selector("[data-mobile-test='settings-steering']")
+            .unwrap()
+            .unwrap()
+            .dyn_into()
+            .unwrap();
+        steering.set_open(true);
+        let rows = steering.query_selector_all("button").unwrap();
+        let project_rule = (0..rows.length())
+            .filter_map(|index| rows.item(index)?.dyn_into::<HtmlElement>().ok())
+            .find(|row| {
+                row.text_content()
+                    .is_some_and(|text| text.contains("Project rules"))
+            })
+            .unwrap();
+        project_rule.click();
+        leptos::task::tick().await;
+        let editor: web_sys::HtmlTextAreaElement = steering
+            .query_selector("textarea")
+            .unwrap()
+            .unwrap()
+            .dyn_into()
+            .unwrap();
+        editor.set_value("Use workspace conventions.");
+        editor
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        let buttons = steering.query_selector_all("button").unwrap();
+        let save = (0..buttons.length())
+            .filter_map(|index| buttons.item(index)?.dyn_into::<HtmlElement>().ok())
+            .find(|button| button.text_content().as_deref() == Some("Save"))
+            .unwrap();
+        save.click();
+        leptos::task::tick().await;
+        let request = crate::bridge::test_sent_lines()
+            .iter()
+            .filter_map(|line| serde_json::from_str::<protocol::Envelope>(line).ok())
+            .find(|frame| frame.kind == protocol::FrameKind::SettingsRecordWrite)
+            .expect("steering command");
+        assert!(
+            request.stream == stream,
+            "steering must be written to its paired host"
+        );
+        let payload: protocol::SettingsRecordWritePayload = request.parse_payload().unwrap();
+        let protocol::SettingsRecordAction::UpsertSteering(change) = payload.action else {
+            panic!("expected a steering edit");
+        };
+        assert!(change.steering.scope == SteeringScope::Project(ProjectId("p-1".into())));
+        assert_eq!(change.steering.content, "Use workspace conventions.");
+        assert_eq!(save.text_content().as_deref(), Some("Saving…"));
+
+        // The inventory may move on to another client's edit before this
+        // component renders. Only this command's receipt may close the draft.
+        let mut latest = change.steering;
+        latest.content = "A concurrent edit.".into();
+        for (seq, write_id) in [
+            protocol::SettingsWriteId("different-write".into()),
+            payload.write_id,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            crate::dispatch::dispatch_envelope(
+                &state,
+                &host,
+                protocol::Envelope::from_payload(
+                    stream.clone(),
+                    protocol::FrameKind::SettingsRecordWriteResult,
+                    seq as u64 * 2,
+                    &protocol::SettingsRecordWriteResultPayload {
+                        write_id,
+                        outcome: Ok(()),
+                    },
+                )
+                .unwrap(),
+            );
+            crate::dispatch::dispatch_envelope(
+                &state,
+                &host,
+                protocol::Envelope::from_payload(
+                    stream.clone(),
+                    protocol::FrameKind::SteeringNotify,
+                    seq as u64 * 2 + 1,
+                    &protocol::SteeringNotifyPayload::Upsert {
+                        steering: latest.clone(),
+                    },
+                )
+                .unwrap(),
+            );
+            leptos::task::tick().await;
+            assert_eq!(
+                steering.query_selector("textarea").unwrap().is_some(),
+                seq == 0
+            );
+        }
+        assert_eq!(
+            steering
+                .query_selector("[role='status']")
+                .unwrap()
+                .unwrap()
+                .text_content()
+                .as_deref(),
+            Some("Saved")
+        );
+        drop(mounted);
+        container.remove();
     }
 
     /// Empty state for MCP / Steering / Skills must show distinct
@@ -1251,13 +1168,23 @@ mod wasm_tests {
             provide_context(state);
             view! { <SettingsView /> }
         });
-        next_tick().await;
-        next_tick().await;
+        leptos::task::tick().await;
+
+        // Closed categories have no layout boxes for their rows. Open all of
+        // them so the same geometry contract covers every reachable category.
+        let categories = container
+            .query_selector_all("[data-mobile-test='settings-host'] details")
+            .unwrap();
+        for index in 0..categories.length() {
+            let element: web_sys::HtmlDetailsElement =
+                categories.item(index).unwrap().dyn_into().unwrap();
+            element.set_open(true);
+        }
 
         // Every control is a full touch target. A checkbox is tapped through
         // its row, so its target is the enclosing label.
         let controls = container
-            .query_selector_all("button, select, input")
+            .query_selector_all("summary, button, select, input")
             .unwrap();
         let mut measured = 0;
         for index in 0..controls.length() {

@@ -1022,6 +1022,8 @@ pub(crate) fn classify(kind: FrameKind) -> OutputLane {
         | FrameKind::SettingsWrite
         | FrameKind::BackendNativeSettingsWrite
         | FrameKind::InvokeSettingsAction
+        | FrameKind::SettingsRecordWrite
+        | FrameKind::SettingsRecordWriteResult
         | FrameKind::SettingsWriteResult
         | FrameKind::SetAgentsViewPreferences
         | FrameKind::SetAgentsSmartViews

@@ -289,7 +289,7 @@ fn status_text(text: String) -> AnyView {
 /// is a worse way to pick "medium" on a phone than the platform's own picker
 /// wheel, which is what a `<select>` gets us for free.
 #[component]
-fn SessionSettingsControls(
+pub(super) fn SessionSettingsControls(
     schema: SessionSettingsSchema,
     values: Signal<SessionSettingsValues>,
     on_change: Callback<SessionSettingsValues>,

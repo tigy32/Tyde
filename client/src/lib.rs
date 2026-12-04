@@ -561,6 +561,14 @@ impl Connection {
             .await
     }
 
+    pub async fn settings_record_write(
+        &mut self,
+        payload: protocol::SettingsRecordWritePayload,
+    ) -> Result<(), FrameError> {
+        self.send_host_payload(FrameKind::SettingsRecordWrite, &payload)
+            .await
+    }
+
     pub async fn replace_setting<V: serde::Serialize, E: serde::Serialize>(
         &mut self,
         path: impl Into<String>,
@@ -1690,6 +1698,10 @@ impl Connection {
                 }
                 FrameKind::HostSettings => {
                     let _: HostSettingsPayload =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                }
+                FrameKind::SettingsRecordWriteResult => {
+                    let _: protocol::SettingsRecordWriteResultPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;
                 }
                 FrameKind::SettingsWriteResult => {

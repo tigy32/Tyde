@@ -81,6 +81,44 @@ pub(crate) async fn route_client_envelope(
     }
     if envelope.stream == *connection_host_stream {
         match envelope.kind {
+            FrameKind::SettingsRecordWrite => {
+                use protocol::SettingsRecordAction;
+                let payload: protocol::SettingsRecordWritePayload =
+                    parse_payload(&envelope, "settings_record_write")?;
+                ensure_non_empty(
+                    "settings_record_write",
+                    "write_id",
+                    payload.write_id.0.as_str(),
+                )?;
+                let outcome = match payload.action {
+                    SettingsRecordAction::UpsertAgent(action) => {
+                        host.upsert_custom_agent(action).await
+                    }
+                    SettingsRecordAction::DeleteAgent(action) => {
+                        host.delete_custom_agent(action).await
+                    }
+                    SettingsRecordAction::UpsertSteering(action) => {
+                        host.upsert_steering(action).await
+                    }
+                    SettingsRecordAction::DeleteSteering(action) => {
+                        host.delete_steering(action).await
+                    }
+                    SettingsRecordAction::UpsertMcp(action) => host.upsert_mcp_server(action).await,
+                    SettingsRecordAction::DeleteMcp(action) => host.delete_mcp_server(action).await,
+                }
+                .map_err(|error| error.to_payload(envelope.stream, FrameKind::SettingsRecordWrite));
+                let result = protocol::SettingsRecordWriteResultPayload {
+                    write_id: payload.write_id,
+                    outcome,
+                };
+                let value = serde_json::to_value(result)
+                    .map_err(|error| AppError::internal("settings_record_write", error))?;
+                host_output_stream
+                    .send_value(FrameKind::SettingsRecordWriteResult, value)
+                    .map_err(|_| {
+                        AppError::protocol("settings_record_write", "host output stream closed")
+                    })?;
+            }
             FrameKind::SettingsWrite => {
                 let payload: SettingsWritePayload = parse_payload(&envelope, "settings_write")?;
                 ensure_non_empty("settings_write", "write_id", payload.write_id.0.as_str())?;
