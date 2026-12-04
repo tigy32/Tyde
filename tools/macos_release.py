@@ -120,6 +120,13 @@ def stderr_context(raw):
     # Never print tool output verbatim: even Git can echo a credentialed URL.
     text = raw.decode(errors="replace").lower()
     for category, patterns in (
+        ("aws-access-denied", ("(accessdenied)", "(accessdeniedexception)")),
+        ("aws-expired-token", ("(expiredtoken)", "(expiredtokenexception)")),
+        ("aws-invalid-token", ("(invalidtoken)", "(invalidclienttokenid)")),
+        ("aws-missing-credentials", ("unable to locate credentials",)),
+        ("aws-invalid-command", ("unknown options:", "invalid choice:")),
+        ("aws-invalidation-capacity", ("(toomanyinvalidationsinprogress)",)),
+        ("aws-service-unavailable", ("(serviceunavailable)", "(slowdown)", "(internalerror)")),
         ("unsafe-ownership", ("dubious ownership",)),
         ("not-a-repository", ("not a git repository",)),
         ("invalid-config", ("bad config", "invalid config")),
@@ -140,7 +147,25 @@ def command(argv, *, cwd=None, operation=None):
     except OSError as error:
         raise ControllerError(f"{label}: process-start-error (errno {error.errno})") from None
     if result.returncode:
+        stage = ""
+        if operation == "frozen-source mobile-web deployment":
+            # Report only fixed stage labels, never subprocess text or arguments.
+            stages = (
+                (b"deploy: fetching live manifest", "fetch-manifest"),
+                (b"deploy: building mobile-frontend", "build-mobile"),
+                (b"deploy: generating manifest", "generate-manifest"),
+                (b"deploy: syncing versioned bundle", "upload-bundle"),
+                (b"deploy: fixing Content-Type", "wasm-metadata"),
+                (b"deploy: validating uploaded bundle", "validate-bundle-and-loader"),
+                (b"deploy: re-fetching live manifest", "merge-manifest"),
+                (b"deploy: publishing manifest.json", "publish-manifest"),
+                (b"deploy: creating CloudFront invalidation", "invalidate-cdn"),
+            )
+            reached = [(result.stderr.rfind(marker), name) for marker, name in stages]
+            offset, name = max(reached)
+            stage = f"stage={name if offset >= 0 else 'preflight'}; "
         raise ControllerError(f"{label}: process-error (exit {result.returncode}; "
+                              f"{stage}"
                               f"stderr={stderr_context(result.stderr)}; stderr_bytes={len(result.stderr)}; "
                               f"stdout_bytes={len(result.stdout)})")
     return result.stdout
