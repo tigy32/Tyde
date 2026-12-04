@@ -42,7 +42,8 @@
 #               that live manifest. This is automatic for --confirm; the flag is
 #               still useful for dry-run/validation previews.
 #
-set -euo pipefail
+set -Eeuo pipefail
+trap 'printf "deploy: command failed at line %s (exit %s)\n" "$LINENO" "$?" >&2' ERR
 
 # --- constants (ground truth from AWS recon) -------------------------------
 readonly AWS_REGION="us-west-2"

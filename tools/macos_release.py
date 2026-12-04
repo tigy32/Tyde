@@ -120,7 +120,9 @@ def stderr_context(raw):
     # Never print tool output verbatim: even Git can echo a credentialed URL.
     text = raw.decode(errors="replace").lower()
     for category, patterns in (
-        ("aws-access-denied", ("(accessdenied)", "(accessdeniedexception)")),
+        ("aws-access-denied", ("(accessdenied)", "(accessdeniedexception)", "(403)")),
+        ("aws-object-missing", ("(404)", "(nosuchkey)", "(notfound)")),
+        ("aws-parameter-validation", ("parameter validation failed", "(invalidargument)")),
         ("aws-expired-token", ("(expiredtoken)", "(expiredtokenexception)")),
         ("aws-invalid-token", ("(invalidtoken)", "(invalidclienttokenid)")),
         ("aws-missing-credentials", ("unable to locate credentials",)),
@@ -164,6 +166,9 @@ def command(argv, *, cwd=None, operation=None):
             reached = [(result.stderr.rfind(marker), name) for marker, name in stages]
             offset, name = max(reached)
             stage = f"stage={name if offset >= 0 else 'preflight'}; "
+            failures = re.findall(rb"deploy: command failed at line ([0-9]{1,5}) \(exit ([0-9]{1,3})\)", result.stderr)
+            if failures:
+                stage += "failed-lines=" + ",".join(str(int(line)) for line, _ in failures) + "; "
         raise ControllerError(f"{label}: process-error (exit {result.returncode}; "
                               f"{stage}"
                               f"stderr={stderr_context(result.stderr)}; stderr_bytes={len(result.stderr)}; "
