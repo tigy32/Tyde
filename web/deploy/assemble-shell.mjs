@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile, rename } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { mkdir, readdir, readFile, writeFile, rename, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 // The root document selects the entire SDK graph. Relative module imports
@@ -71,7 +71,7 @@ export async function assembleShell(source, out) {
   return generation;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(await realpath(process.argv[1])).href) {
   if (process.argv.length !== 4) throw new Error('Usage: assemble-shell.mjs SOURCE OUT');
   console.log(await assembleShell(process.argv[2], process.argv[3]));
 }

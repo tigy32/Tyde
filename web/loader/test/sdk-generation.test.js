@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile, mkdtemp, mkdir, cp, rm, readdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdtemp, mkdir, cp, rm, readdir, symlink } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join, extname } from 'node:path';
 import { chromium } from 'playwright';
-import { assembleShell } from '../../deploy/assemble-shell.mjs';
+
+const run = promisify(execFile);
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 async function files(root, prefix = '') {
@@ -27,11 +31,15 @@ test('SDK publication retains one module closure per URL through forward and rol
   t.after(() => rm(temporary, {recursive:true, force:true}));
   const source = join(temporary, 'source');
   await cp(new URL('../', import.meta.url), source, {recursive:true, filter:path => !/\/(test|node_modules)(\/|$)/.test(path)});
+  const deploy = join(temporary, 'deploy-link');
+  await symlink(fileURLToPath(new URL('../../deploy', import.meta.url)), deploy, 'dir');
   const publish = async name => {
     const out = join(temporary, name);
     await mkdir(out);
-    await assembleShell(source, out);
-    return files(out);
+    await run(process.execPath, [join(deploy, 'assemble-shell.mjs'), source, out]);
+    const published = await files(out);
+    assert.ok(published.has('index.html'), 'The CLI must assemble the SDK through a symlinked deployment path');
+    return published;
   };
   await writeFile(join(source, 'native-bootstrap.js'), (await readFile(join(source, 'native-bootstrap.js'), 'utf8')) + '\nimport "./generation-probe.js";\n');
   await writeFile(join(source, 'generation-probe.js'), 'globalThis.sdkGenerationProbe = "A";\n');
