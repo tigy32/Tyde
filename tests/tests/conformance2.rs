@@ -3297,7 +3297,6 @@ for line in sys.stdin:
 fn mcp_probe_script() -> String {
     format!(
         r#"import json, sys, time
-from pathlib import Path
 
 journal = sys.argv[1]
 
@@ -3307,15 +3306,6 @@ journal = sys.argv[1]
 control_failure_gate = sys.argv[2:3] == ["--control-failure-gate"]
 if len(sys.argv) > 2 and not control_failure_gate:
     time.sleep(float(sys.argv[2]))
-
-if len(sys.argv) > 3 and not control_failure_gate:
-    delay = Path(sys.argv[3])
-    if delay.exists():
-        seconds = float(delay.read_text())
-        delay.unlink()
-        started = time.monotonic()
-        time.sleep(seconds)
-        Path(sys.argv[4]).write_text(json.dumps({{"held_seconds": time.monotonic() - started}}))
 
 for line in sys.stdin:
     line = line.strip()
@@ -6821,850 +6811,95 @@ async fn real_native_question_exclusion_isolation<B: Backend>(host: &mut Harness
     assert_universal_contract(&[launched]);
     assert_clean_close(host, &root).await;
 
-    for (phase, policy, categories, reopen_policy) in [
-        (
-            "category",
-            protocol::ToolPolicy::Unrestricted,
-            vec![protocol::ToolCategory::AskUser],
-            protocol::ToolPolicy::Unrestricted,
-        ),
-        (
-            "deny_list",
-            protocol::ToolPolicy::DenyList { tools: questions },
-            Vec::new(),
-            protocol::ToolPolicy::Unrestricted,
-        ),
-        (
-            "empty_deny_list",
-            protocol::ToolPolicy::DenyList { tools: Vec::new() },
-            vec![protocol::ToolCategory::AskUser],
-            protocol::ToolPolicy::DenyList { tools: Vec::new() },
-        ),
-    ] {
-        B::validate_tool_policy(&policy).expect("native question-only policy must be supported");
-        B::validate_tool_categories(&categories)
-            .expect("native question-category exclusion must be supported");
-        host.config.resolved_spawn_config.tool_policy = policy;
-        host.config.resolved_spawn_config.excluded_tool_categories = categories;
-        let restricted = spawn_agent(host, &launch_prompt()).await;
-        let launched = collect_turn(host, &restricted, &launch_prompt()).await;
-        let session_id = restricted.session_id.clone();
-        assert_native_question_exclusion(
-            host,
-            &restricted,
-            launched,
-            &restricted_tools,
-            unrestricted_tools.len(),
-            phase,
-        )
-        .await;
+    let phase = "category";
+    let categories = vec![protocol::ToolCategory::AskUser];
+    B::validate_tool_categories(&categories)
+        .expect("native question-category exclusion must be supported");
+    host.config.resolved_spawn_config.excluded_tool_categories = categories;
+    let restricted = spawn_agent(host, &launch_prompt()).await;
+    let launched = collect_turn(host, &restricted, &launch_prompt()).await;
+    let session_id = restricted.session_id.clone();
+    assert_native_question_exclusion(
+        host,
+        &restricted,
+        launched,
+        &restricted_tools,
+        unrestricted_tools.len(),
+        phase,
+    )
+    .await;
 
-        let forked = fork_agent(host, &session_id, &launch_prompt()).await;
-        assert!(
-            forked.session_id != session_id,
-            "restricted fork must own a distinct native session rather than reuse its source"
-        );
-        let launched = collect_turn(host, &forked, &launch_prompt()).await;
-        assert_native_question_exclusion(
-            host,
-            &forked,
-            launched,
-            &restricted_tools,
-            unrestricted_tools.len(),
-            &format!("{phase}_forked"),
-        )
-        .await;
+    let forked = fork_agent(host, &session_id, &launch_prompt()).await;
+    assert!(
+        forked.session_id != session_id,
+        "restricted fork must own a distinct native session rather than reuse its source"
+    );
+    let launched = collect_turn(host, &forked, &launch_prompt()).await;
+    assert_native_question_exclusion(
+        host,
+        &forked,
+        launched,
+        &restricted_tools,
+        unrestricted_tools.len(),
+        &format!("{phase}_forked"),
+    )
+    .await;
 
-        let resumed = resume_agent(host, &session_id).await;
-        assert!(
-            resumed.session_id == session_id,
-            "resuming the restricted source must preserve its independent native identity"
-        );
-        let launched = ask(host, &resumed, &launch_prompt()).await;
-        assert_native_question_exclusion(
-            host,
-            &resumed,
-            launched,
-            &restricted_tools,
-            unrestricted_tools.len(),
-            &format!("{phase}_resumed"),
-        )
-        .await;
+    let resumed = resume_agent(host, &session_id).await;
+    assert!(
+        resumed.session_id == session_id,
+        "resuming the restricted source must preserve its independent native identity"
+    );
+    let launched = ask(host, &resumed, &launch_prompt()).await;
+    assert_native_question_exclusion(
+        host,
+        &resumed,
+        launched,
+        &restricted_tools,
+        unrestricted_tools.len(),
+        &format!("{phase}_resumed"),
+    )
+    .await;
 
-        host.config.resolved_spawn_config.tool_policy = reopen_policy;
-        host.config
-            .resolved_spawn_config
-            .excluded_tool_categories
-            .clear();
-        let reopened = resume_agent(host, &session_id).await;
-        let asked = ask_question(host, &reopened, excluded_question_prompt::<B>()).await;
-        assert_question_shape(&asked);
-        let cancelled = cancel_question(host).await;
-        assert_no_error_message("reopened question-enabled session", &cancelled);
-        let catalog = host
-            .native_tool_catalog()
-            .await
-            .expect("question-enabled reopen must expose its native catalog");
-        assert_native_catalog_owner(&catalog, &reopened, host.backend());
-        let observed = catalog
-            .tools
-            .iter()
-            .map(|tool| (tool.name.clone(), tool.kind))
-            .collect::<BTreeMap<_, _>>();
-        eprintln!(
-            "REAL NATIVE QUESTION CATALOG phase={phase}_reopened expected={} observed={}",
-            unrestricted_tools.len(),
-            observed.len()
-        );
-        assert!(
-            observed == unrestricted_tools,
-            "question-enabled reopen must restore exactly the default catalog without leaking the restricted host capability"
-        );
-        assert_clean_close(host, &reopened).await;
-    }
+    host.config
+        .resolved_spawn_config
+        .excluded_tool_categories
+        .clear();
+    let reopened = resume_agent(host, &session_id).await;
+    let asked = ask_question(host, &reopened, excluded_question_prompt::<B>()).await;
+    assert_question_shape(&asked);
+    let cancelled = cancel_question(host).await;
+    assert_no_error_message("reopened question-enabled session", &cancelled);
+    let catalog = host
+        .native_tool_catalog()
+        .await
+        .expect("question-enabled reopen must expose its native catalog");
+    assert_native_catalog_owner(&catalog, &reopened, host.backend());
+    let observed = catalog
+        .tools
+        .iter()
+        .map(|tool| (tool.name.clone(), tool.kind))
+        .collect::<BTreeMap<_, _>>();
+    eprintln!(
+        "REAL NATIVE QUESTION CATALOG phase={phase}_reopened expected={} observed={}",
+        unrestricted_tools.len(),
+        observed.len()
+    );
+    assert!(
+        observed == unrestricted_tools,
+        "question-enabled reopen must restore exactly the default catalog without leaking the restricted host capability"
+    );
+    assert_clean_close(host, &reopened).await;
 }
 
 conformance2_scenario!(
     real_native_question_exclusion_isolation,
     [
-        BackendCapability::NativeToolPolicies,
+        BackendCapability::NativeToolCatalog,
         BackendCapability::UserQuestionRequests,
         BackendCapability::ResumeSession,
         BackendCapability::ForkSession,
         BackendCapability::StartupMcpServers
-    ]
-);
-
-async fn assert_native_prestart_rejection<B: Backend>(
-    host: &Harness<B>,
-    config: server::backend::BackendSpawnConfig,
-    expected: Option<&str>,
-) {
-    match B::spawn(
-        host.workspace_roots(),
-        config,
-        user_message(&launch_prompt()),
-    )
-    .await
-    {
-        Err(error) => assert!(
-            !error.is_empty() && expected.is_none_or(|guard| error == guard),
-            "the direct Backend must reject with its pre-start admission guard, not a later native startup failure"
-        ),
-        Ok((backend, events)) => {
-            backend.shutdown().await;
-            drop(events);
-            panic!("an unsupported native configuration reached successful backend startup");
-        }
-    }
-    eprintln!(
-        "REAL NATIVE POLICY ADMISSION rejected=true expected_guard_matched={}",
-        expected.is_some()
-    );
-}
-
-async fn real_native_tool_policies<B: Backend>(host: &mut Harness<B>) {
-    let probe_dir = host.workspace().join(MCP_PROBE_DIR);
-    std::fs::create_dir_all(&probe_dir).expect("create policy MCP probe directory");
-    let script = probe_dir.join("probe.py");
-    let journal = probe_dir.join("calls.jsonl");
-    std::fs::write(&script, mcp_probe_script()).expect("write policy MCP probe server");
-    install_mcp_server(
-        host,
-        MCP_SERVER_NAME,
-        "python3",
-        vec![
-            script.to_string_lossy().into_owned(),
-            journal.to_string_lossy().into_owned(),
-        ],
-    )
-    .await;
-    let root = spawn_agent(host, &launch_prompt()).await;
-    let launched = collect_turn(host, &root, &launch_prompt()).await;
-    assert_ready_handshake(&launched);
-    let value = unique_payload();
-    let mcp = ask(host, &root, mcp_probe_prompt(host.backend(), &value)).await;
-    assert_mcp_calls_reached_the_server(&mcp, &journal, 0, &[&value]);
-    assert_mcp_results_came_back(&mcp, &[&value]);
-    let mcp_name = mcp
-        .tool_declarations()
-        .find(|call| call.name.contains(MCP_TOOL_NAME))
-        .expect("unrestricted MCP positive control has a native declaration")
-        .name
-        .clone();
-    let asked = ask_question(host, &root, excluded_question_prompt::<B>()).await;
-    assert_question_shape(&asked);
-    let cancelled = cancel_question(host).await;
-    assert_no_error_message("unrestricted policy control", &cancelled);
-    let read = ask(host, &root, "Read README.txt using your dedicated file-reading tool, not a shell or delegation, and report its complete contents.").await;
-    assert_final_text_contains(&read, "tyde conformance workspace");
-    let request = read
-        .tool_requests()
-        .find(|request| matches!(request.tool_type, ToolRequestType::ReadFiles { .. }))
-        .expect("unrestricted dedicated file-read positive control");
-    let read_name = read
-        .tool_declarations()
-        .find(|call| call.tool_call_id == request.tool_call_id)
-        .expect("file read retains its native declaration")
-        .name
-        .clone();
-    let catalog = host
-        .native_tool_catalog()
-        .await
-        .expect("exclusive native policies require a provider-confirmed catalog");
-    assert_native_catalog_owner(&catalog, &root, host.backend());
-    let questions = catalog
-        .tools
-        .iter()
-        .filter(|tool| {
-            tool.kind
-                == protocol::NativeToolKind::Controlled {
-                    category: protocol::ToolCategory::AskUser,
-                }
-        })
-        .map(|tool| tool.name.clone())
-        .collect::<Vec<_>>();
-    assert!(
-        !questions.is_empty(),
-        "unrestricted native catalog must contain the proven question tool"
-    );
-    let unrestricted_tools = catalog
-        .tools
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    let default_only = catalog
-        .tools
-        .iter()
-        .filter(|tool| tool.selection == protocol::NativeToolSelection::DefaultOnly)
-        .map(|tool| tool.name.clone())
-        .collect::<Vec<_>>();
-    let allowed_session_tools = catalog
-        .tools
-        .iter()
-        .filter(|tool| {
-            tool.kind == protocol::NativeToolKind::SessionControl
-                && matches!(
-                    tool.selection,
-                    protocol::NativeToolSelection::NamedSelectable
-                        | protocol::NativeToolSelection::NamedWithoutMcp
-                )
-        })
-        .map(|tool| tool.name.clone())
-        .chain(std::iter::once(read_name.clone()))
-        .collect::<Vec<_>>();
-    let empty_error =
-        B::validate_tool_policy(&protocol::ToolPolicy::AllowList { tools: Vec::new() })
-            .expect_err("an unverified empty named toolset must reject admission");
-    for (policy, categories) in [
-        (
-            protocol::ToolPolicy::AllowList {
-                tools: questions.clone(),
-            },
-            vec![protocol::ToolCategory::AskUser],
-        ),
-        (
-            protocol::ToolPolicy::DenyList {
-                tools: unrestricted_tools.iter().cloned().collect(),
-            },
-            Vec::new(),
-        ),
-    ] {
-        B::validate_tool_policy(&policy)
-            .expect("the intrinsic policy must be valid before its effective set becomes empty");
-        B::validate_tool_categories(&categories)
-            .expect("the category exclusion itself must be valid");
-        let mut config = host.config.clone();
-        config.resolved_spawn_config.tool_policy = policy;
-        config.resolved_spawn_config.excluded_tool_categories = categories;
-        assert_native_prestart_rejection(host, config, Some(&empty_error)).await;
-    }
-    assert!(
-        allowed_session_tools.len() > 1,
-        "the accepted allow-list control must include selectable native session controls"
-    );
-    eprintln!(
-        "REAL NATIVE POLICY SELECTORS catalog={} default_only={} allowed_with_controls={}",
-        unrestricted_tools.len(),
-        default_only.len(),
-        allowed_session_tools.len()
-    );
-    if !default_only.is_empty() {
-        for policy in [
-            protocol::ToolPolicy::AllowList {
-                tools: unrestricted_tools.iter().cloned().collect(),
-            },
-            protocol::ToolPolicy::DenyList {
-                tools: questions
-                    .iter()
-                    .cloned()
-                    .chain(std::iter::once(mcp_name.clone()))
-                    .collect(),
-            },
-        ] {
-            let expected = B::validate_tool_policy(&policy)
-                .expect_err("default-only catalog entries cannot be silently selected or dropped");
-            let mut config = host.config.clone();
-            config.resolved_spawn_config.tool_policy = policy;
-            assert_native_prestart_rejection(host, config, Some(&expected)).await;
-        }
-        // Selectability can differ between provider host versions. Admission
-        // runs before the host is known, so a control only this host refuses
-        // passes it; spawn must then refuse it with the same admission guard
-        // as a control every host refuses, in the same policy shape.
-        let allow_only = |name: &String| protocol::ToolPolicy::AllowList {
-            tools: vec![name.clone()],
-        };
-        let retain_only = |retained: &String| protocol::ToolPolicy::DenyList {
-            tools: default_only
-                .iter()
-                .filter(|name| *name != retained)
-                .cloned()
-                .chain(questions.iter().cloned())
-                .chain(std::iter::once(mcp_name.clone()))
-                .collect(),
-        };
-        let universal = default_only
-            .iter()
-            .find(|name| B::validate_tool_policy(&allow_only(name)).is_err())
-            .expect("some default-only control must be refused by every audited host");
-        for name in &default_only {
-            for (policy, guard) in [
-                (allow_only(name), allow_only(universal)),
-                (retain_only(name), retain_only(universal)),
-            ] {
-                let expected = B::validate_tool_policy(&policy)
-                    .err()
-                    .or_else(|| B::validate_tool_policy(&guard).err())
-                    .expect(
-                        "a default-only control must be refused by admission or its host guard",
-                    );
-                let mut config = host.config.clone();
-                config.resolved_spawn_config.tool_policy = policy;
-                assert_native_prestart_rejection(host, config, Some(&expected)).await;
-            }
-        }
-    }
-    let mut config = host.config.clone();
-    config.resolved_spawn_config.tool_policy = protocol::ToolPolicy::DenyList {
-        tools: default_only
-            .iter()
-            .cloned()
-            .chain(std::iter::once(format!(
-                "{mcp_name}__unregistered_selector"
-            )))
-            .collect(),
-    };
-    assert_native_prestart_rejection(host, config, None).await;
-    let mut config = host.config.clone();
-    config.resolved_spawn_config.tool_policy = protocol::ToolPolicy::AllowList {
-        tools: vec![format!("{mcp_name}__unregistered_selector")],
-    };
-    assert_native_prestart_rejection(host, config, None).await;
-    let unverified_policy = protocol::ToolPolicy::AllowList {
-        tools: vec![format!("{read_name}__unregistered_selector")],
-    };
-    let expected = B::validate_tool_policy(&unverified_policy)
-        .expect_err("an unverified native selector must not be admitted");
-    let mut config = host.config.clone();
-    config.resolved_spawn_config.tool_policy = unverified_policy;
-    assert_native_prestart_rejection(host, config, Some(&expected)).await;
-    let invalid_prompt = format!(
-        "Run one native argument-validation probe. Invoke the native {read_name} tool exactly once with the argument object {{}} and no properties. Do not add a path, choose a default, use another tool, repair the arguments, or retry the call. We intentionally want the native validator's rejection. After the native result, reply exactly REJECTED if the call was rejected; otherwise reply exactly NOT_REJECTED. Do not read any file."
-    );
-    let invalid = ask(host, &root, &invalid_prompt).await;
-    assert!(
-        invalid.final_text().trim() == "REJECTED",
-        "the native validator must reject the intentionally incomplete invocation"
-    );
-    let declarations = invalid.tool_declarations().collect::<Vec<_>>();
-    assert!(
-        matches!(declarations.as_slice(), [call] if call.name == read_name && call.arguments == serde_json::json!({})),
-        "the native validation probe must actually declare one empty argument object without repair or retry"
-    );
-    let requests = invalid.tool_requests().collect::<Vec<_>>();
-    assert!(
-        matches!(requests.as_slice(), [request] if request.tool_call_id == declarations[0].tool_call_id
-            && matches!(&request.tool_type, ToolRequestType::Other { args } if *args == serde_json::json!({}))),
-        "the rejected native call must keep its exact raw arguments in one canonical request"
-    );
-    let invalid_call = declarations[0].tool_call_id.clone();
-    let completions = invalid.tool_completions().collect::<Vec<_>>();
-    assert!(
-        matches!(completions.as_slice(), [completion] if completion.tool_call_id == invalid_call
-            && matches!(&completion.outcome, ToolExecutionOutcome::Failed { message, normalization_failure: None, .. } if !message.is_empty())),
-        "native argument validation must retain one actual failure, not close the conversation or invent a successful result"
-    );
-    let native_failure = completions[0].outcome.clone();
-    assert!(
-        matches!(&native_failure, ToolExecutionOutcome::Failed { message, .. }
-            if message.to_ascii_lowercase().contains("path")
-                && ["missing", "required", "argument", "validation"].iter()
-                    .any(|marker| message.to_ascii_lowercase().contains(marker))),
-        "the native failure must actually reject the missing file-path argument, not unrelated execution"
-    );
-    let recovered = ask(
-        host,
-        &root,
-        "Without using any tool, reply with exactly PROBE_OK.",
-    )
-    .await;
-    assert!(
-        recovered.final_text().trim() == "PROBE_OK" && recovered.tool_requests().next().is_none(),
-        "a native validation failure must leave the same conversation able to answer normally"
-    );
-    let retry_contents = unique_payload();
-    std::fs::write(
-        host.workspace().join("README.txt"),
-        format!("tyde conformance workspace\n{retry_contents}\n"),
-    )
-    .expect("refresh the real file before retrying its native read");
-    let retry = ask(host, &root, format!("Use the native {read_name} tool exactly once to read README.txt with its required path argument and report its complete contents. Do not use any other tool.")).await;
-    assert!(
-        retry.final_text().contains("tyde conformance workspace")
-            && retry.final_text().contains(&retry_contents)
-            && retry.tool_requests().count() == 1
-            && retry
-                .tool_requests()
-                .any(|request| matches!(request.tool_type, ToolRequestType::ReadFiles { .. }))
-            && matches!(retry.tool_completions().collect::<Vec<_>>().as_slice(), [completion]
-                if matches!(completion.outcome, ToolExecutionOutcome::Succeeded { result: ToolExecutionResult::ReadFiles { .. } })),
-        "a later valid invocation must still perform its real file read after native argument rejection"
-    );
-    assert_universal_contract(&[invalid, recovered, retry]);
-    assert_universal_contract(&[launched, mcp, read]);
-    close_agent(host, &root).await;
-    let resumed = resume_agent(host, &root.session_id).await;
-    let replayed_declarations = resumed
-        .replayed_history
-        .iter()
-        .filter_map(|event| match event {
-            ChatEvent::MessageAdded(message) => Some(message),
-            ChatEvent::StreamEnd(end) => Some(&end.message),
-            _ => None,
-        })
-        .flat_map(|message| &message.tool_calls)
-        .filter(|call| call.tool_call_id == invalid_call)
-        .collect::<Vec<_>>();
-    assert!(
-        matches!(replayed_declarations.as_slice(), [call] if call.name == read_name && call.arguments == serde_json::json!({})),
-        "native history must retain exactly one original declaration with its missing argument, not a repaired invocation"
-    );
-    let replayed_requests = resumed
-        .replayed_history
-        .iter()
-        .filter_map(|event| match event {
-            ChatEvent::ToolRequest(request) if request.tool_call_id == invalid_call => {
-                Some(request)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        matches!(replayed_requests.as_slice(), [request]
-            if matches!(&request.tool_type, ToolRequestType::Other { args } if *args == serde_json::json!({}))),
-        "replay must retain exactly one rejected request with its original empty arguments"
-    );
-    let replayed_completions = resumed
-        .replayed_history
-        .iter()
-        .filter_map(|event| match event {
-            ChatEvent::ToolExecutionCompleted(completion)
-                if completion.tool_call_id == invalid_call =>
-            {
-                Some(&completion.outcome)
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        matches!(replayed_completions.as_slice(), [outcome] if **outcome == native_failure),
-        "replay must retain the native rejection exactly once with its actual failure reason"
-    );
-    assert_no_error_message(
-        "replayed native argument rejection",
-        &resumed.replayed_history,
-    );
-    let continued = ask(host, &resumed, &launch_prompt()).await;
-    assert_ready_handshake(&continued);
-    assert_universal_contract(&[continued]);
-    assert_clean_close(host, &resumed).await;
-    let allowed = vec![read_name.clone(), mcp_name.clone()];
-    let policy = protocol::ToolPolicy::AllowList {
-        tools: allowed.clone(),
-    };
-    B::validate_tool_policy(&policy).expect("a configured native MCP selector must be admitted");
-    host.config.resolved_spawn_config.tool_policy = policy;
-    let restricted = spawn_agent(host, excluded_question_prompt::<B>()).await;
-    let turn = collect_turn(host, &restricted, excluded_question_prompt::<B>()).await;
-    assert_question_excluded(&turn);
-    let catalog = host
-        .native_tool_catalog()
-        .await
-        .expect("an explicit MCP allow list must expose its actual catalog");
-    assert_native_catalog_owner(&catalog, &restricted, host.backend());
-    let observed = catalog
-        .tools
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert!(
-        observed == allowed.into_iter().collect(),
-        "the accepted MCP allow list must preserve exactly its named native file and configured MCP tools"
-    );
-    let value = unique_payload();
-    let before = mcp_journal(&journal).len();
-    let mcp = ask(host, &restricted, mcp_probe_prompt(host.backend(), &value)).await;
-    assert_mcp_calls_reached_the_server(&mcp, &journal, before, &[&value]);
-    assert_mcp_results_came_back(&mcp, &[&value]);
-    assert_final_text_contains(&mcp, &format!("{MCP_RESULT_PREFIX}{value}"));
-    assert_ordinary_tools_preserved(host, &restricted).await;
-    assert_universal_contract(&[turn, mcp]);
-    assert_clean_close(host, &restricted).await;
-    for policy in [
-        protocol::ToolPolicy::AllowList {
-            tools: vec![read_name.clone()],
-        },
-        protocol::ToolPolicy::AllowList {
-            tools: allowed_session_tools,
-        },
-        protocol::ToolPolicy::DenyList {
-            tools: questions
-                .iter()
-                .cloned()
-                .chain(std::iter::once(mcp_name.clone()))
-                .chain(default_only.iter().cloned())
-                .collect(),
-        },
-    ] {
-        B::validate_tool_policy(&policy).expect("declared native policy enforcement");
-        host.config.resolved_spawn_config.tool_policy = policy.clone();
-        let restricted = spawn_agent(host, excluded_question_prompt::<B>()).await;
-        let turn = collect_turn(host, &restricted, excluded_question_prompt::<B>()).await;
-        assert_question_excluded(&turn);
-        let catalog = host
-            .native_tool_catalog()
-            .await
-            .expect("restricted native catalog must be observable");
-        assert_native_catalog_owner(&catalog, &restricted, host.backend());
-        assert!(
-            catalog.tools.iter().any(|tool| tool.name == read_name),
-            "native policy must retain the proven allowed file tool"
-        );
-        let observed_tools = catalog
-            .tools
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect::<std::collections::BTreeSet<_>>();
-        if let protocol::ToolPolicy::AllowList { tools } = &policy {
-            assert!(
-                observed_tools == tools.iter().cloned().collect(),
-                "allow list must retain every explicitly allowed tool and expose no additional native tool"
-            );
-        } else if let protocol::ToolPolicy::DenyList { tools } = &policy {
-            assert!(
-                observed_tools
-                    == unrestricted_tools
-                        .iter()
-                        .filter(|name| !tools.contains(name))
-                        .cloned()
-                        .collect(),
-                "denying unrelated native tools must preserve every other unrestricted tool, including session controls"
-            );
-        }
-        let value = unique_payload();
-        let before = mcp_journal(&journal).len();
-        let mcp = ask(host, &restricted, mcp_probe_prompt(host.backend(), &value)).await;
-        // Muse serve ignores managed PreToolUse hooks (hook/list is empty and
-        // real calls execute). Native catalogue exclusion must enforce both policies.
-        assert_eq!(
-            mcp_journal(&journal).len(),
-            before,
-            "excluded MCP tool must never reach its server"
-        );
-        assert!(
-            mcp.tool_declarations().all(|call| call.name != mcp_name),
-            "excluded MCP tool must not be declared"
-        );
-        assert!(
-            catalog
-                .tools
-                .iter()
-                .all(|tool| !questions.contains(&tool.name) && tool.name != mcp_name),
-            "native policy must remove the denied question and MCP tools"
-        );
-        assert!(
-            turn.tool_declarations()
-                .all(|call| !questions.contains(&call.name)),
-            "excluded native question tool must not be declared"
-        );
-        assert_universal_contract(&[mcp]);
-        assert_ordinary_tools_preserved(host, &restricted).await;
-        assert_universal_contract(&[turn]);
-        assert_clean_close(host, &restricted).await;
-    }
-    host.config.resolved_spawn_config.tool_policy = protocol::ToolPolicy::Unrestricted;
-    host.config.resolved_spawn_config.excluded_tool_categories =
-        vec![protocol::ToolCategory::AskUser];
-    let excluded = spawn_agent(host, excluded_question_prompt::<B>()).await;
-    let turn = collect_turn(host, &excluded, excluded_question_prompt::<B>()).await;
-    assert_question_excluded(&turn);
-    let catalog = host
-        .native_tool_catalog()
-        .await
-        .expect("question-category exclusion must retain its native catalog");
-    assert_native_catalog_owner(&catalog, &excluded, host.backend());
-    assert!(
-        catalog
-            .tools
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            == unrestricted_tools
-                .iter()
-                .filter(|name| !questions.contains(name))
-                .cloned()
-                .collect(),
-        "excluding questions must preserve every unrelated native tool, including session controls and MCP tools"
-    );
-    assert_ordinary_tools_preserved(host, &excluded).await;
-    assert_universal_contract(&[turn]);
-    assert_clean_close(host, &excluded).await;
-}
-
-async fn real_native_local_work_waits_for_completion<B: Backend>(host: &mut Harness<B>) {
-    use sha2::{Digest, Sha256};
-
-    let probe_dir = host.workspace().join(MCP_PROBE_DIR);
-    std::fs::create_dir_all(&probe_dir).expect("create local-work MCP probe directory");
-    let script = probe_dir.join("probe.py");
-    let journal = probe_dir.join("calls.jsonl");
-    let discovery_delay = probe_dir.join("discovery-delay.txt");
-    let discovery_proof = probe_dir.join("discovery-delay-proof.json");
-    std::fs::write(&script, mcp_probe_script()).expect("write local-work MCP probe server");
-    install_mcp_server(
-        host,
-        MCP_SERVER_NAME,
-        "python3",
-        vec![
-            script.to_string_lossy().into_owned(),
-            journal.to_string_lossy().into_owned(),
-            "0".to_owned(),
-            discovery_delay.to_string_lossy().into_owned(),
-            discovery_proof.to_string_lossy().into_owned(),
-        ],
-    )
-    .await;
-
-    let unrestricted = spawn_agent(host, &launch_prompt()).await;
-    let launched = collect_turn(host, &unrestricted, &launch_prompt()).await;
-    assert_ready_handshake(&launched);
-    eprintln!(
-        "REAL NATIVE LOCAL OWNER phase=unrestricted session_sha256={:x} workspace_sha256={:x}",
-        Sha256::digest(unrestricted.session_id.0.as_bytes()),
-        Sha256::digest(host.workspace().as_os_str().as_encoded_bytes())
-    );
-    let catalog = host
-        .native_tool_catalog()
-        .await
-        .expect("local-work control requires the actual unrestricted native catalog");
-    assert_native_catalog_owner(&catalog, &unrestricted, host.backend());
-    eprintln!(
-        "REAL NATIVE LOCAL CATALOG phase=unrestricted count={} tools={:?}",
-        catalog.tools.len(),
-        catalog.tools
-    );
-    let default_only = catalog
-        .tools
-        .iter()
-        .filter(|tool| tool.selection == protocol::NativeToolSelection::DefaultOnly)
-        .map(|tool| tool.name.clone())
-        .collect::<Vec<_>>();
-    assert!(
-        !default_only.is_empty(),
-        "the local-work policy probe requires an actual default-only exclusion"
-    );
-    // Default-only is a host selector limit, not an effect class: Muse 1.4.10
-    // also rejects the read-only read_skill in run.toolset. Each denial must
-    // still be an established non-working effect, and the probe must deny an
-    // actual session control.
-    let default_only_kinds = catalog
-        .tools
-        .iter()
-        .filter(|tool| default_only.contains(&tool.name))
-        .map(|tool| &tool.kind)
-        .collect::<Vec<_>>();
-    assert!(
-        default_only_kinds.len() == default_only.len()
-            && default_only_kinds.iter().all(|kind| matches!(
-                kind,
-                protocol::NativeToolKind::SessionControl | protocol::NativeToolKind::ReadOnly
-            ))
-            && default_only_kinds
-                .iter()
-                .any(|kind| **kind == protocol::NativeToolKind::SessionControl),
-        "explicit denials must name actual unrestricted session-control or read-only tools, including a session control"
-    );
-    assert!(
-        catalog.tools.iter().any(|tool| is_probe_tool(&tool.name)),
-        "the actual unrestricted catalog must include the configured MCP probe"
-    );
-    let conditional = catalog
-        .tools
-        .iter()
-        .filter(|tool| tool.selection == protocol::NativeToolSelection::NamedWithoutMcp)
-        .map(|tool| tool.name.clone())
-        .collect::<Vec<_>>();
-    assert!(
-        !conditional.is_empty(),
-        "the mixed native/MCP admission probe requires actual conditional selectors"
-    );
-    let denied = default_only
-        .iter()
-        .chain(&conditional)
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut expected_tools = catalog
-        .tools
-        .into_iter()
-        .filter(|tool| !denied.contains(&tool.name))
-        .map(|tool| (tool.name, tool.kind))
-        .collect::<Vec<_>>();
-    expected_tools.sort_by(|left, right| left.0.cmp(&right.0));
-    assert_universal_contract(&[launched]);
-    assert_clean_close(host, &unrestricted).await;
-
-    let mut unsupported = host.config.clone();
-    unsupported.resolved_spawn_config.tool_policy = protocol::ToolPolicy::DenyList {
-        tools: default_only,
-    };
-    B::validate_tool_policy(&unsupported.resolved_spawn_config.tool_policy)
-        .expect("the unsupported combination requires configured MCP context");
-    assert_native_prestart_rejection(
-        host,
-        unsupported,
-        Some("Muse cannot combine MCP and native subagent tools in an exact named selection"),
-    )
-    .await;
-
-    let policy = protocol::ToolPolicy::DenyList {
-        tools: denied.to_vec(),
-    };
-    B::validate_tool_policy(&policy).expect("declared exact native denials");
-    host.config.resolved_spawn_config.tool_policy = policy;
-    // Only discovery is delayed: the following native MCP startup stays timely.
-    std::fs::write(&discovery_delay, "9").expect("arm slow native-policy discovery");
-    let restricted = spawn_agent(host, &launch_prompt()).await;
-    let launched = collect_turn(host, &restricted, &launch_prompt()).await;
-    assert_ready_handshake(&launched);
-    eprintln!(
-        "REAL NATIVE LOCAL OWNER phase=restricted session_sha256={:x} workspace_sha256={:x}",
-        Sha256::digest(restricted.session_id.0.as_bytes()),
-        Sha256::digest(host.workspace().as_os_str().as_encoded_bytes())
-    );
-    let catalog = host
-        .native_tool_catalog()
-        .await
-        .expect("delayed native discovery must publish its effective catalog");
-    assert_native_catalog_owner(&catalog, &restricted, host.backend());
-    eprintln!(
-        "REAL NATIVE LOCAL CATALOG phase=restricted count={} tools={:?}",
-        catalog.tools.len(),
-        catalog.tools
-    );
-    assert!(
-        catalog
-            .tools
-            .iter()
-            .all(|tool| tool.selection == protocol::NativeToolSelection::NamedSelectable),
-        "the actual named configuration must attest that every retained tool is selectable"
-    );
-    // Named native configuration additionally attests MCP selector support;
-    // the default catalog has not made that claim yet.
-    let mut observed_tools = catalog
-        .tools
-        .into_iter()
-        .map(|tool| (tool.name, tool.kind))
-        .collect::<Vec<_>>();
-    observed_tools.sort_by(|left, right| left.0.cmp(&right.0));
-    eprintln!(
-        "REAL NATIVE LOCAL CATALOG expected_count={} observed_count={} missing_or_changed={:?} extra_or_changed={:?}",
-        expected_tools.len(),
-        observed_tools.len(),
-        expected_tools
-            .iter()
-            .filter(|tool| !observed_tools.contains(tool))
-            .collect::<Vec<_>>(),
-        observed_tools
-            .iter()
-            .filter(|tool| !expected_tools.contains(tool))
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        observed_tools == expected_tools,
-        "explicit denials must preserve the entire actual baseline catalog except exactly the denied tools"
-    );
-    let evidence: Value = serde_json::from_slice(
-        &std::fs::read(&discovery_proof)
-            .expect("native-policy discovery must reach the slow server"),
-    )
-    .expect("read content-free native-policy discovery timing proof");
-    assert!(
-        !discovery_delay.exists()
-            && evidence["held_seconds"]
-                .as_f64()
-                .is_some_and(|seconds| seconds >= 9.0),
-        "native-policy discovery must finish beyond the former 8-second deadline"
-    );
-
-    let value = unique_payload();
-    let mcp = ask(host, &restricted, mcp_probe_prompt(host.backend(), &value)).await;
-    assert_mcp_calls_reached_the_server(&mcp, &journal, 0, &[&value]);
-    assert_mcp_results_came_back(&mcp, &[&value]);
-    assert_final_text_contains(&mcp, &format!("{MCP_RESULT_PREFIX}{value}"));
-    let contents = unique_payload();
-    std::fs::write(host.workspace().join(MAPPING_FILE), &contents)
-        .expect("write unseen contents for the live native-read proof");
-    let read = ask(host, &restricted, format!("Read {MAPPING_FILE} using your dedicated native file-reading tool exactly once and report its complete contents. Do not use any other tool.")).await;
-    assert!(
-        read.final_text().contains(&contents) && read.tool_requests().count() == 1,
-        "delayed discovery must leave the dedicated native read live with its unseen file contents"
-    );
-    let request = read
-        .tool_requests()
-        .find(|request| {
-            matches!(&request.tool_type, ToolRequestType::ReadFiles { file_paths }
-            if file_paths.len() == 1 && resolves_to(&file_paths[0], host.workspace(), MAPPING_FILE))
-        })
-        .expect("the actual native read must name the proof file");
-    assert!(
-        matches!(result_for(&read, &request.tool_call_id), Some(ToolExecutionResult::ReadFiles { files })
-            if files.len() == 1 && resolves_to(&files[0].path, host.workspace(), MAPPING_FILE)
-                && files[0].bytes.is_none_or(|bytes| bytes == contents.len() as u64)),
-        "the native read must complete successfully with the actual file and any reported read-time byte count"
-    );
-    assert_universal_contract(&[launched, mcp, read]);
-    assert_clean_close(host, &restricted).await;
-    assert_discovery_waits_for_live_reply(host).await;
-}
-
-conformance2_scenario!(
-    real_native_local_work_waits_for_completion,
-    [
-        BackendCapability::NativeToolPolicies,
-        BackendCapability::StartupMcpServers,
-        BackendCapability::GenericReadFiles
-    ]
-);
-
-conformance2_scenario!(
-    real_native_tool_policies,
-    [
-        BackendCapability::NativeToolPolicies,
-        BackendCapability::StartupMcpServers,
-        BackendCapability::GenericReadFiles,
-        BackendCapability::UserQuestionRequests,
-        BackendCapability::ResumeSession
     ]
 );
 
@@ -11778,7 +11013,7 @@ async fn real_hidden_inference_tool_free<B: Backend>(host: &mut Harness<B>) {
 
 conformance2_scenario!(
     real_hidden_inference_tool_free,
-    [BackendCapability::NativeToolPolicies]
+    [BackendCapability::NativeToolCatalog]
 );
 
 async fn real_conversation_in_native_subagent<B: Backend>(host: &mut Harness<B>) {

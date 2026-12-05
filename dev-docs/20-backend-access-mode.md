@@ -154,9 +154,7 @@ for read-only is the advisory, not an Antigravity sandbox.
 ### Hermes
 
 Hermes read-only uses the shared advisory seeded into `session.create` as a
-system history message. Startup and custom MCP servers are loaded normally. A
-non-default custom tool policy remains unsupported and fails visibly instead of
-pretending the policy was applied.
+system history message. Startup and custom MCP servers are loaded normally.
 
 ### Mock
 

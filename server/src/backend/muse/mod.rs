@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use protocol::{
     AgentInput, BackendKind, NativeToolCatalog, SelectOption, SendMessagePayload, SessionId,
     SessionSettingField, SessionSettingFieldType, SessionSettingValue, SessionSettingsSchema,
-    SessionSettingsValues, ToolCategory, ToolPolicy,
+    SessionSettingsValues, ToolCategory,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -68,10 +68,9 @@ impl MuseBackend {
             .first()
             .ok_or("Muse requires a workspace root")?
             .clone();
-        if config.execution_mode == super::BackendExecutionMode::InferenceOnly {
+        if config.tools_disabled() {
             validate_inference_only(&config, source.is_some())?;
         } else {
-            Self::validate_tool_policy(&config.resolved_spawn_config.tool_policy)?;
             Self::validate_tool_categories(&config.resolved_spawn_config.excluded_tool_categories)?;
         }
         if !config.backend_config.0.is_empty() {
@@ -79,7 +78,7 @@ impl MuseBackend {
                 "Muse does not expose mutable backend configuration through Tyde".to_owned(),
             );
         }
-        let (mut connection, mut notifications, mut host) = launch(&config).await?;
+        let (mut connection, mut notifications) = launch(&config).await?;
         let models: Models = connection.typed("model/list", json!({})).await?;
         let mut settings = Self::resolve_session_settings(&config);
         let requested_model = matches!(
@@ -145,7 +144,7 @@ impl MuseBackend {
         if fork {
             let fork_id = opened.session.session_id.clone();
             connection.close().await?;
-            (connection, notifications, host) = launch(&config).await?;
+            (connection, notifications) = launch(&config).await?;
             opened = connection.typed("session/resume", json!({"commandId":self::command_id(),"sessionId":fork_id,"history":"snapshot","config":mcp})).await?;
         }
         if source.is_some() && !requested_model {
@@ -205,7 +204,6 @@ impl MuseBackend {
             events,
             opened,
             actor::Served {
-                host,
                 models: models.models,
             },
             config,
@@ -293,7 +291,7 @@ impl Backend for MuseBackend {
             BackendCapability::UserQuestionRequests,
             BackendCapability::UserQuestionHistory,
             BackendCapability::StructuredUserQuestionAnswers,
-            BackendCapability::NativeToolPolicies,
+            BackendCapability::NativeToolCatalog,
             BackendCapability::OpaqueToolProgress,
             BackendCapability::RetryTelemetry,
             BackendCapability::CapacityTelemetry,
@@ -334,15 +332,11 @@ impl Backend for MuseBackend {
         }
         Ok(())
     }
-    fn validate_tool_policy(policy: &ToolPolicy) -> Result<(), String> {
-        validate_policy(policy, self::tools::admission_selection)
-    }
-
     async fn discover_in_workspace(
         context: &BackendProbeContext,
     ) -> Result<BackendDiscovery, BackendDiscoveryError> {
         let program = context.program.as_deref().unwrap_or("muse");
-        let (connection, _notifications, _host) = connect(
+        let (connection, _notifications) = connect(
             program,
             &[
                 "serve".to_owned(),
@@ -449,7 +443,7 @@ impl Backend for MuseBackend {
             sessions: Vec<wire::Session>,
             next_cursor: Option<String>,
         }
-        let (connection, _notifications, _host) = connect(
+        let (connection, _notifications) = connect(
             context.program.as_deref().unwrap_or("muse"),
             &[
                 "serve".to_owned(),
@@ -572,10 +566,6 @@ fn validate_inference_only(config: &BackendSpawnConfig, resuming: bool) -> Resul
     if resuming {
         return Err("Muse inference-only execution requires a fresh session".to_owned());
     }
-    if !matches!(&config.resolved_spawn_config.tool_policy, ToolPolicy::AllowList { tools } if tools.is_empty())
-    {
-        return Err("Muse inference-only execution requires an empty tool allow-list".to_owned());
-    }
     if !config.startup_mcp_servers.is_empty() {
         return Err("Muse inference-only execution cannot attach MCP servers".to_owned());
     }
@@ -608,7 +598,7 @@ const INFERENCE_ONLY_ARGS: [&str; 17] = [
 ];
 
 async fn launch(config: &BackendSpawnConfig) -> Result<Launched, String> {
-    if config.execution_mode == super::BackendExecutionMode::InferenceOnly {
+    if config.tools_disabled() {
         let args = INFERENCE_ONLY_ARGS.map(str::to_owned);
         tracing::debug!(
             overrides = args.len(),
@@ -616,53 +606,16 @@ async fn launch(config: &BackendSpawnConfig) -> Result<Launched, String> {
         );
         return connect("muse", &args, None, false).await;
     }
-    let mut args = vec![
+    let args = vec![
         "serve".to_owned(),
         "--trust-workspace".to_owned(),
         "--contributor-mode".to_owned(),
         "off".to_owned(),
     ];
-    if !named_toolset_required(config) {
-        return connect("muse", &args, None, user_input_dialogs(config)).await;
-    }
-    // Hosts differ in which selectors run.toolset accepts, so the named
-    // toolset is derived for the host identified by its served schema.
-    let (identified, _notifications, host) = connect(
-        "muse",
-        &[
-            "serve".to_owned(),
-            "--contributor-mode".to_owned(),
-            "off".to_owned(),
-        ],
-        None,
-        false,
-    )
-    .await?;
-    identified.close().await?;
-    validate_policy(&config.resolved_spawn_config.tool_policy, |name| {
-        self::tools::selection(name, &[], host)
-    })?;
-    let toolset = toolset(config, host).await?;
-    args.extend([
-        "-c".to_owned(),
-        format!(
-            "run.toolset={}",
-            serde_json::to_string(&toolset).map_err(|error| error.to_string())?
-        ),
-    ]);
-    let launched = connect("muse", &args, None, user_input_dialogs(config)).await?;
-    if launched.2 != host {
-        launched.0.shutdown();
-        return Err("The Muse host changed between named toolset derivation and launch".to_owned());
-    }
-    Ok(launched)
+    connect("muse", &args, None, user_input_dialogs(config)).await
 }
 
-type Launched = (
-    Connection,
-    mpsc::UnboundedReceiver<transport::Incoming>,
-    self::tools::Host,
-);
+type Launched = (Connection, mpsc::UnboundedReceiver<transport::Incoming>);
 
 async fn connect(
     program: &str,
@@ -672,12 +625,6 @@ async fn connect(
 ) -> Result<Launched, String> {
     let (connection, notifications) = Connection::spawn(program, args, customization).await?;
     let hello=connection.request("initialize",json!({"clientInfo":{"name":"tyde","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true,"requestedCapabilities":["rawLog","sessionMcp"],"userInputDialogs":user_input_dialogs}})).await.map_err(|error|error.to_string())?;
-    let host = hello
-        .pointer("/schema/fingerprint")
-        .and_then(Value::as_str)
-        .and_then(self::tools::host)
-        .filter(|_| hello.pointer("/schema/version").and_then(Value::as_u64) == Some(1))
-        .ok_or("Muse's served MSP schema is not supported; this adapter requires a validated 1.4.6/1.4.7/1.4.10 schema")?;
     let grants = hello
         .get("grantedCapabilities")
         .and_then(Value::as_array)
@@ -694,12 +641,7 @@ async fn connect(
         .notify("initialized", json!({}))
         .await
         .map_err(|error| error.to_string())?;
-    tracing::info!(
-        schema_version = 1,
-        ?host,
-        "Muse native protocol initialized with authoritative transcript access"
-    );
-    Ok((connection, notifications, host))
+    Ok((connection, notifications))
 }
 
 fn mcp_config(servers: &[super::StartupMcpServer]) -> Result<Value, String> {
@@ -771,213 +713,8 @@ async fn saved_active_goal(connection: &Connection, source: &SessionId) -> Resul
 }
 
 fn user_input_dialogs(config: &BackendSpawnConfig) -> bool {
-    let resolved = &config.resolved_spawn_config;
-    !resolved
+    !config
+        .resolved_spawn_config
         .excluded_tool_categories
         .contains(&ToolCategory::AskUser)
-        && match &resolved.tool_policy {
-            ToolPolicy::DenyList { tools } => !tools
-                .iter()
-                .flat_map(|name| self::tools::policy_names(name))
-                .any(|name| name == "request_user_input"),
-            ToolPolicy::Unrestricted | ToolPolicy::AllowList { .. } => true,
-        }
-}
-
-fn named_toolset_required(config: &BackendSpawnConfig) -> bool {
-    let resolved = &config.resolved_spawn_config;
-    !(self::tools::question_only_policy(&resolved.tool_policy)
-        && resolved
-            .excluded_tool_categories
-            .iter()
-            .all(|category| *category == ToolCategory::AskUser))
-}
-
-fn validate_policy(
-    policy: &ToolPolicy,
-    selection: impl Fn(&str) -> protocol::NativeToolSelection,
-) -> Result<(), String> {
-    match policy {
-        ToolPolicy::Unrestricted => Ok(()),
-        ToolPolicy::AllowList { tools } | ToolPolicy::DenyList { tools } => {
-            let allow_list = matches!(policy, ToolPolicy::AllowList { .. });
-            if allow_list && tools.is_empty() {
-                return Err("Muse has no verified empty named toolset".to_owned());
-            }
-            let mut normalized = Vec::new();
-            for name in tools {
-                if name.contains(['*', '?', '[', ']']) {
-                    return Err("Muse tool policies require exact native tool names".to_owned());
-                }
-                for native in self::tools::policy_names(name) {
-                    match selection(&native) {
-                        protocol::NativeToolSelection::NamedSelectable
-                        | protocol::NativeToolSelection::NamedWithoutMcp => {}
-                        protocol::NativeToolSelection::DefaultOnly if !allow_list => {}
-                        protocol::NativeToolSelection::DefaultOnly => {
-                            return Err(
-                                "Muse cannot select default-only controls in an exact allow list"
-                                    .to_owned(),
-                            );
-                        }
-                        protocol::NativeToolSelection::Unverified => {
-                            // Per-session MCP identities require the configured inventory,
-                            // not just this context-free policy definition.
-                            if !self::tools::mcp_selector_reference(&native) {
-                                return Err("Muse policy references an unverified native selector"
-                                    .to_owned());
-                            }
-                        }
-                    }
-                    normalized.push(native);
-                }
-            }
-            if !allow_list
-                && !self::tools::question_only_policy(policy)
-                && self::tools::NATIVE_TOOLS.iter().any(|name| {
-                    selection(name) == protocol::NativeToolSelection::DefaultOnly
-                        && !normalized.iter().any(|denied| denied.as_str() == *name)
-                })
-            {
-                return Err(
-                    "Muse named deny lists must explicitly deny every default-only control"
-                        .to_owned(),
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
-async fn toolset(
-    config: &BackendSpawnConfig,
-    host: self::tools::Host,
-) -> Result<Vec<String>, String> {
-    let resolved = &config.resolved_spawn_config;
-    let references = match &resolved.tool_policy {
-        ToolPolicy::Unrestricted => Vec::new(),
-        ToolPolicy::AllowList { tools } | ToolPolicy::DenyList { tools } => tools
-            .iter()
-            .flat_map(|tool| self::tools::policy_names(tool))
-            .collect::<Vec<_>>(),
-    };
-    let needs_mcp = !matches!(resolved.tool_policy, ToolPolicy::AllowList { .. })
-        || references
-            .iter()
-            .any(|name| self::tools::mcp_selector_reference(name));
-    let mcp_names = if needs_mcp {
-        configured_mcp_selectors(config).await?
-    } else {
-        Vec::new()
-    };
-    if references
-        .iter()
-        .any(|name| self::tools::mcp_selector_reference(name) && !mcp_names.contains(name))
-    {
-        return Err(
-            "Muse policy references a tool absent from its configured MCP inventory".to_owned(),
-        );
-    }
-    let mut names = match &resolved.tool_policy {
-        ToolPolicy::AllowList { tools } => tools
-            .iter()
-            .flat_map(|tool| self::tools::policy_names(tool))
-            .collect::<Vec<_>>(),
-        ToolPolicy::Unrestricted | ToolPolicy::DenyList { .. } => {
-            let mut names = self::tools::NATIVE_TOOLS
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect::<Vec<_>>();
-            names.extend(mcp_names.iter().cloned());
-            names
-        }
-    };
-    if let ToolPolicy::DenyList { tools } = &resolved.tool_policy {
-        let denied = tools
-            .iter()
-            .flat_map(|tool| self::tools::policy_names(tool))
-            .collect::<Vec<_>>();
-        names.retain(|name| !denied.contains(name));
-    }
-    names.retain(|name| {
-        let kind = self::tools::kind(name);
-        if let protocol::NativeToolKind::Controlled { category } = kind
-            && resolved.excluded_tool_categories.contains(&category)
-        {
-            return false;
-        }
-        true
-    });
-    names.sort();
-    names.dedup();
-    if names.is_empty() {
-        return Err("Muse has no verified empty named toolset".to_owned());
-    }
-    let selects_mcp = names.iter().any(|name| mcp_names.contains(name));
-    if selects_mcp
-        && names.iter().any(|name| {
-            self::tools::selection(name, &mcp_names, host)
-                == protocol::NativeToolSelection::NamedWithoutMcp
-        })
-    {
-        return Err(
-            "Muse cannot combine MCP and native subagent tools in an exact named selection"
-                .to_owned(),
-        );
-    }
-    if names.iter().any(
-        |name| match self::tools::selection(name, &mcp_names, host) {
-            protocol::NativeToolSelection::NamedSelectable => false,
-            protocol::NativeToolSelection::NamedWithoutMcp => selects_mcp,
-            protocol::NativeToolSelection::DefaultOnly
-            | protocol::NativeToolSelection::Unverified => true,
-        },
-    ) {
-        return Err(format!(
-            "Muse {host:?} named toolset contains a default-only or unverified selector"
-        ));
-    }
-    Ok(names)
-}
-
-async fn configured_mcp_selectors(config: &BackendSpawnConfig) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
-    for server in &config.startup_mcp_servers {
-        let transport = match &server.transport {
-            super::StartupMcpTransport::Http {
-                url,
-                headers,
-                bearer_token_env_var,
-            } => {
-                let mut headers = headers.clone();
-                if let Some(variable) = bearer_token_env_var {
-                    let token =
-                        tyde_process_env::launch::environment_var(variable).map_err(|_| {
-                            "Muse MCP bearer-token environment variable is unavailable".to_owned()
-                        })?;
-                    headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-                    headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
-                }
-                crate::mcp_bridge::BridgeTransport::Http {
-                    url: url.clone(),
-                    headers,
-                }
-            }
-            super::StartupMcpTransport::Stdio { command, args, env } => {
-                crate::mcp_bridge::BridgeTransport::Stdio {
-                    command: command.clone(),
-                    args: args.clone(),
-                    env: env.clone(),
-                }
-            }
-        };
-        let descriptor = crate::mcp_bridge::BridgeServerConfig {
-            name: server.name.clone(),
-            transport,
-        };
-        for tool in crate::mcp_bridge::discover_tool_names(&descriptor).await? {
-            names.push(format!("mcp__{}__{tool}", server.name));
-        }
-    }
-    Ok(names)
 }

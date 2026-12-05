@@ -13,8 +13,8 @@ use protocol::{
     ProjectCreatePayload, ProjectDeletePayload, ProjectDeleteRootPayload, ProjectId,
     ProjectNotifyPayload, ProjectRootPath, ProjectSource, SpawnAgentParams, SpawnAgentPayload,
     Steering, SteeringId, SteeringScope, SteeringUpsertPayload, TeamCreatePayload,
-    TeamMemberCreateSpec, TerminalCreatePayload, TerminalLaunchTarget, ToolPolicy,
-    WorkbenchCreatePayload, WorkbenchRemovePayload,
+    TeamMemberCreateSpec, TerminalCreatePayload, TerminalLaunchTarget, WorkbenchCreatePayload,
+    WorkbenchRemovePayload,
 };
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, RawContent};
@@ -1095,7 +1095,6 @@ async fn workbench_remove_cascades_team_member_reference() {
         instructions: None,
         skill_ids: Vec::new(),
         mcp_server_ids: Vec::new(),
-        tool_policy: ToolPolicy::Unrestricted,
     };
     fixture
         .client

@@ -71,7 +71,7 @@ work across them.
   `backend_kind`, optional `cost_hint`, and optionally a
   `CustomAgent`. `None` means the default agent profile. A
   `CustomAgent` supplies instructions, steering, skills, MCP
-  servers, and tool policy; backend and cost live directly on the
+  servers; backend and cost live directly on the
   member. Tyde seeds a small set of team-oriented `CustomAgent`
   records automatically when they are missing; these are normal
   user-editable custom agents, not hidden frontend presets.

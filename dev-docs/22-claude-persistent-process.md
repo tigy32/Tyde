@@ -54,7 +54,7 @@ over the stream-json **control protocol** on a persistent stdin/stdout pipe.
 - Spawn `claude` once, with the existing streaming flags
   (`--print --verbose --output-format stream-json --input-format stream-json
   --include-partial-messages`) plus `--permission-prompt-tool stdio` and the
-  model / effort / MCP / agent-identity / steering / tool-policy args already
+  model / effort / MCP / agent-identity / steering args already
   assembled today.
 - stdin stays **open** for the life of the process. It is never dropped after a
   message; that is what keeps the session alive between turns.

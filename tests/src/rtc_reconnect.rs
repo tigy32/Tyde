@@ -11,7 +11,7 @@ use axum::{
 use futures_util::StreamExt;
 use protocol::{
     CustomAgent, CustomAgentId, MOBILE_RTC_PROTOCOL_VERSION, MobileDeviceId, MobilePairingId,
-    MobilePeerRole, MobileRtcCredentialsRequest, ToolPolicy,
+    MobilePeerRole, MobileRtcCredentialsRequest,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -54,7 +54,6 @@ pub fn router(relay: Arc<crate::rtc::RelayFixture>) -> Router {
             instructions: Some("Follow the project instructions.\n".repeat(4096)),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         })
         .expect("seed reconnect initial state");
     let host = server::spawn_host_with_mock_backend(

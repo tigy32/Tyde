@@ -847,6 +847,7 @@ pub fn supervision_spawn_config(
     BackendSpawnConfig {
         acp_agent: None,
         execution_mode: BackendExecutionMode::InferenceOnly,
+        context_bootstrap: false,
         cost_hint,
         custom_agent_id: None,
         startup_mcp_servers: Vec::new(),

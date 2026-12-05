@@ -4,7 +4,7 @@ use protocol::{
     FrameKind, LaunchProfileId, McpServerConfig, McpServerDeletePayload, McpServerId,
     McpServerUpsertPayload, McpTransportConfig, ReviewAspectConfig, SettingExpectation, SettingOp,
     SettingsRecordAction, SettingsRecordWritePayload, SettingsWriteId, Steering,
-    SteeringDeletePayload, SteeringId, SteeringScope, SteeringUpsertPayload, ToolPolicy,
+    SteeringDeletePayload, SteeringId, SteeringScope, SteeringUpsertPayload,
 };
 use serde_json::{Value, json};
 use settings_model::HostLaunchProfileConfig;
@@ -42,7 +42,6 @@ impl Category {
                 instructions: None,
                 skill_ids: Vec::new(),
                 mcp_server_ids: Vec::new(),
-                tool_policy: ToolPolicy::Unrestricted,
             }),
             Self::Steering => Record::Steering(Steering {
                 id: SteeringId(id),
@@ -526,43 +525,6 @@ fn RecordFields(
                     <input type="checkbox" class="settings-toggle" checked=agent.hidden
                         on:change=move |event| edit_agent(draft, |agent| agent.hidden = event_target_checked(&event)) />
                 </label>
-                <label class="settings-row">
-                    <span class="settings-label">"Tool policy"</span>
-                    <select class="settings-select" on:change=move |event| {
-                        edit_agent(draft, |agent| {
-                            let tools = match &agent.tool_policy {
-                                ToolPolicy::AllowList { tools } | ToolPolicy::DenyList { tools } => tools.clone(),
-                                ToolPolicy::Unrestricted => Vec::new(),
-                            };
-                            agent.tool_policy = match event_target_value(&event).as_str() {
-                                "allow" => ToolPolicy::AllowList { tools },
-                                "deny" => ToolPolicy::DenyList { tools },
-                                "unrestricted" => ToolPolicy::Unrestricted,
-                                _ => {
-                                    status.set(Some("That tool policy is unavailable.".into()));
-                                    return;
-                                }
-                            };
-                        });
-                    }>
-                        <option value="unrestricted" prop:selected=matches!(agent.tool_policy, ToolPolicy::Unrestricted)>"Unrestricted"</option>
-                        <option value="allow" prop:selected=matches!(agent.tool_policy, ToolPolicy::AllowList { .. })>"Allow list"</option>
-                        <option value="deny" prop:selected=matches!(agent.tool_policy, ToolPolicy::DenyList { .. })>"Deny list"</option>
-                    </select>
-                </label>
-                <Show when=move || draft.with(|draft| matches!(draft, Some(Draft { record: Record::Agent(agent), .. }) if !matches!(agent.tool_policy, ToolPolicy::Unrestricted)))>
-                    <RecordText label="Tools (one per line)" multiline=true initial=draft.with_untracked(|draft| match draft {
-                        Some(Draft { record: Record::Agent(agent), .. }) => match &agent.tool_policy {
-                            ToolPolicy::AllowList { tools } | ToolPolicy::DenyList { tools } => tools.join("\n"),
-                            ToolPolicy::Unrestricted => String::new(),
-                        },
-                        _ => String::new(),
-                    }) on_input=move |value: String| edit_agent(draft, |agent| {
-                        if let ToolPolicy::AllowList { tools } | ToolPolicy::DenyList { tools } = &mut agent.tool_policy {
-                            *tools = value.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect();
-                        }
-                    }) />
-                </Show>
                 <details class="mobile-settings-category">
                     <summary>"Installed skills"</summary>
                     <div class="settings-editor-checklist">

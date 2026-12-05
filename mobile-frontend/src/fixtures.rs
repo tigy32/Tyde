@@ -4,7 +4,6 @@ use leptos::prelude::*;
 use protocol::{
     AgentId, AgentOrigin, BackendKind, ChatMessage, ChatMessageId, CustomAgent, CustomAgentId,
     MessageSender, Project, ProjectId, ProjectRootPath, ProjectSource, SessionId, StreamPath,
-    ToolPolicy,
 };
 use settings_model::HostSettings;
 use wasm_bindgen::{JsCast, JsValue};
@@ -209,7 +208,6 @@ pub fn seed_state(state: &AppState) {
                 instructions: None,
                 skill_ids: Vec::new(),
                 mcp_server_ids: Vec::new(),
-                tool_policy: ToolPolicy::Unrestricted,
             },
         );
     });

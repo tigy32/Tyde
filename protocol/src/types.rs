@@ -13,7 +13,7 @@ use serde_json::Value;
 /// `protocol::TydeReleaseVersion`.
 pub use host_config::{LOCAL_HOST_ID, TydeReleaseVersion};
 
-pub const PROTOCOL_VERSION: u32 = 102;
+pub const PROTOCOL_VERSION: u32 = 103;
 
 // Exported verbatim to TydeMobileService by tools/export-mobile-rtc.py.
 pub mod mobile_rtc {
@@ -4353,21 +4353,6 @@ pub struct NativeToolCatalog {
 pub struct NativeTool {
     pub name: String,
     pub kind: NativeToolKind,
-    #[serde(default)]
-    pub selection: NativeToolSelection,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeToolSelection {
-    DefaultOnly,
-    NamedSelectable,
-    /// The adapter admits this tool in named selections only without MCP
-    /// tools. This verified compatibility limit does not restrict default
-    /// toolsets or claim a universal native-provider limitation.
-    NamedWithoutMcp,
-    #[default]
-    Unverified,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5601,7 +5586,6 @@ pub struct CustomAgent {
     pub skill_ids: Vec<SkillId>,
     #[serde(default)]
     pub mcp_server_ids: Vec<McpServerId>,
-    pub tool_policy: ToolPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5609,14 +5593,6 @@ pub struct CustomAgent {
 pub enum ToolCategory {
     AskUser,
     AgentDelegation,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolPolicy {
-    Unrestricted,
-    AllowList { tools: Vec<String> },
-    DenyList { tools: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

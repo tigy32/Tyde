@@ -16,7 +16,7 @@ use protocol::{
     TeamMemberRole, TeamMemberState, TeamMemberUpdatePayload, TeamNotifyPayload,
     TeamPersonalityPresetId, TeamPersonalityTrait, TeamRenamePayload, TeamRolePresetId,
     TeamSetManagerPayload, TeamTemplateId, TeamsStoreLoadErrorKind, TeamsStoreResetPayload,
-    TeamsStoreStatusNotifyPayload, ToolPolicy, write_envelope,
+    TeamsStoreStatusNotifyPayload, write_envelope,
 };
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, RawContent};
@@ -361,7 +361,6 @@ fn sample_custom_agent(id: &str) -> CustomAgent {
         instructions: Some(format!("{id} instructions")),
         skill_ids: Vec::new(),
         mcp_server_ids: Vec::new(),
-        tool_policy: ToolPolicy::Unrestricted,
     }
 }
 

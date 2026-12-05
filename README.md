@@ -82,7 +82,7 @@ An agent can use Tyde’s tools to create subagents on other available harnesses
 Delegate an investigation, ask for an independent review, or coordinate several
 bounded tasks. Follow the parent and its children in the same studio.
 
-Define reusable agents with instructions, skills, MCP servers, and tool policy.
+Define reusable agents with instructions, skills, and MCP servers.
 Manage those definitions on each host and reuse them across supported harnesses.
 Individual harness capabilities and provider limits still apply.
 

@@ -11,7 +11,7 @@ customization domains they reference in Tyde2. It builds on
 
 A **custom agent** is a reusable host-owned agent definition that packages
 backend-agnostic agent instructions, referenced skills, referenced MCP servers,
-and tool policy into one typed record selected at spawn
+into one typed record selected at spawn
 time. Steering is a separate domain: it is not part of a custom agent
 selection, it is universal guidance owned by the server and applied to every
 spawn for that host, plus any project-scoped steering for the selected
@@ -97,16 +97,8 @@ pub struct CustomAgent {
     pub instructions: Option<String>,
     pub skill_ids: Vec<SkillId>,
     pub mcp_server_ids: Vec<McpServerId>,
-    pub tool_policy: ToolPolicy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolPolicy {
-    Unrestricted,
-    AllowList { tools: Vec<String> },
-    DenyList { tools: Vec<String> },
-}
 ```
 
 Rules:
@@ -382,7 +374,7 @@ and cannot be constructed with a literal outside that module. Callers choose
   authoritative inputs. The workflow-progress MCP is added to the resolver's
   built-in MCP set rather than carried in a second list.
 - **Reviewers** inherit host/project steering, but retain their dedicated
-  review prompt, read-only tool allowlist and review-feedback MCP only.
+  review prompt and review-feedback MCP only.
   Default instructions could replace the review role, while skills and
   arbitrary MCP servers expand a deliberately restricted review environment.
 - **Inference-only utilities** (naming, activity and compaction summaries,
@@ -452,18 +444,9 @@ Notes:
 
 ---
 
-## 7. Tool Policy
-
-Tool policy is declared on `CustomAgent.tool_policy`.
-
-- Claude: translate directly to Claude's native allow/deny tool surface.
-- Codex, ACP, Antigravity: reject the spawn if the selected custom agent
-  declares `AllowList` or `DenyList`.
-
-This must fail fast. Do not silently drop tool restrictions on backends that do
-not support them.
-
----
+Saved profiles no longer carry named tool lists. Tyde removes the retired
+field on load and logs when a former allow or deny list is removed. Those
+profiles use their backend’s native tools; workspace permissions still apply.
 
 ## 8. Settings UI
 
@@ -538,7 +521,7 @@ Resume rules:
   stored value exactly; mismatches are rejected
 - if the referenced custom agent no longer exists, the server emits a non-fatal
   `AgentError` on the agent stream and resumes the session without that custom
-  agent's instructions, skills, MCP servers, or tool policy
+  agent's instructions, skills, or MCP servers
 
 That deletion rule is explicit and visible. There is no heuristic "best match"
 lookup and no silent degradation.

@@ -2,8 +2,8 @@ use std::path::Path;
 
 use base64::Engine as _;
 use protocol::{
-    FileInfo, NativeTool, NativeToolKind, NativeToolSelection, ToolCategory, ToolExecutionOutcome,
-    ToolExecutionResult, ToolRequestType,
+    FileInfo, NativeToolKind, ToolCategory, ToolExecutionOutcome, ToolExecutionResult,
+    ToolRequestType,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,41 +12,6 @@ use super::{
     transport::Connection,
     wire::{Item, ItemStatus},
 };
-
-pub(super) const NATIVE_TOOLS: &[&str] = &[
-    "workflow",
-    "read_file",
-    "search",
-    "write_file",
-    "edit_file",
-    "read_memory",
-    "add_memory",
-    "edit_memory",
-    "work_stop",
-    "work_list",
-    "web_fetch",
-    "web_search",
-    "bash",
-    "bash_input",
-    "monitor",
-    "cron_create",
-    "cron_delete",
-    "cron_list",
-    "get_goal",
-    "create_goal",
-    "update_goal",
-    "report_progress",
-    "snooze_reminder",
-    "write_todos",
-    "request_user_input",
-    "subagent_spawn",
-    "subagent_status",
-    "subagent_send_message",
-    "subagent_wait",
-    "subagent_read_result",
-    "subagent_cancel",
-    "read_skill",
-];
 
 pub(super) fn kind(name: &str) -> NativeToolKind {
     match name {
@@ -84,109 +49,10 @@ pub(super) fn kind(name: &str) -> NativeToolKind {
     }
 }
 
-/// An audited Muse host, identified by the MSP schema fingerprint it serves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Host {
-    V1_4_6,
-    V1_4_7,
-    V1_4_10,
-}
-
-pub(super) const HOSTS: &[(&str, Host)] = &[
-    (
-        "sha256:eae467ab60cb9a5d5af4de616830f065e59375c987fd59269c8cc33ed2a1137f",
-        Host::V1_4_6,
-    ),
-    (
-        "sha256:6de32db08bbbe0deb478d2bfcaba001e9fb490986bc80db3aceb4d996abf7df9",
-        Host::V1_4_7,
-    ),
-    (
-        "sha256:5d3b43e5ccdb7dc4f5a32c380f5f2cde0f10e3059b93610afb2e73f73b1d914c",
-        Host::V1_4_10,
-    ),
-];
-
-pub(super) fn host(fingerprint: &str) -> Option<Host> {
-    HOSTS
-        .iter()
-        .find(|(known, _)| *known == fingerprint)
-        .map(|(_, host)| *host)
-}
-
-pub(super) fn selection(name: &str, named_selectors: &[String], host: Host) -> NativeToolSelection {
-    // Every audited host exposes these in its default catalog but rejects
-    // their names in run.toolset. 1.4.6 and 1.4.7 accept read_skill there;
-    // 1.4.10 rejects it as an unknown tool name.
-    match name {
-        "snooze_reminder" | "write_todos" => NativeToolSelection::DefaultOnly,
-        "read_skill" if host == Host::V1_4_10 => NativeToolSelection::DefaultOnly,
-        // The audited mixed named configuration silently omitted these tools.
-        // Quarantine that combination without narrowing the default toolset.
-        "subagent_spawn"
-        | "subagent_status"
-        | "subagent_send_message"
-        | "subagent_wait"
-        | "subagent_read_result"
-        | "subagent_cancel" => NativeToolSelection::NamedWithoutMcp,
-        name if NATIVE_TOOLS.contains(&name)
-            || named_selectors.iter().any(|known| known.as_str() == name) =>
-        {
-            NativeToolSelection::NamedSelectable
-        }
-        _ => NativeToolSelection::Unverified,
-    }
-}
-
-/// Policy admission happens before the host is known, so it refuses only
-/// selectors that no audited host accepts. A selector some hosts reject is
-/// refused when the launched host's named toolset is derived.
-pub(super) fn admission_selection(name: &str) -> NativeToolSelection {
-    HOSTS
-        .iter()
-        .map(|(_, host)| selection(name, &[], *host))
-        .find(|selection| *selection != NativeToolSelection::DefaultOnly)
-        .unwrap_or(NativeToolSelection::DefaultOnly)
-}
-
-pub(super) fn descriptor(name: String, named_selectors: &[String], host: Host) -> NativeTool {
-    NativeTool {
-        kind: kind(&name),
-        selection: selection(&name, named_selectors, host),
-        name,
-    }
-}
-
-pub(super) fn mcp_selector_reference(name: &str) -> bool {
-    name.strip_prefix("mcp__")
-        .and_then(|qualified| qualified.split_once("__"))
-        .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
-}
-
 pub(super) fn declared_name(name: &str) -> &str {
     name.strip_prefix("mcp__")
         .and_then(|qualified| qualified.split_once("__"))
         .map_or(name, |(_server, tool)| tool)
-}
-
-pub(super) fn question_only_policy(policy: &protocol::ToolPolicy) -> bool {
-    match policy {
-        protocol::ToolPolicy::Unrestricted => true,
-        protocol::ToolPolicy::DenyList { tools } => tools
-            .iter()
-            .flat_map(|name| policy_names(name))
-            .all(|name| name == "request_user_input"),
-        protocol::ToolPolicy::AllowList { .. } => false,
-    }
-}
-
-pub(super) fn policy_names(name: &str) -> Vec<String> {
-    match name {
-        "Read" => vec!["read_file".to_owned()],
-        "LS" | "Glob" | "Grep" => vec!["search".to_owned()],
-        "Bash" | "exec_command" => vec!["bash".to_owned(), "bash_input".to_owned()],
-        _ => vec![name.to_owned()],
-    }
 }
 
 pub(super) fn request(name: &str, args: &Value, cwd: &str) -> Result<ToolRequestType, String> {

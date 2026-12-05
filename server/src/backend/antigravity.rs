@@ -144,13 +144,13 @@ pub(crate) fn prepare_antigravity_skills(
     })
 }
 
-pub(crate) fn prepare_antigravity_tool_policy(
+pub(crate) fn prepare_antigravity_category_exclusions(
     categories: &[protocol::ToolCategory],
 ) -> Result<Option<tempfile::TempDir>, String> {
     if categories.is_empty() {
         return Ok(None);
     }
-    let root = create_private_root(None, "tyde-antigravity-tool-policy-")?;
+    let root = create_private_root(None, "tyde-antigravity-categories-")?;
     let customization_dir = root.path().join(".agents");
     create_private_dir(&customization_dir)?;
     let mut handlers = Vec::new();

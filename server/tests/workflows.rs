@@ -466,7 +466,6 @@ async fn trigger_workflow_spawns_workflow_origin_coordinator() {
                 instructions: Some("Default workflow instructions".to_owned()),
                 skill_ids: Vec::new(),
                 mcp_server_ids: Vec::new(),
-                tool_policy: protocol::ToolPolicy::Unrestricted,
             },
         })
         .await

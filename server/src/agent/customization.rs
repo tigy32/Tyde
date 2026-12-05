@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use protocol::{
     BackendAccessMode, BackendKind, CustomAgent, CustomAgentId, McpServerConfig, McpServerId,
-    McpTransportConfig, ProjectId, SkillId, ToolPolicy,
+    McpTransportConfig, ProjectId, SkillId,
 };
 
 use crate::backend::{StartupMcpServer, StartupMcpTransport};
@@ -29,7 +29,6 @@ pub struct ResolvedSpawnConfig {
     pub skill_selection: SkillSelection,
     pub skill_delivery: SkillDelivery,
     pub mcp_servers: Vec<McpServerConfig>,
-    pub tool_policy: ToolPolicy,
     pub excluded_tool_categories: Vec<protocol::ToolCategory>,
     pub access_mode: BackendAccessMode,
     pub swarm_binding: Option<SwarmSpawnBinding>,
@@ -65,7 +64,6 @@ impl ResolvedSpawnConfig {
             skill_selection: SkillSelection::Explicit,
             skill_delivery: SkillDelivery::NamesOnly,
             mcp_servers: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
             excluded_tool_categories: Vec::new(),
             access_mode: BackendAccessMode::Unrestricted,
         }
@@ -81,7 +79,6 @@ impl ResolvedSpawnConfig {
     /// are isolated utility turns, not user agents: no steering, skills or MCP.
     pub(crate) fn inference_only() -> Self {
         let mut resolved = Self::empty(SpawnConfigPolicy::InferenceOnly);
-        resolved.tool_policy = ToolPolicy::AllowList { tools: Vec::new() };
         resolved.access_mode = BackendAccessMode::ReadOnly;
         resolved
     }
@@ -178,7 +175,6 @@ fn resolve_user_customization(
     let mut instructions = None;
     let mut skills = Vec::new();
     let mut skill_selection = SkillSelection::Explicit;
-    let mut tool_policy = ToolPolicy::Unrestricted;
 
     let project_skills = crate::store::skills::scan_workspace_skills(request.workspace_roots)?;
     let mut project_skill_names = std::collections::HashSet::new();
@@ -206,7 +202,6 @@ fn resolve_user_customization(
 
     if let Some(custom_agent) = custom_agent {
         instructions = custom_agent.instructions.clone();
-        tool_policy = custom_agent.tool_policy.clone();
 
         if is_default_custom_agent(&custom_agent) {
             skill_selection = SkillSelection::AllInstalled;
@@ -257,13 +252,10 @@ fn resolve_user_customization(
         skills.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.0.cmp(&right.id.0)));
     }
 
-    crate::backend::validate_tool_policy(request.backend_kind, &tool_policy)?;
-
     resolved.instructions = instructions;
     resolved.skills = skills;
     resolved.skill_selection = skill_selection;
     resolved.mcp_servers = mcp_servers;
-    resolved.tool_policy = tool_policy;
 
     if !resolved.skills.is_empty() {
         // When a skill fails to show up in a session, this is the line that

@@ -419,7 +419,7 @@ The server applies `ToolCategory::AskUser` exclusion to child agents, including
 children resumed from durable parent-session ownership. Root agents retain
 questions. `Backend::validate_tool_categories` rejects unsupported exclusions
 before spawn, resume, or fork; adapters enforce them natively rather than
-hiding interactive cards. Existing allow/deny tool policies still apply.
+hiding interactive cards.
 
 - Claude uses native `--disallowedTools`.
 - Codex disables the blocking tool and removes both asynchronous aliases from
@@ -1723,32 +1723,12 @@ replaced rather than accepted as coverage.
 Muse runs as a native `muse serve` MSP client, not as an HTTP imitation of
 Wonder. The public `meta-models/muse-code-sdk` repository supplies the MIT
 TypeScript client and protocol declarations; it does not contain the native
-host. The integration is validated against Muse 1.4.6-R6000.1,
-1.4.7-R6101.1 and 1.4.10-R6427.1 on Linux. Each accepted host is pinned by
-its served `readSchema` fingerprint; any other fingerprint fails startup.
-The harness launches the `muse` launcher from PATH, which auto-updates, so
-real-provider runs set `MUSE_NO_AUTO_UPDATE=1` to keep the host fixed.
-The 1.4.7 stable additions concern computer setup, sandbox availability,
-partial-reply marking and name origin; existing consumed fields are unchanged.
-The audited 1.4.7 to 1.4.10 SDK schema difference is additive: the open
-`ItemKind` gains `monitorFeed`, a completed, turnless view item emitted
-per watched line when the `monitor` tool runs with `show_lines`. The
-adapter decodes it as a typed kind with no chat surface, like `hookRun`
-and `userShell`; the line reaches the user through the agent's woken run.
-Before that variant existed, the first feed item failed the session with
-an unknown-variant payload error. Two other observed host contracts changed. `read_skill` is still in the default catalog but
-1.4.10 `run.toolset` rejects it as a selector, while verified 1.4.6 and
-1.4.7 artifacts still accept it at `session/start`. Selection is therefore
-typed per audited host inside the backend: the served schema fingerprint
-names the host, and only 1.4.10 marks `read_skill` `DefaultOnly` alongside
-`write_todos` and `snooze_reminder`. Policy admission runs before the host
-is known, so it refuses only selectors no audited host accepts; a named
-toolset first identifies the host and reapplies the same admission with
-that host's selection, so a host-only refusal returns the identical
-guard, then derives the toolset and fails the spawn explicitly if the
-launched host differs.
-`real_native_tool_policies` caught the 1.4.10 rejection as a startup exit
-on the derived deny-list toolset. A watched `monitor` command
+host. Tyde checks the capability grants it needs and decodes the MSP
+messages it consumes. An unrelated schema change does not block startup,
+and ordinary sessions use Muse’s default toolset. Real-provider runs set
+`MUSE_NO_AUTO_UPDATE=1` to keep the installed host fixed while testing.
+
+A watched `monitor` command
 completion wakes the agent in a new native run that can settle a provider
 response with no text, reasoning or tool call. The adapter opens a client
 stream only once a live response has something to publish, and neither
@@ -1759,10 +1739,8 @@ AgentInitiatedTurns) covers the wake, then resumes the session and checks
 the replayed history. On 1.4.10 it failed first with one empty assistant
 message and, once Muse's monitor used `show_lines`, with the `monitorFeed`
 payload error. After the fixes it passes on Muse 1.4.10/Spark 1.3 (65.2s,
-four feed items), Claude Haiku (50.7s), Codex (52.9s) and Hermes (56.4s). With the
-1.4.10 fingerprint and these fixes, conversation, task list, MCP tool call,
-native subagent, resumed session, background task, native tool policies
-and hidden inference (Spark 1.3) pass on Muse 1.4.10.
+four feed items), Claude Haiku (50.7s), Codex (52.9s) and Hermes (56.4s). Conversation, task list, MCP tool call, native subagent, resumed session,
+background task, and hidden inference also passed on Muse 1.4.10.
 The launch chooser bundles the official Muse SVG from
 `https://muse.ai/images/favicon/app-squiggle.svg`, preserving its path and blue
 gradient for both default and custom profiles without a runtime asset request.
@@ -2101,11 +2079,9 @@ no active tools), an empty `run.reminder_roster` (Muse's autonomous
 observers), workflow triggers, web search, web fetch and artifacts
 disabled, and no user-input dialogs. All of these are documented settings;
 `muse config validate` reports the `run.*` keys as active and
-user-overridable on 1.4.10. Only fresh sessions with an empty
-allow-list and no MCP servers are admitted. The adapter fails closed if Muse
+user-overridable on 1.4.10. Only fresh sessions without MCP servers are admitted. The adapter fails closed if Muse
 reports a non-empty or non-named toolset, commits a tool call, or emits any
-item other than user, assistant or reasoning text. Agent-mode empty allow-lists
-are still rejected. Passive user rules and memory context may still be
+item other than user, assistant or reasoning text. Passive user rules and memory context may still be
 injected into the prompt, and helper sessions are durable native sessions.
 `real_hidden_inference_tool_free` failed before this path existed with the
 production startup error ("no verified empty named toolset") and passes on

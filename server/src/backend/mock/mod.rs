@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use protocol::{
     AgentInput, BackendAccessMode, BackendKind, ChatMessageId, CompactionMethod, CompactionMetrics,
-    CompactionOperationId, CompactionStage, CompactionTrigger, SessionId, ToolPolicy,
+    CompactionOperationId, CompactionStage, CompactionTrigger, SessionId,
 };
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -126,7 +126,6 @@ struct MockSessionRecord {
     steering_body: String,
     builtin_steering: String,
     skills: Vec<String>,
-    tool_policy: ToolPolicy,
     excluded_tool_categories: Vec<protocol::ToolCategory>,
     access_mode: BackendAccessMode,
     compaction_capability: BackendCompactionCapability,
@@ -350,7 +349,6 @@ impl MockBackend {
                         .into_iter()
                         .map(|skill| summarize_skill(&skill))
                         .collect(),
-                    tool_policy: resolved_spawn_config.tool_policy,
                     excluded_tool_categories: resolved_spawn_config.excluded_tool_categories,
                     access_mode: resolved_spawn_config.access_mode,
                     compaction_capability: compaction_capability.clone(),
@@ -497,7 +495,6 @@ impl MockBackend {
                 .into_iter()
                 .map(|skill| summarize_skill(&skill))
                 .collect();
-            record.tool_policy = resolved_spawn_config.tool_policy;
             record.excluded_tool_categories = resolved_spawn_config.excluded_tool_categories;
             record.access_mode = resolved_spawn_config.access_mode;
             record.updated_at_ms = now_ms();
@@ -696,7 +693,6 @@ impl MockBackend {
                         .into_iter()
                         .map(|skill| summarize_skill(&skill))
                         .collect(),
-                    tool_policy: resolved_spawn_config.tool_policy,
                     excluded_tool_categories: resolved_spawn_config.excluded_tool_categories,
                     access_mode: resolved_spawn_config.access_mode,
                     compaction_capability: compaction_capability.clone(),
@@ -1299,9 +1295,6 @@ fn startup_mcp_response_prefix(session_id: &SessionId) -> String {
     }
     if !record.skills.is_empty() {
         parts.push(format!("[skills: {}]", record.skills.join(", ")));
-    }
-    if !matches!(record.tool_policy, ToolPolicy::Unrestricted) {
-        parts.push(format!("[tool_policy: {:?}]", record.tool_policy));
     }
     if !record.excluded_tool_categories.is_empty() {
         parts.push(format!(

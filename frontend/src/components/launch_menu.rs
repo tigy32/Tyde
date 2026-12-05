@@ -897,7 +897,7 @@ mod wasm_tests {
     use crate::wasm_test_support::mount_to;
     use protocol::{
         CustomAgentId, LaunchProfile, LaunchProfileCatalog, LaunchProfileId, SessionSettingValue,
-        SessionSettingsValues, ToolPolicy,
+        SessionSettingsValues,
     };
     use std::collections::HashMap;
     use wasm_bindgen::JsCast;
@@ -1224,7 +1224,6 @@ mod wasm_tests {
                     instructions: None,
                     skill_ids: vec![],
                     mcp_server_ids: vec![],
-                    tool_policy: ToolPolicy::Unrestricted,
                 },
             );
         });
@@ -1376,7 +1375,6 @@ mod wasm_tests {
                         instructions: None,
                         skill_ids: vec![],
                         mcp_server_ids: vec![],
-                        tool_policy: ToolPolicy::Unrestricted,
                     },
                 );
             });
@@ -1828,7 +1826,6 @@ mod wasm_tests {
                     instructions: None,
                     skill_ids: vec![],
                     mcp_server_ids: vec![],
-                    tool_policy: ToolPolicy::Unrestricted,
                 },
             );
         });
@@ -2056,7 +2053,6 @@ mod wasm_tests {
                     instructions: None,
                     skill_ids: Vec::new(),
                     mcp_server_ids: Vec::new(),
-                    tool_policy: ToolPolicy::Unrestricted,
                 },
             );
         });
@@ -2277,7 +2273,6 @@ mod wasm_tests {
                         instructions: None,
                         skill_ids: Vec::new(),
                         mcp_server_ids: Vec::new(),
-                        tool_policy: ToolPolicy::Unrestricted,
                     },
                 );
             }
@@ -2763,7 +2758,6 @@ mod wasm_tests {
                     instructions: Some("Preserve these project defaults".to_owned()),
                     skill_ids: Vec::new(),
                     mcp_server_ids: Vec::new(),
-                    tool_policy: ToolPolicy::Unrestricted,
                 },
             );
             hosts.entry("local".to_owned()).or_default().insert(
@@ -2776,7 +2770,6 @@ mod wasm_tests {
                     instructions: Some("Keep my preferences".to_owned()),
                     skill_ids: Vec::new(),
                     mcp_server_ids: Vec::new(),
-                    tool_policy: ToolPolicy::Unrestricted,
                 },
             );
         });

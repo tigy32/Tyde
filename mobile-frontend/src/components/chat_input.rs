@@ -2512,7 +2512,7 @@ mod wasm_tests {
     use leptos::mount::mount_to;
     use protocol::{
         AgentId, AgentOrigin, BackendKind, CustomAgent, CustomAgentId, QueuedMessageEntry,
-        QueuedMessageId, SessionId, StreamPath, ToolPolicy,
+        QueuedMessageId, SessionId, StreamPath,
     };
     use settings_model::HostSettings;
     use wasm_bindgen::JsCast;
@@ -3451,7 +3451,6 @@ mod wasm_tests {
                         instructions: None,
                         skill_ids: Vec::new(),
                         mcp_server_ids: Vec::new(),
-                        tool_policy: ToolPolicy::Unrestricted,
                     },
                 );
             });

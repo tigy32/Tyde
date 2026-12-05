@@ -24,7 +24,7 @@ use protocol::{
     CurrentContextUsage, ExitPlanModeDecision, ImageData, MessageTokenUsage, ModelInfo, NativeTool,
     NativeToolCatalog, NativeToolKind, ReasoningData, SendMessageToolResponse, SessionId,
     SlashCommand, SlashCommandCatalog, TokenUsage, TokenUsageScope, TokenUsageUnavailableReason,
-    ToolExecutionMode, ToolExecutionOutcome, ToolExecutionResult, ToolPolicy, ToolProgressData,
+    ToolExecutionMode, ToolExecutionOutcome, ToolExecutionResult, ToolProgressData,
     ToolProgressUpdate, ToolRequestType, ToolUseData, ValueProvenance, WorkflowAgentState,
     WorkflowAgentStatus, WorkflowRunState, WorkflowRunStatus,
 };
@@ -256,7 +256,7 @@ struct ClaudeSpawnMode<'a> {
     startup_mcp_servers: &'a [StartupMcpServer],
     steering_content: Option<&'a str>,
     agent_identity: Option<&'a AgentIdentity>,
-    tool_policy: ToolPolicy,
+    tools_disabled: bool,
     skills: ClaudeSkillExposure,
 }
 
@@ -265,7 +265,7 @@ struct ClaudeForkConfig<'a> {
     startup_mcp_servers: &'a [StartupMcpServer],
     steering_content: Option<&'a str>,
     agent_identity: Option<&'a AgentIdentity>,
-    tool_policy: ToolPolicy,
+    tools_disabled: bool,
     skills: ClaudeSkillExposure,
 }
 
@@ -405,7 +405,7 @@ impl ClaudeSession {
         startup_mcp_servers: &[StartupMcpServer],
         steering_content: Option<&str>,
         agent_identity: Option<&AgentIdentity>,
-        tool_policy: ToolPolicy,
+        tools_disabled: bool,
         skills: ClaudeSkillExposure,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), String> {
         Self::spawn_with_mode(
@@ -416,7 +416,7 @@ impl ClaudeSession {
                 startup_mcp_servers,
                 steering_content,
                 agent_identity,
-                tool_policy,
+                tools_disabled,
                 skills,
             },
         )
@@ -428,7 +428,7 @@ impl ClaudeSession {
         startup_mcp_servers: &[StartupMcpServer],
         steering_content: Option<&str>,
         agent_identity: Option<&AgentIdentity>,
-        tool_policy: ToolPolicy,
+        tools_disabled: bool,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), String> {
         Self::spawn_with_mode(
             workspace_roots,
@@ -438,7 +438,7 @@ impl ClaudeSession {
                 startup_mcp_servers,
                 steering_content,
                 agent_identity,
-                tool_policy,
+                tools_disabled,
                 skills: ClaudeSkillExposure::default(),
             },
         )
@@ -459,7 +459,7 @@ impl ClaudeSession {
                 startup_mcp_servers: fork_config.startup_mcp_servers,
                 steering_content: fork_config.steering_content,
                 agent_identity: fork_config.agent_identity,
-                tool_policy: fork_config.tool_policy,
+                tools_disabled: fork_config.tools_disabled,
                 skills: fork_config.skills,
             },
         )
@@ -502,7 +502,7 @@ impl ClaudeSession {
                 startup_mcp_config_json: build_claude_mcp_config_json(mode.startup_mcp_servers),
                 steering_content: mode.steering_content.map(|s| s.to_string()),
                 agent_identity: mode.agent_identity.cloned(),
-                tool_policy: mode.tool_policy,
+                tools_disabled: mode.tools_disabled,
                 excluded_tool_categories: Vec::new(),
                 skill_plugin,
                 // Populated by `arm_skill_verification` below.
@@ -730,7 +730,7 @@ struct ClaudeState {
     startup_mcp_config_json: Option<String>,
     steering_content: Option<String>,
     agent_identity: Option<AgentIdentity>,
-    tool_policy: ToolPolicy,
+    tools_disabled: bool,
     excluded_tool_categories: Vec<protocol::ToolCategory>,
     /// This session's inline skill plugin, owned for the whole session so a
     /// respawn or a post-turn restart reuses the same root. Dropping the state
@@ -822,7 +822,7 @@ impl Default for ClaudeState {
             startup_mcp_config_json: None,
             steering_content: None,
             agent_identity: None,
-            tool_policy: ToolPolicy::Unrestricted,
+            tools_disabled: false,
             excluded_tool_categories: Vec::new(),
             skill_plugin: None,
             expected_skills: Vec::new(),
@@ -1872,7 +1872,6 @@ fn claude_init_frame_native_tool_catalog(
             tools.push(NativeTool {
                 name: name.to_owned(),
                 kind: claude_native_tool_kind(name),
-                selection: protocol::NativeToolSelection::Unverified,
             });
         }
         Ok(NativeToolCatalog {
@@ -2307,7 +2306,7 @@ struct ClaudeProcessSpawnConfig {
     startup_mcp_config_json: Option<String>,
     steering_content: Option<String>,
     agent_identity: Option<AgentIdentity>,
-    tool_policy: ToolPolicy,
+    tools_disabled: bool,
     excluded_tool_categories: Vec<protocol::ToolCategory>,
     /// Root of this session's inline skill plugin. Rebuilt into every process
     /// config from `ClaudeState`, so a respawned or forked process points at
@@ -4253,7 +4252,7 @@ impl ClaudeInner {
                     startup_mcp_config_json: state.startup_mcp_config_json.clone(),
                     steering_content: state.steering_content.clone(),
                     agent_identity: state.agent_identity.clone(),
-                    tool_policy: state.tool_policy.clone(),
+                    tools_disabled: state.tools_disabled,
                     excluded_tool_categories: state.excluded_tool_categories.clone(),
                     // Rebuilt from session state on every process start, so a
                     // respawn after a crash or a post-turn restart points at the
@@ -6886,7 +6885,15 @@ fn build_claude_cli_args(config: &ClaudeProcessSpawnConfig) -> Result<Vec<String
         cli_args.push(effort_level.as_str().to_string());
     }
 
-    if let Some(mcp_config_json) = config
+    if config.tools_disabled {
+        cli_args.extend([
+            "--tools".to_owned(),
+            String::new(),
+            "--strict-mcp-config".to_owned(),
+            "--mcp-config".to_owned(),
+            r#"{"mcpServers":{}}"#.to_owned(),
+        ]);
+    } else if let Some(mcp_config_json) = config
         .startup_mcp_config_json
         .as_deref()
         .and_then(normalize_nonempty)
@@ -6908,25 +6915,6 @@ fn build_claude_cli_args(config: &ClaudeProcessSpawnConfig) -> Result<Vec<String
             protocol::ToolCategory::AskUser => disallowed_tools.push("AskUserQuestion".to_owned()),
             protocol::ToolCategory::AgentDelegation => {
                 disallowed_tools.extend(DELEGATION_TOOL_NAMES.iter().map(|name| (*name).to_owned()))
-            }
-        }
-    }
-    match &config.tool_policy {
-        ToolPolicy::Unrestricted => {}
-        ToolPolicy::AllowList { tools } => {
-            cli_args.push("--allowedTools".to_string());
-            cli_args.extend(
-                tools
-                    .iter()
-                    .filter(|tool| !disallowed_tools.contains(tool))
-                    .cloned(),
-            );
-        }
-        ToolPolicy::DenyList { tools } => {
-            for tool in tools {
-                if !disallowed_tools.contains(tool) {
-                    disallowed_tools.push(tool.clone());
-                }
             }
         }
     }
@@ -15893,7 +15881,7 @@ impl ClaudeBackend {
                         startup_mcp_servers: &config.startup_mcp_servers,
                         steering_content: steering_content.as_deref(),
                         agent_identity: agent_identity.as_ref(),
-                        tool_policy: config.resolved_spawn_config.tool_policy.clone(),
+                        tools_disabled: config.tools_disabled(),
                         // A fork is a new CLI process, so it needs its own
                         // handle on the same root the session materialized.
                         skills,
@@ -15906,7 +15894,7 @@ impl ClaudeBackend {
                     &config.startup_mcp_servers,
                     steering_content.as_deref(),
                     agent_identity.as_ref(),
-                    config.resolved_spawn_config.tool_policy.clone(),
+                    config.tools_disabled(),
                     skills,
                 )
                 .await
@@ -16917,10 +16905,6 @@ impl Backend for ClaudeBackend {
         Ok(())
     }
 
-    fn validate_tool_policy(_policy: &protocol::ToolPolicy) -> Result<(), String> {
-        Ok(())
-    }
-
     fn resolve_session_settings(config: &BackendSpawnConfig) -> protocol::SessionSettingsValues {
         resolve_session_settings(config)
     }
@@ -17007,14 +16991,9 @@ impl Backend for ClaudeBackend {
     async fn discover_in_workspace(
         context: &crate::backend::BackendProbeContext,
     ) -> Result<crate::backend::BackendDiscovery, BackendDiscoveryError> {
-        let (session, events) = ClaudeSession::spawn_ephemeral(
-            &context.workspace_roots,
-            &[],
-            None,
-            None,
-            ToolPolicy::Unrestricted,
-        )
-        .await?;
+        let (session, events) =
+            ClaudeSession::spawn_ephemeral(&context.workspace_roots, &[], None, None, false)
+                .await?;
         drop(events);
         let program = context.program.clone();
         session
@@ -17074,7 +17053,7 @@ impl Backend for ClaudeBackend {
             &config.startup_mcp_servers,
             steering_content.as_deref(),
             agent_identity.as_ref(),
-            config.resolved_spawn_config.tool_policy.clone(),
+            config.tools_disabled(),
             skills,
         )
         .await

@@ -99,7 +99,7 @@ import json
 _tyde_excluded_toolsets = json.loads(os.environ["TYDE_HERMES_EXCLUDED_TOOLSETS"])
 if _tyde_excluded_toolsets:
     import run_agent as _tyde_run_agent
-    class _TydeToolPolicyAgent(_tyde_run_agent.AIAgent):
+    class _TydeCategoryExclusionAgent(_tyde_run_agent.AIAgent):
         def __init__(self, *args, **kwargs):
             kwargs["disabled_toolsets"] = list(dict.fromkeys([
                 *(kwargs.get("disabled_toolsets") or []), *_tyde_excluded_toolsets,
@@ -109,10 +109,10 @@ if _tyde_excluded_toolsets:
             kwargs["clarify_callback"] = None
             super().__init__(*args, **kwargs)
             print(
-                f"TYDE HERMES TOOL POLICY excluded_toolsets={len(_tyde_excluded_toolsets)} tools={len(self.tools)}",
+                f"TYDE HERMES CATEGORY EXCLUSION excluded_toolsets={len(_tyde_excluded_toolsets)} tools={len(self.tools)}",
                 file=sys.stderr, flush=True,
             )
-    _tyde_run_agent.AIAgent = _TydeToolPolicyAgent
+    _tyde_run_agent.AIAgent = _TydeCategoryExclusionAgent
 
 _tyde_original_emit = _tyde_gateway_server._emit
 _tyde_original_get_usage = _tyde_gateway_server._get_usage
@@ -1757,14 +1757,13 @@ impl Backend for HermesBackend {
             &workspace_roots,
             &session_cwd(&workspace_roots)?,
         )?;
-        reject_unverified_resume_capabilities(&config)?;
         let resolved_settings = resolve_session_settings(&config);
         let profile = resolve_session_profile(&resolved_settings)?;
         let expects_mcp_tools = !config.startup_mcp_servers.is_empty();
         let (gateway, mut gateway_events_rx) = HermesGatewayHandle::spawn(
             &workspace_roots,
             &config.startup_mcp_servers,
-            &config.resolved_spawn_config.tool_policy,
+            config.tools_disabled(),
             &profile,
             &config.resolved_spawn_config,
         )
@@ -1850,13 +1849,12 @@ impl Backend for HermesBackend {
             &workspace_roots,
             &session_cwd(&workspace_roots)?,
         )?;
-        reject_unverified_resume_capabilities(&config)?;
         let resolved_settings = resolve_session_settings(&config);
         let profile = resolve_session_profile(&resolved_settings)?;
         let (gateway, gateway_events_rx) = HermesGatewayHandle::spawn(
             &workspace_roots,
             &config.startup_mcp_servers,
-            &config.resolved_spawn_config.tool_policy,
+            config.tools_disabled(),
             &profile,
             &config.resolved_spawn_config,
         )
@@ -1990,7 +1988,7 @@ impl Backend for HermesBackend {
         let (gateway, _gateway_events_rx) = HermesGatewayHandle::spawn(
             &[],
             &[],
-            &protocol::ToolPolicy::Unrestricted,
+            false,
             &profile,
             &ResolvedSpawnConfig::for_backend_session(),
         )
@@ -2261,7 +2259,7 @@ pub(crate) async fn probe_profile_surfaces(
     let spawned = HermesGatewayHandle::spawn(
         workspace_roots,
         &[],
-        &protocol::ToolPolicy::Unrestricted,
+        false,
         profile,
         &ResolvedSpawnConfig::for_backend_session(),
     )
@@ -2658,7 +2656,7 @@ async fn run_credential_actions_for_profile(
     let (gateway, _events) = HermesGatewayHandle::spawn(
         workspace_roots,
         &[],
-        &protocol::ToolPolicy::Unrestricted,
+        false,
         profile,
         &ResolvedSpawnConfig::for_backend_session(),
     )
@@ -4632,7 +4630,7 @@ impl HermesGatewayHandle {
     async fn spawn(
         workspace_roots: &[String],
         startup_mcp_servers: &[StartupMcpServer],
-        tool_policy: &protocol::ToolPolicy,
+        isolate_without_tools: bool,
         profile: &HermesProfileRef,
         resolved: &ResolvedSpawnConfig,
     ) -> Result<(Self, mpsc::UnboundedReceiver<HermesGatewayEvent>), String> {
@@ -4683,7 +4681,7 @@ impl HermesGatewayHandle {
         let mcp_runtime = prepare_hermes_mcp_runtime(
             &mut target,
             startup_mcp_servers,
-            tool_policy,
+            isolate_without_tools,
             skills_discoverable,
         )
         .await?;
@@ -5356,13 +5354,12 @@ fn spawn_child_waiter(
 async fn prepare_hermes_mcp_runtime(
     target: &mut HermesSpawnTarget,
     startup_mcp_servers: &[StartupMcpServer],
-    tool_policy: &protocol::ToolPolicy,
+    isolate_without_tools: bool,
     skills_discoverable: bool,
 ) -> Result<Option<HermesMcpRuntime>, String> {
-    let isolate_without_tools = matches!(
-        tool_policy,
-        protocol::ToolPolicy::AllowList { tools } if tools.is_empty()
-    );
+    if isolate_without_tools && !startup_mcp_servers.is_empty() {
+        return Err("Hermes tool-free execution cannot attach MCP servers".to_owned());
+    }
     let Some(descriptor) =
         hermes_mcp_bridge_descriptor(startup_mcp_servers, isolate_without_tools)?
     else {
@@ -8062,17 +8059,6 @@ fn hermes_subagent_progress(
             status,
         }),
     }
-}
-
-fn reject_unverified_resume_capabilities(config: &BackendSpawnConfig) -> Result<(), String> {
-    match &config.resolved_spawn_config.tool_policy {
-        protocol::ToolPolicy::Unrestricted => {}
-        protocol::ToolPolicy::AllowList { tools } if tools.is_empty() => {}
-        _ => {
-            return Err("Hermes custom tool policies are not enabled because the native gateway policy mapping has not been verified".to_string());
-        }
-    }
-    Ok(())
 }
 
 fn hermes_mcp_bridge_descriptor(

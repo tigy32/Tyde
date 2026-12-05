@@ -303,8 +303,6 @@ absorbs it after the local cancellation sequence has already closed the stream.
 ## Explicitly deferred
 
 - Image input is disabled until Hermes's native image contract is verified.
-- Custom Tyde tool policies are rejected unless they are representable by the
-  verified Hermes gateway contract.
 - Hermes delegation/subagent events currently surface as warnings. They are not
   projected into Tyde `SubAgentProgress` or first-class backend-native relay
   agents yet.

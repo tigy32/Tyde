@@ -353,7 +353,6 @@ all protected by the compiler.
   Gemini because live Gemini deltas were unstable.
 - `tests/tests/backend.rs:2276` — `real_backends_emit_typing_status` list
   includes Gemini.
-- `tests/tests/custom_agents.rs:928-929` — non-Claude tool-policy rejection case
   uses Gemini.
 - `tests/tests/settings.rs:165` — persisted backend list includes `gemini`.
 - `tests/tests/settings.rs:177` — expected canonical list includes

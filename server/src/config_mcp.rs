@@ -16,7 +16,7 @@ use protocol::{
     BackendKind, CodeIntelProviderId, CustomAgent, CustomAgentDeletePayload, CustomAgentId,
     CustomAgentUpsertPayload, McpServerConfig, McpServerDeletePayload, McpServerId,
     McpServerUpsertPayload, McpTransportConfig, SettingExpectation, SettingOp, SettingsWriteId,
-    SettingsWritePayload, Skill, SkillId, SkillRefreshPayload, ToolPolicy,
+    SettingsWritePayload, Skill, SkillId, SkillRefreshPayload,
 };
 use rmcp::handler::server::tool::Extension;
 use rmcp::{
@@ -1104,7 +1104,7 @@ impl TydeConfigMcpServer {
         let id = input
             .custom_agent_id
             .unwrap_or_else(|| format!("ca-{}", Uuid::new_v4().simple()));
-        // Preserve fields this tool doesn't model (MCP servers, tool policy)
+        // Preserve fields that this tool did not change
         // when replacing an existing record.
         let existing = match self
             .host
@@ -1132,10 +1132,6 @@ impl TydeConfigMcpServer {
                 .map(|ids| ids.into_iter().map(McpServerId).collect())
                 .or_else(|| existing.as_ref().map(|agent| agent.mcp_server_ids.clone()))
                 .unwrap_or_default(),
-            tool_policy: existing
-                .as_ref()
-                .map(|agent| agent.tool_policy.clone())
-                .unwrap_or(ToolPolicy::Unrestricted),
         };
         match self
             .host

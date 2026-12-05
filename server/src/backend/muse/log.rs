@@ -154,12 +154,10 @@ impl NativeLog {
                 }
                 sequence = position.sequence;
                 if let Entry::Record(record) = &entry {
-                    if matches!(
-                        record.payload_type.as_str(),
-                        "runtime.session.permission_format_declared"
-                            | "runtime.reasoning_effort_reconfigure"
-                    ) && record.payload_schema_version == 1
-                    {
+                    // The checkpoint contains fork-turn records and inherited omissions.
+                    // The first ordinary record starts the fork's own timeline, regardless
+                    // of which startup metadata Muse writes first.
+                    if !record.payload_type.starts_with("session.fork.") {
                         fork_context_through = sequence - 1;
                         log.inherited_fork = false;
                         inherited.push_back(entry);

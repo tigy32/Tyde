@@ -24,12 +24,12 @@ use protocol::{
     ProjectId, RunBackendSetupPayload, SessionSchemaEntry, SessionSettingField,
     SessionSettingFieldType, SessionSettingValue, SessionSettingsValues, SettingExpectation,
     SettingOp, SettingsWriteId, SettingsWritePayload, Skill, SkillId, Steering, SteeringId,
-    SteeringScope, ToolPolicy,
+    SteeringScope,
 };
 use settings_model::{HostExecutablePath, HostLaunchProfileConfig};
 
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::components::backend_capacity::SubscriptionCapacitySection;
 use crate::components::session_settings::SessionSettingsControls;
@@ -732,7 +732,6 @@ impl SettingsTab {
                 "Name",
                 "Description",
                 "Instructions",
-                "Tool Policy",
                 "Skills",
                 "MCP Servers",
                 "Unrestricted",
@@ -8211,37 +8210,6 @@ fn host_stream_with_id(state: &AppState, host_id: &str) -> Option<(String, proto
     Some((host_id.to_string(), stream))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ToolPolicyKind {
-    Unrestricted,
-    AllowList,
-    DenyList,
-}
-
-impl ToolPolicyKind {
-    fn from_policy(policy: &ToolPolicy) -> Self {
-        match policy {
-            ToolPolicy::Unrestricted => Self::Unrestricted,
-            ToolPolicy::AllowList { .. } => Self::AllowList,
-            ToolPolicy::DenyList { .. } => Self::DenyList,
-        }
-    }
-}
-
-fn tool_policy_tools(policy: &ToolPolicy) -> String {
-    match policy {
-        ToolPolicy::Unrestricted => String::new(),
-        ToolPolicy::AllowList { tools } | ToolPolicy::DenyList { tools } => tools.join(", "),
-    }
-}
-
-fn parse_tool_list(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 // ── Custom Agents ───────────────────────────────────────────────────────
 
 #[derive(Clone)]
@@ -8254,8 +8222,6 @@ struct CustomAgentForm {
     instructions: RwSignal<String>,
     skill_ids: RwSignal<Vec<SkillId>>,
     mcp_server_ids: RwSignal<Vec<McpServerId>>,
-    tool_policy_kind: RwSignal<ToolPolicyKind>,
-    tool_policy_tools: RwSignal<String>,
 }
 
 impl CustomAgentForm {
@@ -8269,8 +8235,6 @@ impl CustomAgentForm {
             instructions: RwSignal::new(agent.instructions.clone().unwrap_or_default()),
             skill_ids: RwSignal::new(agent.skill_ids.clone()),
             mcp_server_ids: RwSignal::new(agent.mcp_server_ids.clone()),
-            tool_policy_kind: RwSignal::new(ToolPolicyKind::from_policy(&agent.tool_policy)),
-            tool_policy_tools: RwSignal::new(tool_policy_tools(&agent.tool_policy)),
         }
     }
 
@@ -8284,8 +8248,6 @@ impl CustomAgentForm {
             instructions: RwSignal::new(String::new()),
             skill_ids: RwSignal::new(Vec::new()),
             mcp_server_ids: RwSignal::new(Vec::new()),
-            tool_policy_kind: RwSignal::new(ToolPolicyKind::Unrestricted),
-            tool_policy_tools: RwSignal::new(String::new()),
         }
     }
 
@@ -8300,20 +8262,6 @@ impl CustomAgentForm {
             return Err("Description is required.".to_string());
         }
 
-        let tool_policy = match self.tool_policy_kind.get_untracked() {
-            ToolPolicyKind::Unrestricted => ToolPolicy::Unrestricted,
-            ToolPolicyKind::AllowList => {
-                let tools = parse_tool_list(&self.tool_policy_tools.get_untracked());
-                validate_tool_policy_tools(&tools)?;
-                ToolPolicy::AllowList { tools }
-            }
-            ToolPolicyKind::DenyList => {
-                let tools = parse_tool_list(&self.tool_policy_tools.get_untracked());
-                validate_tool_policy_tools(&tools)?;
-                ToolPolicy::DenyList { tools }
-            }
-        };
-
         let instructions = self.instructions.get_untracked().trim().to_string();
         Ok(CustomAgent {
             hidden: self.hidden.get_untracked(),
@@ -8327,28 +8275,8 @@ impl CustomAgentForm {
             },
             skill_ids: self.skill_ids.get_untracked(),
             mcp_server_ids: self.mcp_server_ids.get_untracked(),
-            tool_policy,
         })
     }
-}
-
-fn validate_tool_policy_tools(tools: &[String]) -> Result<(), String> {
-    if tools.is_empty() {
-        return Err("Tool policy must include at least one tool.".to_string());
-    }
-
-    let mut seen = HashSet::new();
-    for tool in tools {
-        let trimmed = tool.trim();
-        if trimmed.is_empty() {
-            return Err("Tool policy must not include blank tool names.".to_string());
-        }
-        if !seen.insert(trimmed.to_string()) {
-            return Err(format!("Tool policy contains duplicate tool '{trimmed}'."));
-        }
-    }
-
-    Ok(())
 }
 
 /// The shared confirmation for every destructive settings flow: deleting a launch
@@ -8568,7 +8496,7 @@ fn CustomAgentsTab() -> impl IntoView {
                 </button>
             </div>
             <p class="settings-description settings-panel-intro">
-                "Reusable agents with their own instructions, skills, MCP servers, and tool policy."
+                "Reusable agents with their own instructions, skills, and MCP servers."
             </p>
 
     <SettingsSection title="Agent definitions">
@@ -8671,8 +8599,6 @@ fn CustomAgentEditor(
     let instructions_sig = form.instructions;
     let skill_ids_sig = form.skill_ids;
     let mcp_server_ids_sig = form.mcp_server_ids;
-    let tool_policy_kind_sig = form.tool_policy_kind;
-    let tool_policy_tools_sig = form.tool_policy_tools;
 
     let state_for_skills = state.clone();
     let available_skills = Memo::new(move |_| {
@@ -8740,20 +8666,6 @@ fn CustomAgentEditor(
     };
 
     let on_cancel = move |_| editor_signal.set(None);
-
-    let kind_radio = move |target: ToolPolicyKind, label: &'static str| {
-        view! {
-            <label class="settings-toggle-row" style="gap:0.5rem;">
-                <input
-                    type="radio"
-                    name="tool_policy_kind"
-                    prop:checked=move || tool_policy_kind_sig.get() == target
-                    on:change=move |_| tool_policy_kind_sig.set(target)
-                />
-                <span>{label}</span>
-            </label>
-        }
-    };
 
     view! {
         <div class="settings-field">
@@ -8915,32 +8827,6 @@ fn CustomAgentEditor(
                         </>
                     }.into_any()
                 }}
-
-                <label class="settings-form-label">
-                    <span>"Tool Policy"</span>
-                    <div class="settings-form-row">
-                        {kind_radio(ToolPolicyKind::Unrestricted, "Unrestricted")}
-                        {kind_radio(ToolPolicyKind::AllowList, "Allow list")}
-                        {kind_radio(ToolPolicyKind::DenyList, "Deny list")}
-                    </div>
-                </label>
-
-                <Show when=move || tool_policy_kind_sig.get() != ToolPolicyKind::Unrestricted>
-                    <label class="settings-form-label">
-                        <span>"Tools"<span class="settings-form-hint">" (comma-separated names)"</span></span>
-                        <input
-                            class="settings-text-input"
-                            type="text"
-                            placeholder="bash, read, edit"
-                            prop:value=move || tool_policy_tools_sig.get()
-                            on:input=move |ev| tool_policy_tools_sig.set(event_target_value(&ev))
-                            spellcheck="false"
-                            {..leptos::attr::custom::custom_attribute("autocorrect", "off")}
-                            autocapitalize="none"
-                            autocomplete="off"
-                        />
-                    </label>
-                </Show>
 
                 <Show when=move || error_sig.get().is_some()>
                     <p class="settings-error">{move || error_sig.get().unwrap_or_default()}</p>
@@ -10251,7 +10137,6 @@ mod wasm_tests {
             instructions: Some("Keep these instructions".into()),
             skill_ids: vec![],
             mcp_server_ids: vec![],
-            tool_policy: ToolPolicy::Unrestricted,
         };
         state.custom_agents.update(|hosts| {
             hosts
@@ -13189,7 +13074,6 @@ mod wasm_tests {
                         instructions: None,
                         skill_ids: Vec::new(),
                         mcp_server_ids: Vec::new(),
-                        tool_policy: protocol::ToolPolicy::Unrestricted,
                     },
                 );
             }

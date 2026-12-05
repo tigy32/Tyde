@@ -65,7 +65,7 @@ chosen in settings, by default the builtin **Tyde Operator** (id `tyde-help`,
 formerly Help), which also gets `tyde-config` and coordinates independent
 top-level agents. Tychat instructions identify the owner/phone channel, request
 short replies, and ask the agent to hand work to other top-level agents unless
-the owner asks it to act directly; tool policy does not forbid direct work. The agent uses
+the owner asks it to act directly. The agent uses
 `global: true` for host-wide list/read/await/send operations. Existing MCP
 credential and authorization checks remain intact.
 

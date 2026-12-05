@@ -530,6 +530,7 @@ pub type BackendRestartCommit =
 #[derive(Debug, Clone)]
 pub struct BackendSpawnConfig {
     pub execution_mode: BackendExecutionMode,
+    pub context_bootstrap: bool,
     pub cost_hint: Option<SpawnCostHint>,
     pub custom_agent_id: Option<CustomAgentId>,
     pub startup_mcp_servers: Vec<StartupMcpServer>,
@@ -560,6 +561,7 @@ impl Default for BackendSpawnConfig {
     fn default() -> Self {
         Self {
             execution_mode: BackendExecutionMode::default(),
+            context_bootstrap: false,
             cost_hint: None,
             custom_agent_id: None,
             startup_mcp_servers: Vec::new(),
@@ -572,6 +574,12 @@ impl Default for BackendSpawnConfig {
             mock_launch: None,
             resolved_spawn_config: ResolvedSpawnConfig::for_backend_session(),
         }
+    }
+}
+
+impl BackendSpawnConfig {
+    pub fn tools_disabled(&self) -> bool {
+        self.context_bootstrap || self.execution_mode == BackendExecutionMode::InferenceOnly
     }
 }
 
@@ -1601,21 +1609,8 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
 
-    fn validate_tool_policy(policy: &protocol::ToolPolicy) -> Result<(), String>
-    where
-        Self: Sized,
-    {
-        match policy {
-            protocol::ToolPolicy::Unrestricted => Ok(()),
-            _ => Err(format!(
-                "backend {:?} does not support tool policy {policy:?}",
-                Self::session_settings_schema().backend_kind
-            )),
-        }
-    }
-
-    /// Category exclusions intersect with the native tool policy. Accepting
-    /// one promises provider-side exclusion, not merely hiding its events.
+    /// Accepting a category exclusion promises provider-side exclusion,
+    /// not merely hiding its events.
     fn validate_tool_categories(categories: &[protocol::ToolCategory]) -> Result<(), String>
     where
         Self: Sized,
@@ -2647,8 +2642,10 @@ async fn prepare_concrete_backend_binding<B: Backend>(
     let message = seed.render_hidden_bootstrap()?;
     let workspace_roots = seed.workspace_roots;
     let mut bootstrap_spawn = spawn.clone();
-    bootstrap_spawn.resolved_spawn_config.tool_policy =
-        protocol::ToolPolicy::AllowList { tools: Vec::new() };
+    bootstrap_spawn.context_bootstrap = true;
+    bootstrap_spawn.startup_mcp_servers.clear();
+    bootstrap_spawn.resolved_spawn_config.skills.clear();
+    bootstrap_spawn.resolved_spawn_config.skill_selection = SkillSelection::Explicit;
     bootstrap_spawn.resolved_spawn_config.access_mode = BackendAccessMode::ReadOnly;
     let initial_input = SendMessagePayload {
         message,
@@ -3366,16 +3363,6 @@ pub(crate) async fn write_native_settings(
     with_backend_type!(kind, |B| B::write_native_settings(settings, context).await, removed => NativeSettingsWriteOutcome {
         result: Err("Tycode backend has been removed".to_owned()),
         refresh_required: false,
-    })
-}
-
-pub(crate) fn validate_tool_policy(
-    kind: BackendKind,
-    policy: &protocol::ToolPolicy,
-) -> Result<(), String> {
-    with_backend_type!(kind, |B| B::validate_tool_policy(policy), removed => match policy {
-        protocol::ToolPolicy::Unrestricted => Ok(()),
-        _ => Err(format!("backend {kind:?} does not support tool policy {policy:?}")),
     })
 }
 

@@ -175,7 +175,6 @@ pub(super) struct Actor {
     question_outcomes: HashMap<String, QuestionSettled>,
     question_completions: HashMap<String, Item>,
     catalog: Option<NativeToolCatalog>,
-    host: tools::Host,
     inference_only: bool,
     last_sequence: u64,
     fork_context_through: u64,
@@ -200,9 +199,7 @@ pub(super) struct Actor {
     relay: Option<SubAgentHandle>,
 }
 
-/// What the connected Muse process serves: its audited host and models.
 pub(super) struct Served {
-    pub host: tools::Host,
     pub models: Vec<Model>,
 }
 
@@ -213,12 +210,11 @@ impl Actor {
         commands: mpsc::UnboundedReceiver<Command>,
         events: mpsc::UnboundedSender<BackendEvent>,
         opened: SessionResult,
-        Served { host, models }: Served,
+        Served { models }: Served,
         config: crate::backend::BackendSpawnConfig,
     ) -> Result<Self, String> {
         let mut settings = super::MuseBackend::resolve_session_settings(&config);
-        let inference_only =
-            config.execution_mode == crate::backend::BackendExecutionMode::InferenceOnly;
+        let inference_only = config.tools_disabled();
         let cwd = opened
             .session
             .workspace_root
@@ -275,7 +271,6 @@ impl Actor {
             question_outcomes: HashMap::new(),
             question_completions: HashMap::new(),
             catalog: None,
-            host,
             inference_only,
             last_sequence: 0,
             fork_context_through: 0,
@@ -928,9 +923,23 @@ impl Actor {
             return Ok(());
         }
         let runtime: RuntimeEvent = parse(record.payload)?;
-        // Native approvals use v3 and are projected through stable MSP events.
-        // Only the run/task ledger shapes consumed below are pinned to v1.
-        if !matches!(runtime, RuntimeEvent::Other) && record.payload_schema_version != 1 {
+        let supported = match &runtime {
+            RuntimeEvent::Run {
+                event: RunEvent::ModelRequestConfigured { .. },
+                ..
+            } => matches!(record.payload_schema_version, 1 | 2),
+            RuntimeEvent::Other
+            | RuntimeEvent::Run {
+                event: RunEvent::Other,
+                ..
+            }
+            | RuntimeEvent::Task {
+                event: TaskEvent::Other,
+                ..
+            } => true,
+            _ => record.payload_schema_version == 1,
+        };
+        if !supported {
             return Err("Muse changed a consumed run/task payload schema; transcript projection cannot continue".to_owned());
         }
         let (run_id, event) = match runtime {
@@ -1063,17 +1072,16 @@ impl Actor {
                     );
                 }
                 if !self.replaying {
-                    let named_selectors = match toolset.mode {
-                        ToolsetMode::Named => toolset.active_tools.as_slice(),
-                        ToolsetMode::All | ToolsetMode::Other => &[],
-                    };
                     self.catalog = Some(NativeToolCatalog {
                         backend_kind: BackendKind::Muse,
                         session_id: SessionId(self.session.session_id.clone()),
                         tools: toolset
                             .active_tools
                             .iter()
-                            .map(|name| tools::descriptor(name.clone(), named_selectors, self.host))
+                            .map(|name| protocol::NativeTool {
+                                kind: tools::kind(name),
+                                name: name.clone(),
+                            })
                             .collect(),
                     });
                     tracing::debug!(
@@ -1479,7 +1487,6 @@ impl Actor {
                 events_tx,
                 opened,
                 Served {
-                    host: self.host,
                     models: self.models.clone(),
                 },
                 config,

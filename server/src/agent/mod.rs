@@ -3653,6 +3653,7 @@ pub(crate) fn agent_name_generation_spawn_config(
 ) -> BackendSpawnConfig {
     BackendSpawnConfig {
         execution_mode: BackendExecutionMode::InferenceOnly,
+        context_bootstrap: false,
         cost_hint: Some(SpawnCostHint::Low),
         custom_agent_id: None,
         startup_mcp_servers: Vec::new(),
@@ -4461,6 +4462,7 @@ pub(crate) fn spawn_agent_actor(
         let workspace_emitter = Arc::new(sub_agent_context.clone().emitter(agent_id.clone()));
         let spawn_config = BackendSpawnConfig {
             execution_mode: BackendExecutionMode::Agent,
+            context_bootstrap: false,
             cost_hint,
             custom_agent_id: current_start.custom_agent_id.clone(),
             startup_mcp_servers,
@@ -4507,6 +4509,7 @@ pub(crate) fn spawn_agent_actor(
             backend_kind,
             &BackendSpawnConfig {
                 execution_mode: BackendExecutionMode::Agent,
+                context_bootstrap: false,
                 cost_hint: initial_cost_hint,
                 custom_agent_id: current_start.custom_agent_id.clone(),
                 acp_agent: None,

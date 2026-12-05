@@ -1054,7 +1054,6 @@ async fn project_bootstrap_exposes_one_active_workspace_review() {
                 instructions: Some("Default instructions excluded from reviewer".to_owned()),
                 skill_ids: Vec::new(),
                 mcp_server_ids: Vec::new(),
-                tool_policy: protocol::ToolPolicy::Unrestricted,
             },
         })
         .await
@@ -1232,10 +1231,6 @@ async fn project_bootstrap_exposes_one_active_workspace_review() {
     assert!(
         response.contains("[access_mode: ReadOnly]"),
         "reviewer lost read-only mode: {response}"
-    );
-    assert!(
-        !response.contains("[tool_policy:"),
-        "reviewer unexpectedly restricted native tools: {response}"
     );
     assert!(
         !response.contains("[excluded_tool_categories:"),

@@ -1009,10 +1009,7 @@ async fn assert_hidden_hi(launch: &server::UsageWakeupLaunchForTest) {
         launch.config.execution_mode,
         server::backend::BackendExecutionMode::InferenceOnly
     );
-    assert_eq!(
-        launch.config.resolved_spawn_config.tool_policy,
-        protocol::ToolPolicy::AllowList { tools: vec![] }
-    );
+    assert!(launch.config.tools_disabled());
     assert!(launch.config.startup_mcp_servers.is_empty());
     assert!(launch.config.cost_hint.is_none());
     launch.control.assert_clean().await;

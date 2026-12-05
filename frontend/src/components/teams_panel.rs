@@ -2667,7 +2667,7 @@ mod wasm_tests {
         TeamDraftMemberId, TeamId, TeamMember, TeamMemberBindingPayload, TeamMemberId,
         TeamMemberPresetProfile, TeamMemberRole, TeamMemberShuffleSuggestion,
         TeamMemberShuffleSuggestionNotifyPayload, TeamMemberState, TeamPersonalityPresetId,
-        TeamPersonalityTrait, TeamRolePresetId, TeamTemplateId, ToolPolicy,
+        TeamPersonalityTrait, TeamRolePresetId, TeamTemplateId,
     };
     use std::collections::HashMap;
     use wasm_bindgen::JsCast;
@@ -3914,7 +3914,6 @@ mod wasm_tests {
             instructions: None,
             skill_ids: vec![],
             mcp_server_ids: vec![],
-            tool_policy: ToolPolicy::Unrestricted,
         }
     }
 

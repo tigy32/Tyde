@@ -16,8 +16,8 @@ use crate::backend::acp::adapter::{
 use crate::backend::antigravity::{
     AntigravitySkillProjection, antigravity_mcp_tool_result,
     antigravity_provider_message_id_for_tool, antigravity_request_usages,
-    antigravity_user_message_images, prepare_antigravity_skills, prepare_antigravity_tool_policy,
-    resolve_workspace_roots,
+    antigravity_user_message_images, prepare_antigravity_category_exclusions,
+    prepare_antigravity_skills, resolve_workspace_roots,
 };
 use crate::backend::antigravity_stream::{
     MCP_DISPATCH_TOOL, exit_code_from_result, mcp_inner_call, tool_request_type,
@@ -38,7 +38,7 @@ const ANTIGRAVITY_TYDE_COMMANDS: &[(&str, &str)] = &[
 pub struct AntigravityAdapter {
     spec: AcpAgentSpec,
     skill_projection: Option<Arc<AntigravitySkillProjection>>,
-    tool_policy_projection: Option<Arc<tempfile::TempDir>>,
+    category_exclusion_projection: Option<Arc<tempfile::TempDir>>,
     startup_warning: Option<String>,
     excludes_ask_user: bool,
     storage_root: Option<PathBuf>,
@@ -368,7 +368,7 @@ impl AntigravityAdapter {
         Self {
             spec,
             skill_projection: None,
-            tool_policy_projection: None,
+            category_exclusion_projection: None,
             startup_warning: None,
             excludes_ask_user: false,
             storage_root: None,
@@ -383,8 +383,8 @@ impl AntigravityAdapter {
         startup_mcp_servers: &[crate::backend::StartupMcpServer],
     ) -> Result<Self, String> {
         let skill_setup = prepare_antigravity_skills(&config.skills)?;
-        let tool_policy_projection =
-            prepare_antigravity_tool_policy(&config.excluded_tool_categories)?;
+        let category_exclusion_projection =
+            prepare_antigravity_category_exclusions(&config.excluded_tool_categories)?;
         let mcp_profile = if startup_mcp_servers.is_empty() {
             None
         } else {
@@ -404,7 +404,7 @@ impl AntigravityAdapter {
         Ok(Self {
             spec,
             skill_projection: skill_setup.projection.map(Arc::new),
-            tool_policy_projection: tool_policy_projection.map(Arc::new),
+            category_exclusion_projection: category_exclusion_projection.map(Arc::new),
             startup_warning: skill_setup.degraded_notice,
             excludes_ask_user: config
                 .excluded_tool_categories
@@ -419,7 +419,7 @@ impl AntigravityAdapter {
         if let Some(projection) = self.skill_projection.as_ref() {
             dirs.push(WorkspacePath::host(projection.path())?.execution_string()?);
         }
-        if let Some(projection) = self.tool_policy_projection.as_ref() {
+        if let Some(projection) = self.category_exclusion_projection.as_ref() {
             dirs.push(WorkspacePath::host(projection.path())?.execution_string()?);
         }
         Ok(dirs)

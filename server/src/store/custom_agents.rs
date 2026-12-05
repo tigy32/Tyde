@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use protocol::{CustomAgent, CustomAgentId, ToolPolicy};
+use protocol::{CustomAgent, CustomAgentId};
 use serde::{Deserialize, Serialize};
 
 pub const TEAM_LEAD_CUSTOM_AGENT_ID: &str = "tyde-team-lead";
@@ -1285,7 +1285,7 @@ projects at once.
   custom agent. Each project can run several agents at once; the right panel
   lists agents, history, and teams.
 - **Custom agents.** Reusable agent definitions (name, instructions, skills,
-  MCP servers, tool policy) managed in Settings → Custom Agents. Three are
+  and MCP servers) managed in Settings → Custom Agents. Three are
   built in: **Default** (used whenever no other agent is picked — edit it to
   customize every plain chat), **Orchestrator** (coordinates multi-backend
   plan/implement/review workflows), and **Help** (you).
@@ -2057,6 +2057,7 @@ impl CustomAgentStore {
                         )
                     })?;
                 let mut migrated = false;
+                let mut removed_restrictions = 0;
                 if let Some(records) = value
                     .get_mut("records")
                     .and_then(serde_json::Value::as_object_mut)
@@ -2066,11 +2067,20 @@ impl CustomAgentStore {
                             record.get("id").and_then(serde_json::Value::as_str),
                             Some(IMPLEMENTER_CUSTOM_AGENT_ID | LANDER_CUSTOM_AGENT_ID)
                         );
-                        if let Some(fields) = record.as_object_mut()
-                            && !fields.contains_key("hidden")
-                        {
-                            fields.insert("hidden".into(), hidden.into());
-                            migrated = true;
+                        if let Some(fields) = record.as_object_mut() {
+                            if !fields.contains_key("hidden") {
+                                fields.insert("hidden".into(), hidden.into());
+                                migrated = true;
+                            }
+                            if let Some(policy) = fields.remove("tool_policy") {
+                                migrated = true;
+                                if matches!(
+                                    policy["kind"].as_str(),
+                                    Some("allow_list" | "deny_list")
+                                ) {
+                                    removed_restrictions += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -2086,6 +2096,12 @@ impl CustomAgentStore {
                     validate_custom_agent(custom_agent).map_err(|err| {
                         format!("Invalid custom agent store {}: {err}", path.display())
                     })?;
+                }
+                if removed_restrictions > 0 {
+                    tracing::warn!(
+                        profiles = removed_restrictions,
+                        "Removed saved custom-agent tool lists; these profiles now use their backend's native tools"
+                    );
                 }
                 Ok((records, migrated))
             }
@@ -2141,7 +2157,6 @@ pub fn builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: None,
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: true,
@@ -2154,7 +2169,6 @@ pub fn builtin_custom_agents() -> Vec<CustomAgent> {
             )),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2166,7 +2180,6 @@ pub fn builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(orchestrator_instructions()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2178,7 +2191,6 @@ pub fn builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(operator_instructions()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2190,7 +2202,6 @@ pub fn builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(project_manager_instructions()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: true,
@@ -2202,7 +2213,6 @@ pub fn builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(lander_instructions()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: true,
@@ -2214,7 +2224,6 @@ pub fn builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(implementer_instructions()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
     ]
 }
@@ -2289,7 +2298,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
         description: "Top-level coordinator for this host: runs agents, changes settings, and answers questions about Tyde.".to_owned(),
         instructions: Some(superseded_operator_v3_instructions()),
         skill_ids: Vec::new(), mcp_server_ids: Vec::new(),
-        tool_policy: ToolPolicy::Unrestricted,
     });
     published.push(CustomAgent {
         hidden: false,
@@ -2299,7 +2307,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
         instructions: Some(HELP_INSTRUCTIONS.trim().to_owned()),
         skill_ids: Vec::new(),
         mcp_server_ids: Vec::new(),
-        tool_policy: ToolPolicy::Unrestricted,
     });
     published.push(CustomAgent {
         hidden: false,
@@ -2309,7 +2316,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
         instructions: Some(superseded_help_v2_instructions()),
         skill_ids: Vec::new(),
         mcp_server_ids: Vec::new(),
-        tool_policy: ToolPolicy::Unrestricted,
     });
     published.push(CustomAgent {
         hidden: false,
@@ -2319,7 +2325,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
         instructions: Some(superseded_help_v3_instructions()),
         skill_ids: Vec::new(),
         mcp_server_ids: Vec::new(),
-        tool_policy: ToolPolicy::Unrestricted,
     });
     published.extend([
         CustomAgent {
@@ -2331,7 +2336,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(SUPERSEDED_ORCHESTRATOR_V2_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2343,7 +2347,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(SUPERSEDED_ORCHESTRATOR_V3_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2355,7 +2358,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(SUPERSEDED_ORCHESTRATOR_V4_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2367,7 +2369,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(SUPERSEDED_ORCHESTRATOR_V5_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2379,7 +2380,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(SUPERSEDED_ORCHESTRATOR_V6_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2391,7 +2391,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(SUPERSEDED_ORCHESTRATOR_V7_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2403,7 +2402,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(SUPERSEDED_ORCHESTRATOR_V8_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2415,7 +2413,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(superseded_orchestrator_v9_instructions()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2427,7 +2424,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(SUPERSEDED_ORCHESTRATOR_V10_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2439,7 +2435,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(superseded_project_manager_v1_instructions()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2451,7 +2446,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(superseded_operator_v1_instructions()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2462,7 +2456,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(REVIEW_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2475,7 +2468,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             )),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2489,7 +2481,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             )),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2499,7 +2490,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(VERIFICATION_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2510,7 +2500,6 @@ fn superseded_builtin_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(DEBUGGER_INSTRUCTIONS.trim().to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
     ]);
     published
@@ -2526,7 +2515,6 @@ fn legacy_builtin_team_custom_agents() -> Vec<CustomAgent> {
             instructions: Some(LEGACY_TEAM_LEAD_INSTRUCTIONS.to_owned()),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2539,7 +2527,6 @@ fn legacy_builtin_team_custom_agents() -> Vec<CustomAgent> {
             ),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2552,7 +2539,6 @@ fn legacy_builtin_team_custom_agents() -> Vec<CustomAgent> {
             ),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2565,7 +2551,6 @@ fn legacy_builtin_team_custom_agents() -> Vec<CustomAgent> {
             ),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
         CustomAgent {
             hidden: false,
@@ -2578,7 +2563,6 @@ fn legacy_builtin_team_custom_agents() -> Vec<CustomAgent> {
             ),
             skill_ids: Vec::new(),
             mcp_server_ids: Vec::new(),
-            tool_policy: ToolPolicy::Unrestricted,
         },
     ]
 }
@@ -2628,34 +2612,6 @@ fn validate_custom_agent(custom_agent: &CustomAgent) -> Result<(), String> {
             .map(|id| id.0.as_str())
             .collect(),
     )?;
-
-    match &custom_agent.tool_policy {
-        ToolPolicy::Unrestricted => {}
-        ToolPolicy::AllowList { tools } | ToolPolicy::DenyList { tools } => {
-            if tools.is_empty() {
-                return Err(format!(
-                    "custom agent {} tool policy must not have an empty tools list",
-                    custom_agent.id
-                ));
-            }
-            let mut seen = std::collections::HashSet::new();
-            for tool in tools {
-                let trimmed = tool.trim();
-                if trimmed.is_empty() {
-                    return Err(format!(
-                        "custom agent {} tool policy contains a blank tool name",
-                        custom_agent.id
-                    ));
-                }
-                if !seen.insert(trimmed.to_string()) {
-                    return Err(format!(
-                        "custom agent {} tool policy contains duplicate tool '{}'",
-                        custom_agent.id, trimmed
-                    ));
-                }
-            }
-        }
-    }
 
     Ok(())
 }

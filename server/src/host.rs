@@ -20160,7 +20160,6 @@ self.state.with(move |state| {
             "skill_selection": reviewer_spawn_config.skill_selection,
             "skill_delivery": reviewer_spawn_config.skill_delivery,
             "mcp_servers": reviewer_spawn_config.mcp_servers,
-            "tool_policy": reviewer_spawn_config.tool_policy,
             "access_mode": reviewer_spawn_config.access_mode,
             "excluded_tool_categories": reviewer_spawn_config.excluded_tool_categories,
         });

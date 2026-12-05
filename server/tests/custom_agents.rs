@@ -14,7 +14,6 @@ use protocol::{
     SettingExpectation, SettingOp, SettingsWriteId, SettingsWritePayload, Skill, SkillId,
     SkillNotifyPayload, SkillRefreshPayload, SpawnAgentParams, SpawnAgentPayload, Steering,
     SteeringDeletePayload, SteeringId, SteeringNotifyPayload, SteeringScope, SteeringUpsertPayload,
-    ToolPolicy,
 };
 use serde_json::to_string_pretty;
 async fn expect_next_event(client: &mut client::Connection, context: &str) -> Envelope {
@@ -418,7 +417,6 @@ fn sample_custom_agent(
     id: &str,
     skill_ids: Vec<SkillId>,
     mcp_server_ids: Vec<McpServerId>,
-    tool_policy: ToolPolicy,
 ) -> CustomAgent {
     CustomAgent {
         hidden: false,
@@ -428,12 +426,11 @@ fn sample_custom_agent(
         instructions: Some(format!("{id} instructions")),
         skill_ids,
         mcp_server_ids,
-        tool_policy,
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn hidden_templates_migrate_and_preserve_visibility_edits() {
+async fn custom_agent_upgrade_preserves_edits_and_removes_tool_lists() {
     let mut fixture = Fixture::new().await;
     for agent in &fixture.bootstrap.custom_agents {
         assert_eq!(
@@ -455,13 +452,7 @@ async fn hidden_templates_migrate_and_preserve_visibility_edits() {
     }
     records.get_mut("tyde-implementer").unwrap()["instructions"] =
         serde_json::json!("Keep my customized instructions");
-    let mut custom = serde_json::to_value(sample_custom_agent(
-        "mine",
-        vec![],
-        vec![],
-        ToolPolicy::Unrestricted,
-    ))
-    .unwrap();
+    let mut custom = serde_json::to_value(sample_custom_agent("mine", vec![], vec![])).unwrap();
     custom.as_object_mut().unwrap().remove("hidden");
     records.insert("mine".into(), custom);
     fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
@@ -517,6 +508,11 @@ async fn hidden_templates_migrate_and_preserve_visibility_edits() {
             env.kind == FrameKind::CustomAgentNotify
         })
         .await;
+    let mut legacy: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    legacy["records"]["mine"]["tool_policy"] =
+        serde_json::json!({"kind": "deny_list", "tools": ["Bash"]});
+    fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
     let restarted = fixture.restart_host().await;
     assert!(restarted.custom_agents.contains(&implementer));
     assert!(restarted.custom_agents.contains(&mine));
@@ -524,6 +520,7 @@ async fn hidden_templates_migrate_and_preserve_visibility_edits() {
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(exported["records"]["tyde-implementer"]["hidden"], false);
     assert_eq!(exported["records"]["mine"]["hidden"], true);
+    assert!(exported["records"]["mine"].get("tool_policy").is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1043,7 +1040,6 @@ async fn host_customization_upsert_delete_round_trip_and_notify() {
         "reviewer",
         vec![skill.id.clone()],
         vec![mcp_server.id.clone()],
-        ToolPolicy::Unrestricted,
     );
 
     fixture
@@ -1222,7 +1218,6 @@ async fn invalid_custom_agent_upsert_with_blank_description_keeps_connection_ali
         instructions: Some("still has instructions".to_string()),
         skill_ids: Vec::new(),
         mcp_server_ids: Vec::new(),
-        tool_policy: ToolPolicy::Unrestricted,
     };
 
     fixture
@@ -1255,12 +1250,7 @@ async fn invalid_custom_agent_upsert_with_blank_description_keeps_connection_ali
 async fn deleting_referenced_mcp_server_keeps_connection_alive() {
     let mut fixture = Fixture::new().await;
     let mcp_server = sample_mcp_server("docs", "docs-server");
-    let custom_agent = sample_custom_agent(
-        "reviewer",
-        Vec::new(),
-        vec![mcp_server.id.clone()],
-        ToolPolicy::Unrestricted,
-    );
+    let custom_agent = sample_custom_agent("reviewer", Vec::new(), vec![mcp_server.id.clone()]);
 
     fixture
         .client
@@ -1324,7 +1314,6 @@ async fn replay_order_replays_customization_before_agents() {
         "reviewer",
         vec![skill.id.clone()],
         vec![mcp_server.id.clone()],
-        ToolPolicy::Unrestricted,
     );
 
     fixture
@@ -1425,7 +1414,6 @@ async fn spawn_with_custom_agent_resolves_expected_configuration() {
         "reviewer",
         vec![skill.id.clone()],
         vec![mcp_server.id.clone()],
-        ToolPolicy::Unrestricted,
     );
 
     custom_agent.hidden = true;
@@ -1664,100 +1652,9 @@ async fn generated_name_isolates_configured_http_mcp_from_setup() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn tool_policy_rejection_for_non_claude_backends() {
-    let mut fixture = Fixture::new().await;
-    let cases = vec![
-        (
-            "codex-allow",
-            BackendKind::Codex,
-            ToolPolicy::AllowList {
-                tools: vec!["Read".to_string()],
-            },
-        ),
-        (
-            "kiro-deny",
-            BackendKind::Kiro,
-            ToolPolicy::DenyList {
-                tools: vec!["Edit".to_string()],
-            },
-        ),
-        (
-            "antigravity-allow",
-            BackendKind::Antigravity,
-            ToolPolicy::AllowList {
-                tools: vec!["Read".to_string()],
-            },
-        ),
-        (
-            "hermes-allow",
-            BackendKind::Hermes,
-            ToolPolicy::AllowList {
-                tools: vec!["Read".to_string()],
-            },
-        ),
-    ];
-
-    for (id, backend_kind, tool_policy) in cases {
-        let custom_agent = sample_custom_agent(id, Vec::new(), Vec::new(), tool_policy);
-        fixture
-            .client
-            .custom_agent_upsert(CustomAgentUpsertPayload {
-                custom_agent: custom_agent.clone(),
-            })
-            .await
-            .expect("custom_agent_upsert failed");
-        let _ = expect_next_event(&mut fixture.client, "CustomAgentNotify upsert").await;
-
-        fixture
-            .client
-            .spawn_agent(SpawnAgentPayload {
-                launch_context: protocol::AgentLaunchContext::Standard,
-                name: Some(id.to_string()),
-                custom_agent_id: Some(custom_agent.id.clone()),
-                parent_agent_id: None,
-                project_id: None,
-                params: SpawnAgentParams::New {
-                    workspace_roots: vec!["/tmp/tool-policy".to_string()],
-                    prompt: format!("spawn {id}"),
-                    images: None,
-                    backend_kind,
-                    launch_profile_id: None,
-                    cost_hint: None,
-                    access_mode: Default::default(),
-                    session_settings: None,
-                },
-            })
-            .await
-            .expect("spawn_agent should enqueue startup failure");
-
-        let env = expect_next_event(&mut fixture.client, "NewAgent for tool policy failure").await;
-        let new_agent: NewAgentPayload = env.parse_payload().expect("parse NewAgentPayload");
-        let _ = expect_next_event(&mut fixture.client, "AgentStart for tool policy failure").await;
-        let payload = expect_agent_error_containing(
-            &mut fixture.client,
-            &new_agent.instance_stream,
-            "does not support tool policy",
-            "AgentError for tool policy failure",
-        )
-        .await;
-        assert!(payload.fatal);
-        assert!(
-            payload.message.contains("does not support tool policy"),
-            "unexpected tool policy error: {}",
-            payload.message
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn resume_re_resolves_deleted_custom_agent_with_warning() {
     let mut fixture = Fixture::new().await;
-    let custom_agent = sample_custom_agent(
-        "resume-agent",
-        Vec::new(),
-        Vec::new(),
-        ToolPolicy::Unrestricted,
-    );
+    let custom_agent = sample_custom_agent("resume-agent", Vec::new(), Vec::new());
 
     fixture
         .client
@@ -2300,12 +2197,7 @@ async fn explicit_custom_agent_resolves_project_skills_alongside_selection() {
         .expect("skill_refresh failed");
     let _ = expect_next_event(&mut fixture.client, "SkillNotify").await;
 
-    let custom_agent = sample_custom_agent(
-        "specialist",
-        vec![host_skill.id.clone()],
-        vec![],
-        ToolPolicy::Unrestricted,
-    );
+    let custom_agent = sample_custom_agent("specialist", vec![host_skill.id.clone()], vec![]);
     fixture
         .client
         .custom_agent_upsert(CustomAgentUpsertPayload {

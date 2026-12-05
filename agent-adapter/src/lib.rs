@@ -146,7 +146,6 @@ exhaustive_capabilities! {
     NativeSubagentHierarchy,
     ExcludeAgentDelegation,
     // Exact allow and deny lists are enforced by the native tool catalogue.
-    NativeToolPolicies,
     NativeSubagentWaitProgress,
     ForegroundSubagents,
     BackgroundSubagents,
@@ -188,6 +187,7 @@ exhaustive_capabilities! {
     // Hermes kills a foreground command at its timeout.
     MovesTimedOutCommandsToBackground,
     NativeGoals,
+    NativeToolCatalog,
     // The runtime advertises the slash commands its session accepts and runs
     // one when a user message starts with its `/name`. Measured: Claude lists
     // them in its `initialize` response and `init` frame; ACP agents send
