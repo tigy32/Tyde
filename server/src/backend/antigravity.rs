@@ -2110,9 +2110,8 @@ impl Backend for AntigravityBackend {
     ///
     /// `AsyncUserQuestionRequests` is intentionally omitted: unlike the legacy
     /// headless `stream-json` driver (which auto-skipped `ask_question` and kept
-    /// running tools in the same turn), `agy acp` pauses the turn on
-    /// `ask_question` (`stopReason: "end_turn"`) until the user replies in a
-    /// follow-up turn.
+    /// running tools in the same turn), `agy acp` waits for an elicitation
+    /// response to `ask_question` inside the active prompt.
     fn capabilities() -> tyde_agent_adapter::BackendCapabilities {
         use tyde_agent_adapter::BackendCapability as Cap;
         [

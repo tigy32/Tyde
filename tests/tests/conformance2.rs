@@ -268,8 +268,12 @@ macro_rules! conformance2_scenario {
             provider!(
                 antigravity,
                 server::backend::antigravity::AntigravityBackend,
-                if stringify!($scenario) == "real_conversation" {
-                    // Default model/effort exercises live reasoning deltas (`agent_thought_chunk`).
+                if matches!(
+                    stringify!($scenario),
+                    "real_conversation"
+                        | "real_immediate_user_question_answer"
+                        | "real_user_question"
+                ) {
                     Profile::new(&[], &[])
                 } else {
                     Profile::new(
@@ -2359,6 +2363,73 @@ async fn real_mcp_tool_call<B: Backend>(host: &mut Harness<B>) {
     assert_universal_contract(&[launched, called, twice, risk]);
     assert_clean_close(host, &agent).await;
 }
+
+async fn real_immediate_user_question_answer<B: Backend>(host: &mut Harness<B>) {
+    let agent = spawn_agent(host, &launch_prompt()).await;
+    let launched = collect_turn(host, &agent, &launch_prompt()).await;
+    assert_ready_handshake(&launched);
+
+    let prompt = if host.backend() == BackendKind::Antigravity {
+        "Call the native ask_question tool now to ask Which label? with ALPHA and BETA as options. Ask once and wait for my answer without guessing or running another tool. After I answer, reply with my complete selected label verbatim.".to_owned()
+    } else {
+        question_prompt::<B>()
+    };
+    send_prompt(host, &agent, &prompt).await;
+    let request = loop {
+        match host.next_chat_unbounded().await {
+            ChatEvent::ToolRequest(request)
+                if matches!(request.tool_type, ToolRequestType::AskUserQuestion { .. }) =>
+            {
+                break request;
+            }
+            ChatEvent::TypingStatusChanged(false) => {
+                panic!("the provider finished without presenting a typed question")
+            }
+            _ => {}
+        }
+    };
+    let ToolRequestType::AskUserQuestion { questions, .. } = &request.tool_type else {
+        unreachable!("filtered to question requests");
+    };
+    let answer = &questions[0].options[0].label;
+    send_question_response(host, &request.tool_call_id, answer).await;
+    eprintln!("Typed question answer admitted; waiting for the provider's reply and idle");
+
+    let mut reply = false;
+    let mut completed = 0;
+    loop {
+        match host.next_chat_unbounded().await {
+            ChatEvent::ToolExecutionCompleted(completion)
+                if completion.tool_call_id == request.tool_call_id =>
+            {
+                assert!(matches!(
+                    completion.outcome,
+                    ToolExecutionOutcome::Succeeded { .. }
+                ));
+                completed += 1;
+                eprintln!("The backend reported that the question was answered");
+            }
+            ChatEvent::StreamEnd(end) => {
+                reply |= end.message.content.trim() == answer;
+            }
+            ChatEvent::OperationCancelled(_) => panic!("answering a question cancelled the turn"),
+            ChatEvent::MessageAdded(message) if matches!(message.sender, MessageSender::Error) => {
+                panic!("backend emitted an error after accepting the question answer")
+            }
+            ChatEvent::TypingStatusChanged(false) if reply => break,
+            ChatEvent::TypingStatusChanged(false) if completed != 0 => {
+                panic!("the answered question went idle without the model acknowledging the answer")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(completed, 1, "the answer must retire exactly one question");
+    assert_clean_close(host, &agent).await;
+}
+conformance2_scenario!(
+    real_immediate_user_question_answer,
+    [BackendCapability::UserQuestionRequests]
+);
 
 async fn real_review_context_forks<B: Backend>(host: &mut Harness<B>) {
     let author_word = format!("AUTHOR_{}", uuid::Uuid::new_v4().simple());

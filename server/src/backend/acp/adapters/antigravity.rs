@@ -43,6 +43,177 @@ pub struct AntigravityAdapter {
     storage_root: Option<PathBuf>,
 }
 
+pub(in crate::backend::acp) struct QuestionForm {
+    fields: Vec<QuestionField>,
+}
+
+struct QuestionField {
+    name: String,
+    other: Option<String>,
+    wire_choices: Vec<(String, Value)>,
+    question: protocol::AskUserQuestion,
+}
+
+impl QuestionForm {
+    pub(in crate::backend::acp) fn parse(params: &Value) -> Result<Self, String> {
+        let properties = params
+            .pointer("/requestedSchema/properties")
+            .and_then(Value::as_object)
+            .filter(|properties| params["mode"] == "form" && !properties.is_empty())
+            .ok_or("Antigravity elicitation requires a question form")?;
+        let mut fields = Vec::new();
+        for index in 1..=properties.len() {
+            let name = format!("q{index}");
+            let Some(schema) = properties.get(&name) else {
+                break;
+            };
+            let multi_select = schema["type"] == "array";
+            let choices = if multi_select {
+                &schema["items"]["anyOf"]
+            } else {
+                &schema["oneOf"]
+            };
+            let variants = choices
+                .as_array()
+                .ok_or("Antigravity question omitted its choices")?;
+            let wire_choices = variants
+                .iter()
+                .map(|item| {
+                    let label = item["title"]
+                        .as_str()
+                        .ok_or("Antigravity question choice omitted its label")?;
+                    let value = item
+                        .get("const")
+                        .filter(|value| value.is_string())
+                        .ok_or("Antigravity question choice omitted its wire value")?;
+                    Ok::<_, &str>((label.to_owned(), value.clone()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let other = format!("{name}_other");
+            let question = protocol::AskUserQuestion {
+                id: Some(protocol::UserQuestionId(name.clone())),
+                question: schema["title"]
+                    .as_str()
+                    .ok_or("Antigravity question omitted its title")?
+                    .to_owned(),
+                header: None,
+                options: wire_choices
+                    .iter()
+                    .map(|(label, _)| protocol::AskUserQuestionOption {
+                        label: label.clone(),
+                        description: None,
+                    })
+                    .collect(),
+                multi_select,
+                answer_schema: Some(protocol::UserQuestionAnswerSchema {
+                    min_selections: Some(1),
+                    max_selections: (!multi_select).then_some(1),
+                    max_free_text_chars: None,
+                    max_note_chars: None,
+                }),
+            };
+            fields.push(QuestionField {
+                name,
+                other: properties.contains_key(&other).then_some(other),
+                wire_choices,
+                question,
+            });
+        }
+        if fields.is_empty()
+            || fields
+                .iter()
+                .map(|field| 1 + usize::from(field.other.is_some()))
+                .sum::<usize>()
+                != properties.len()
+        {
+            return Err("Unsupported Antigravity question form fields".into());
+        }
+        Ok(Self { fields })
+    }
+
+    pub(in crate::backend::acp) fn questions(&self) -> Vec<protocol::AskUserQuestion> {
+        self.fields
+            .iter()
+            .map(|field| field.question.clone())
+            .collect()
+    }
+
+    pub(in crate::backend::acp) fn answer(
+        &self,
+        text: &str,
+        structured: Option<&[protocol::UserQuestionAnswer]>,
+    ) -> Result<Value, String> {
+        use protocol::UserQuestionAnswerValue::{FreeText, Selected};
+        let inferred;
+        let answers = match structured {
+            Some(answers) => answers,
+            None => {
+                let [field] = self.fields.as_slice() else {
+                    return Err("Answer every question on the Antigravity form".into());
+                };
+                let labels = field
+                    .wire_choices
+                    .iter()
+                    .find(|(label, _)| label == text)
+                    .map(|(label, _)| vec![label.clone()])
+                    .unwrap_or_default();
+                inferred = [field
+                    .question
+                    .structured_answer(labels, text.to_owned(), None)?];
+                &inferred
+            }
+        };
+        if answers.len() != self.fields.len() {
+            return Err("Answer every question on the Antigravity form".into());
+        }
+        let mut content = serde_json::Map::new();
+        for field in &self.fields {
+            let answer = answers
+                .iter()
+                .find(|answer| Some(&answer.question_id) == field.question.id.as_ref())
+                .ok_or("Missing Antigravity question answer")?;
+            field.question.validate_structured_answer(answer)?;
+            match &answer.answer {
+                Selected { labels, note } => {
+                    let mut values = labels.iter().map(|label| {
+                        field
+                            .wire_choices
+                            .iter()
+                            .find(|(choice, _)| choice == label)
+                            .map(|(_, value)| value.clone())
+                            .ok_or("Unknown Antigravity choice")
+                    });
+                    let value = if field.question.multi_select {
+                        Value::Array(values.collect::<Result<_, _>>()?)
+                    } else {
+                        values.next().ok_or("Missing Antigravity choice")??
+                    };
+                    content.insert(field.name.clone(), value);
+                    if let Some(note) = note.as_ref().filter(|note| !note.is_empty()) {
+                        let other = field
+                            .other
+                            .as_ref()
+                            .ok_or("This question does not accept a note")?;
+                        content.insert(other.clone(), json!(note));
+                    }
+                }
+                FreeText { text, note } => {
+                    let other = field
+                        .other
+                        .as_ref()
+                        .ok_or("This question does not accept free text")?;
+                    let text = match note.as_ref().filter(|note| !note.is_empty()) {
+                        Some(note) => format!("{text}\n{note}"),
+                        None => text.clone(),
+                    };
+                    content.insert(other.clone(), json!(text));
+                }
+            }
+        }
+        Ok(json!({"action": "accept", "content": content}))
+    }
+}
+
 impl AntigravityAdapter {
     pub fn new(spec: AcpAgentSpec) -> Self {
         Self {
@@ -151,7 +322,7 @@ impl AcpAgentAdapter for AntigravityAdapter {
         // Antigravity ACP executes its own native read/edit/write/run_command
         // tools with structured diffs and exit codes when the client does not
         // intercept fs/terminal calls.
-        json!({})
+        json!({"elicitation": {"form": {}}})
     }
 
     fn delivers_system_prompt_natively(&self) -> bool {

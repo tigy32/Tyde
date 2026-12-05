@@ -566,22 +566,18 @@ new assistant reply, cleared the question attention and queue, and restored
 Send with no error cards. A new draft enabled Send normally. The instance,
 its stores, and the temporary experimental configuration were removed.
 
-## Antigravity questions are nonblocking
+## Antigravity ACP questions
 
-Headless `agy` (checked on 1.2.11) cannot hold `ask_question` for a human:
-print mode answers every question itself with "User Skipped" and keeps
-going, its stream-json stdin accepts only `user` events, and the terminal is
-used only for login. Antigravity therefore declares
-`AsyncUserQuestionRequests` and reports its questions as `NonBlocking`. The
-card stays answerable after the turn goes idle. The answer is relayed as the
-next turn; an answer given mid-turn is queued until the running turn's
-`result`, with no idle state emitted between the two turns.
+Antigravity's ACP adapter advertises form elicitation. It presents the
+question only when the provider supplies a form attached to a live tool
+call, and answers that RPC inside the asking turn. The provider's tool
+completion retires the card; submitting an answer is not a second model
+prompt. The old headless stream-json driver auto-skipped questions and
+does not describe the current ACP contract.
 
-`real_async_user_question` and `real_user_question` pin Antigravity to
-`gemini-3.8-flash-low`. Both passed on Antigravity on 2026-09-25. Before the
-fix, `real_async_user_question` failed on the `Blocking` mapping. With only
-the `NonBlocking` mapping in place, it failed because an answer given
-mid-turn produced no turn.
+`real_immediate_user_question_answer` submits a typed answer as soon as
+the request arrives; it requires a single successful completion, the
+model's answer, and an idle turn. It runs through the production Backend trait.
 
 ## Async answer and previous completion overlap
 

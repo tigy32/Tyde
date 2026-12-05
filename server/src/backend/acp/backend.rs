@@ -24,9 +24,9 @@ use crate::acp::adapter::{
     AcpSessionKind, AcpSlashCommandCtx, AcpSlashCommandPlan, adapter_for_session, adapter_for_spec,
 };
 use crate::acp::{
-    AcpBridge, AcpInbound, AcpRequestError, AcpSpawnSpec, AcpStateActor, acp_mcp_servers_json,
-    extract_images_from_update, extract_message_id, extract_text_from_update, extract_tool_call_id,
-    map_plan_status, parse_tool_call_completion, parse_tool_call_request,
+    AcpBridge, AcpInbound, AcpRequestError, AcpRequestOrigin, AcpSpawnSpec, AcpStateActor,
+    acp_mcp_servers_json, extract_images_from_update, extract_message_id, extract_text_from_update,
+    extract_tool_call_id, map_plan_status, parse_tool_call_completion, parse_tool_call_request,
 };
 use crate::backend::turn_emitter::{
     AgentName, ResponseHandle, RetryAttemptPayload, StreamEndPayload, TurnEmitter,
@@ -703,6 +703,7 @@ struct KiroState {
     opencode_cumulative_usage: TokenUsage,
     opencode_current_context_usage: Option<CurrentContextUsage>,
     pending_questions: Vec<String>,
+    pending_antigravity_questions: HashMap<String, PendingAntigravityQuestion>,
     antigravity_turn_sequence: u64,
     antigravity_emitted_request_ids: HashSet<String>,
     antigravity_turn_requests: Vec<super::adapter::AcpRequestUsageRecord>,
@@ -764,6 +765,12 @@ pub(crate) struct KiroToolContext {
 struct PendingGrokExitPlanMode {
     rpc_id: Value,
     tool_call_id: String,
+}
+
+struct PendingAntigravityQuestion {
+    origin: AcpRequestOrigin,
+    rpc_id: Value,
+    form: super::adapters::antigravity::QuestionForm,
 }
 
 /// Runs an ACP agent's read-only usage command as a standalone process.
@@ -1614,15 +1621,17 @@ impl KiroInner {
             } => {
                 let echo_user = origin != Some(protocol::MessageOrigin::HostRestart);
                 if matches!(origin, None | Some(protocol::MessageOrigin::User)) {
-                    let superseded = self
+                    let (superseded, forms) = self
                         .state
                         .with(|state| {
-                            let ids = std::mem::take(&mut state.pending_questions);
+                            let mut ids = std::mem::take(&mut state.pending_questions);
+                            let forms = std::mem::take(&mut state.pending_antigravity_questions);
+                            ids.extend(forms.keys().cloned());
                             for id in &ids {
                                 state.active_tool_contexts.remove(id);
                                 state.completed_tool_call_ids.insert(id.clone());
                             }
-                            ids
+                            (ids, forms)
                         })
                         .await;
                     for tool_call_id in superseded {
@@ -1631,15 +1640,22 @@ impl KiroInner {
                             "Question superseded by a new user message",
                         );
                     }
+                    for (_, form) in forms {
+                        form.origin
+                            .respond(form.rpc_id, json!({"action": "cancel"}))
+                            .await?;
+                    }
                 }
                 self.send_prompt(origin, message, images, echo_user).await
             }
             SessionCommand::CancelConversation => {
-                let (session_id, pending_questions, turn_active) = self
+                let (session_id, pending_questions, forms, turn_active) = self
                     .state
                     .with(|state| {
                         state.cancelled = true;
-                        let questions = std::mem::take(&mut state.pending_questions);
+                        let mut questions = std::mem::take(&mut state.pending_questions);
+                        let forms = std::mem::take(&mut state.pending_antigravity_questions);
+                        questions.extend(forms.keys().cloned());
                         for id in &questions {
                             state.active_tool_contexts.remove(id);
                             state.completed_tool_call_ids.insert(id.clone());
@@ -1647,7 +1663,7 @@ impl KiroInner {
                         let active = state.prompt_admission.active.is_some()
                             || state.active_response.is_some()
                             || !state.active_tool_contexts.is_empty();
-                        (state.session_id.clone(), questions, active)
+                        (state.session_id.clone(), questions, forms, active)
                     })
                     .await;
                 for tool_call_id in &pending_questions {
@@ -1658,7 +1674,7 @@ impl KiroInner {
                         },
                     );
                 }
-                if !turn_active && !pending_questions.is_empty() {
+                if !turn_active && forms.is_empty() && !pending_questions.is_empty() {
                     self.state.with(|state| state.cancelled = false).await;
                     self.emitter.operation_cancelled("Operation cancelled");
                     return Ok(());
@@ -1670,6 +1686,14 @@ impl KiroInner {
                     .bridge
                     .notify("session/cancel", json!({ "sessionId": session_id }))
                     .await;
+                let mut form_result = Ok(());
+                for (_, form) in forms {
+                    form_result = form_result.and(
+                        form.origin
+                            .respond(form.rpc_id, json!({"action": "cancel"}))
+                            .await,
+                    );
+                }
                 let terminal_result = if self.adapter.backend_kind() == protocol::BackendKind::Grok
                 {
                     self.bridge.kill_active_terminals().await
@@ -1678,7 +1702,7 @@ impl KiroInner {
                 };
                 self.abort_active_turn("Operation cancelled").await;
                 self.antigravity_continuation_wake.notify_waiters();
-                result.and(terminal_result)
+                result.and(form_result).and(terminal_result)
             }
             SessionCommand::GetSettings => {
                 self.state
@@ -2437,7 +2461,7 @@ impl KiroInner {
                 .await
         };
 
-        self.clear_active_stream().await;
+        self.clear_active_stream(None).await;
         self.emitter.conversation_cleared();
         self.emitter.typing_status_changed(false);
 
@@ -3090,6 +3114,12 @@ std::ops::ControlFlow::Continue(())
                 params,
                 origin,
             } => {
+                if self.adapter.backend_kind() == protocol::BackendKind::Antigravity
+                    && method == "elicitation/create"
+                {
+                    self.handle_antigravity_question(origin, id, params).await;
+                    return;
+                }
                 if self.adapter.backend_kind() == protocol::BackendKind::Grok
                     && is_grok_exit_plan_mode_method(&method)
                 {
@@ -4795,8 +4825,10 @@ std::ops::ControlFlow::Continue({
                     {
                         let is_question = tool_type.get("kind").and_then(Value::as_str)
                             == Some("AskUserQuestion");
+                        let antigravity_elicitation = is_question
+                            && adapter.backend_kind() == protocol::BackendKind::Antigravity;
                         emitter.declare_streaming_tools(response, vec![declaration]);
-                        if !defer_request_until_completion {
+                        if !defer_request_until_completion && !antigravity_elicitation {
                             emitter.tool_request(&canonical_id, kiro_tool_request_type(tool_type));
                             if let Some(context) = state.active_tool_contexts.get_mut(&canonical_id)
                             {
@@ -5372,6 +5404,9 @@ std::ops::ControlFlow::Continue({
                                 state
                                     .pending_questions
                                     .retain(|id| id != &completion.tool_call_id);
+                                state
+                                    .pending_antigravity_questions
+                                    .remove(&completion.tool_call_id);
                                 state
                                     .completed_tool_call_ids
                                     .insert(completion.tool_call_id.clone());
@@ -6360,7 +6395,9 @@ std::ops::ControlFlow::Continue({
         }
     }
 
-    async fn clear_active_stream(&self) {
+    async fn clear_active_stream(&self, cancellation: Option<&str>) {
+        let cancellation = cancellation.map(str::to_owned);
+        let emitter = Arc::clone(&self.emitter);
         self.state
             .with({
                 move |state| {
@@ -6369,7 +6406,11 @@ std::ops::ControlFlow::Continue({
                     state.active_stream_tool_calls.clear();
                     state.active_tool_contexts.clear();
                     state.tool_call_aliases.clear();
+                    state.pending_antigravity_questions.clear();
                     state.antigravity_active_provider_message_id = None;
+                    if let Some(message) = cancellation {
+                        emitter.operation_cancelled(&message);
+                    }
                 }
             })
             .await
@@ -6377,8 +6418,7 @@ std::ops::ControlFlow::Continue({
 
     async fn abort_active_turn(&self, message: &str) {
         self.fail_pending_grok_exit_plan_mode().await;
-        self.clear_active_stream().await;
-        self.emitter.operation_cancelled(message);
+        self.clear_active_stream(Some(message)).await;
     }
 
     async fn handle_grok_exit_plan_mode(&self, rpc_id: Value, params: Value) {
@@ -6480,6 +6520,115 @@ std::ops::ControlFlow::Continue({
         self.emitter.typing_status_changed(false);
     }
 
+    async fn handle_antigravity_question(
+        &self,
+        origin: AcpRequestOrigin,
+        rpc_id: Value,
+        params: Value,
+    ) {
+        let parsed = super::adapters::antigravity::QuestionForm::parse(&params);
+        let session_id = params["sessionId"].as_str().unwrap_or_default().to_owned();
+        let raw_id = params["toolCallId"].as_str().map(str::to_owned);
+        let result = match parsed {
+            Ok(form) => {
+                let emitter = Arc::clone(&self.emitter);
+                let request = PendingAntigravityQuestion {
+                    origin: origin.clone(),
+                    rpc_id: rpc_id.clone(),
+                    form,
+                };
+                self.state
+                    .with(move |state| {
+                        let id = resolve_tool_call_id_alias(state, raw_id.as_deref(), None);
+                        let candidate = id
+                            .as_ref()
+                            .and_then(|id| state.active_tool_contexts.get_mut(id));
+                        let (Some(id), Some(tool)) = (id, candidate) else {
+                            return Err(
+                                "Antigravity elicitation is not attached to an active tool"
+                                    .to_owned(),
+                            );
+                        };
+                        if session_id != state.session_id
+                            || tool.tool_name != "ask_question"
+                            || tool.tool_type["kind"] != "AskUserQuestion"
+                            || tool.request_emitted
+                        {
+                            return Err(
+                                "Antigravity elicitation does not match an unanswered question"
+                                    .to_owned(),
+                            );
+                        }
+                        let tool_type = ToolRequestType::AskUserQuestion {
+                            questions: request.form.questions(),
+                            mode: protocol::UserQuestionMode::Blocking,
+                        };
+                        tool.request_emitted = true;
+                        tool.tool_type = serde_json::to_value(&tool_type)
+                            .expect("serialize Antigravity question");
+                        state
+                            .pending_antigravity_questions
+                            .insert(id.clone(), request);
+                        emitter.tool_request(&id, tool_type);
+                        Ok(())
+                    })
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            tracing::warn!(reason = %error, "Rejected invalid Antigravity question elicitation");
+            let _ = origin.respond_error(rpc_id, -32_602, &error).await;
+        }
+    }
+
+    async fn answer_antigravity_question(
+        &self,
+        tool_call_id: String,
+        answer: String,
+        structured: Option<Vec<protocol::UserQuestionAnswer>>,
+    ) -> Result<(), String> {
+        let emitter = Arc::clone(&self.emitter);
+        let response = self
+            .state
+            .with(move |state| {
+                let response = state
+                    .pending_antigravity_questions
+                    .get(&tool_call_id)
+                    .ok_or_else(|| {
+                        "Antigravity received an answer for a question that is not waiting on one"
+                            .to_owned()
+                    })
+                    .and_then(|request| request.form.answer(&answer, structured.as_deref()))
+                    .map(|answer| {
+                        let request = state
+                            .pending_antigravity_questions
+                            .remove(&tool_call_id)
+                            .expect("checked pending form");
+                        (request, answer)
+                    });
+                if let Err(error) = &response {
+                    // The cancelled prompt may still be unwinding in agy after Tyde
+                    // has settled the turn. Its lease does not own the stale answer.
+                    let active = state.active_response.is_some()
+                        || (!state.cancelled && state.prompt_admission.active.is_some());
+                    if !active {
+                        emitter.typing_status_changed(true);
+                    }
+                    emitter.backend_error(error);
+                    if !active {
+                        emitter.typing_status_changed(false);
+                    }
+                }
+                response
+            })
+            .await;
+        match response {
+            Ok((request, answer)) => request.origin.respond(request.rpc_id, answer).await,
+            Err(_) => Ok(()),
+        }
+    }
+
     async fn answer_pending_tool_response(
         self: &Arc<Self>,
         payload: SendMessagePayload,
@@ -6490,9 +6639,14 @@ std::ops::ControlFlow::Continue({
         if let SendMessageToolResponse::AskUserQuestion {
             tool_call_id,
             answer,
-            ..
+            structured_answers,
         } = tool_response
         {
+            if self.adapter.backend_kind() == protocol::BackendKind::Antigravity {
+                return self
+                    .answer_antigravity_question(tool_call_id, answer, structured_answers)
+                    .await;
+            }
             let (held, turn_active) = self
                 .state
                 .with({
