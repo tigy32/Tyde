@@ -395,6 +395,8 @@ enum RunningTurnRedirect {
     SteerElseInterrupt,
     /// Always interrupt the turn and send the message next.
     Interrupt,
+    /// The actor has held this human input across the interrupted turn.
+    ReplacementOnIdle,
 }
 
 /// When an agent-control redirect the actor could not deliver yet re-enters
@@ -407,13 +409,14 @@ enum HeldControlRelease {
     NextTurn { idle_seen: bool },
 }
 
-/// An agent-control steer or interrupt that is neither steered nor sent yet.
+/// A redirect that is neither steered nor sent yet.
 /// It never enters the editable queue, and its caller is answered only when
 /// the message is dispatched or explicitly refused.
 struct HeldControlDelivery {
     payload: SendMessagePayload,
     redirect: RunningTurnRedirect,
     reply: oneshot::Sender<Result<(), AgentDeliveryFailure>>,
+    human: Option<HumanDelivery>,
     release: HeldControlRelease,
 }
 
@@ -428,6 +431,7 @@ fn hold_agent_control(
         payload,
         redirect,
         reply: ack.reply,
+        human: None,
         release,
     });
     tracing::info!(target: "tyde_project_entry_diagnostic", ?redirect, ?release,
@@ -8995,7 +8999,7 @@ pub(crate) fn spawn_agent_actor(
                         Some(AgentCommand::DeliverMessage {
                             input: AgentInput::SteerMessage(held.payload),
                             redirect: held.redirect,
-                            human: None,
+                            human: held.human,
                             reply: held.reply,
                         })
                         } else if !project_move_in_flight
@@ -9043,6 +9047,61 @@ pub(crate) fn spawn_agent_actor(
                         } => {
 
                             control_redirect = is_agent_control_redirect(&input, delivery_redirect, &human);
+                            if delivery_redirect == RunningTurnRedirect::Interrupt
+                                && let Some(human) = human.as_ref()
+                            {
+                                if let Some(held) = held_controls.iter().find_map(|held| held.human.as_ref()) {
+                                    let error = if held.id == human.id {
+                                        AgentDeliveryFailure::Unconfirmed(
+                                            "This replacement is still waiting for the previous turn to stop.".into(),
+                                        )
+                                    } else {
+                                        AgentDeliveryFailure::Rejected(
+                                            "Another replacement is already waiting for the previous turn to stop.".into(),
+                                        )
+                                    };
+                                    let _ = reply.send(Err(error));
+                                    continue;
+                                }
+                                if let Some(session) = current_session_id.as_ref()
+                                    && !accepted_human_inputs.contains_key(&human.id)
+                                    && !human.config.human_was_seen(&human.id)
+                                {
+                                    let saved_session = session.clone();
+                                    let id = human.id.clone();
+                                    match run_session_store_io(&session_store, move |store| {
+                                        store.update_replacement(&saved_session, |records| {
+                                            Ok((records.get(&id).cloned(), false))
+                                        })
+                                    }).await {
+                                        Ok(Some(crate::store::session::StoredReplacement::Dispatching(_))) => {
+                                            let _ = reply.send(Err(AgentDeliveryFailure::Unconfirmed(
+                                                "Tyde could not confirm whether the replacement reached the backend. Check the conversation before sending again.".into(),
+                                            )));
+                                            continue;
+                                        }
+                                        Ok(Some(crate::store::session::StoredReplacement::Sent)) => {
+                                            let _ = reply.send(Ok(()));
+                                            continue;
+                                        }
+                                        Ok(Some(crate::store::session::StoredReplacement::Held(_))) => {
+                                            let reason = match remove_saved_replacement(&session_store, session, &human.id).await {
+                                                Ok(()) => "The previous replacement stopped before delivery. The prompt was not sent.".into(),
+                                                Err(error) => format!("The previous replacement was not sent, and Tyde could not clear its recovery record: {error}"),
+                                            };
+                                            let _ = reply.send(Err(AgentDeliveryFailure::Rejected(reason)));
+                                            continue;
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
+                                                "Could not check for an earlier replacement; the running turn was left alone: {error}"
+                                            ))));
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
                             // A retried human input that was already admitted settles
                             // as admitted before any idle-only busy refusal.
                             let Some(reply) = prepare_delivery_ack(reply, human, &input, &current_start, latest_output.output(), &mut accepted_human_inputs) else { continue; };
@@ -9455,7 +9514,8 @@ pub(crate) fn spawn_agent_actor(
                             // interactions that outlive the foreground turn.
                             let input = match input {
                                 AgentInput::SteerMessage(payload)
-                                    if payload.tool_response.is_some()
+                                    if redirect == RunningTurnRedirect::ReplacementOnIdle
+                                        || payload.tool_response.is_some()
                                         || (!in_turn
                                             && !(redirect == RunningTurnRedirect::Interrupt
                                                 && !pending_tool_response_ids.is_empty()))
@@ -9716,6 +9776,10 @@ pub(crate) fn spawn_agent_actor(
                                         continue;
                                     }
                                     if admission != Some(registry::DispatchAdmission::Admitted) {
+                                        if redirect == RunningTurnRedirect::ReplacementOnIdle {
+                                            reject_agent_delivery(delivery_ack.take(), "The replacement could not start; the prompt was not sent.");
+                                            continue;
+                                        }
                                         if matches!(
                                             redirect,
                                             RunningTurnRedirect::IdleOnly
@@ -9823,10 +9887,6 @@ pub(crate) fn spawn_agent_actor(
                                             }
                                         }
                                     } else {
-                                        if !in_turn {
-                                            in_turn = true;
-                                            idle_transition_armed = false;
-                                        }
                                         if let Some(review_id) = review_origin.as_ref() {
                                             tracing::info!(
                                                 review_id = %review_id,
@@ -9844,15 +9904,58 @@ pub(crate) fn spawn_agent_actor(
                                         let backend_ref = backend
                                             .as_ref()
                                             .expect("backend must exist while actor is running");
+                                        let replacement = if redirect == RunningTurnRedirect::ReplacementOnIdle {
+                                            let Some(human) = delivery_ack.as_ref().and_then(|ack| ack.human.as_ref()) else {
+                                                tracing::error!("released replacement lacks human input custody");
+                                                if let Some(reply) = delivery_ack.take() {
+                                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(
+                                                        "Tyde lost custody of the held replacement; the prompt was not sent.".into(),
+                                                    )));
+                                                }
+                                                continue;
+                                            };
+                                            let Some(session) = current_session_id.clone() else {
+                                                reject_agent_delivery(delivery_ack.take(), DELIVERY_REJECTED_UNRECORDED);
+                                                continue;
+                                            };
+                                            let id = human.input.id.clone();
+                                            let key = id.clone();
+                                            let saved = msg.clone();
+                                            if let Err(error) = run_session_store_io(&session_store, {
+                                                let session = session.clone();
+                                                move |store| store.update_replacement(&session, |records| {
+                                                    records.insert(key, crate::store::session::StoredReplacement::Dispatching(saved));
+                                                    Ok(((), true))
+                                                })
+                                            }).await {
+                                                if let Some(reply) = delivery_ack.take() {
+                                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
+                                                        "The replacement was not sent: {error}"
+                                                    ))));
+                                                }
+                                                continue;
+                                            }
+                                            Some((session, id))
+                                        } else {
+                                            None
+                                        };
+                                        if !in_turn {
+                                            in_turn = true;
+                                            idle_transition_armed = false;
+                                        }
                                         let outcome = backend_ref
                                             .submit_with_accounting(AgentInput::SendMessage(msg), &mut event_log.accounting)
                                             .await;
                                         if let SendOutcome::Busy(input) = outcome {
-                                            if redirect == RunningTurnRedirect::Interrupt && !control_redirect {
+                                            if matches!(redirect, RunningTurnRedirect::Interrupt | RunningTurnRedirect::ReplacementOnIdle) && !control_redirect {
+                                                let mut reason = "The backend became busy before admission; the new prompt was not delivered or queued".to_owned();
+                                                if let Some((session, id)) = &replacement
+                                                    && let Err(error) = remove_saved_replacement(&session_store, session, id).await
+                                                {
+                                                    reason.push_str(&format!(". Tyde could not clear the recovery record: {error}"));
+                                                }
                                                 if let Some(reply) = delivery_ack.take() {
-                                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(
-                                                        "The backend became busy before admission; the new prompt was not delivered or queued".to_owned(),
-                                                    )));
+                                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(reason)));
                                                 }
                                                 continue;
                                             }
@@ -9949,10 +10052,18 @@ pub(crate) fn spawn_agent_actor(
                                             // learns its message was never
                                             // delivered, not merely that the
                                             // agent later died.
-                                            reject_agent_delivery(
-                                                delivery_ack.take(),
-                                                DELIVERY_REJECTED_BACKEND_CLOSED,
-                                            );
+                                            if replacement.is_some() {
+                                                if let Some(reply) = delivery_ack.take() {
+                                                    let _ = reply.send(Err(AgentDeliveryFailure::Unconfirmed(
+                                                        "The backend closed before Tyde could confirm the replacement was sent.".into(),
+                                                    )));
+                                                }
+                                            } else {
+                                                reject_agent_delivery(
+                                                    delivery_ack.take(),
+                                                    DELIVERY_REJECTED_BACKEND_CLOSED,
+                                                );
+                                            }
                                             let payload = AgentErrorPayload {
                                                 agent_id: current_start.agent_id.clone(),
                                                 code: AgentErrorCode::Internal,
@@ -10103,7 +10214,11 @@ pub(crate) fn spawn_agent_actor(
                                                 // for whatever reaches here.
                                                 if reply.is_control() { mark_agent_turn_active(&status_handle).await; }
                                             }
-                                            let _ = reply.send(Ok(()));
+                                            if let Some((session, id)) = replacement {
+                                                settle_sent_replacement(reply, &session_store, session, id).await;
+                                            } else {
+                                                let _ = reply.send(Ok(()));
+                                            }
                                         }
                                         if let Some(review_id) = review_origin {
                                             tracing::debug!(
@@ -10224,7 +10339,7 @@ pub(crate) fn spawn_agent_actor(
                                         },
                                         }
                                     };
-                                    if control_redirect
+                                    if (control_redirect || redirect == RunningTurnRedirect::Interrupt)
                                         && let Some(reply) = delivery_ack.take()
                                     {
                                         let blocked_on_user = pending_tool_response_ids.iter().any(|id| {
@@ -10236,6 +10351,32 @@ pub(crate) fn spawn_agent_actor(
                                         let release = HeldControlRelease::NextTurn { idle_seen: false };
                                         tracing::info!(target: "tyde_project_entry_diagnostic", ?redirect, interrupt_turn,
                                             in_turn, idle_transition_armed, ?release, "actor agent-control redirect decision");
+                                        let human = if let Some(human) = reply.human.as_ref() {
+                                            let Some(session) = current_session_id.clone() else {
+                                                let _ = reply.send(Err(AgentDeliveryFailure::Rejected(DELIVERY_REJECTED_UNRECORDED.into())));
+                                                continue;
+                                            };
+                                            let saved = payload.clone();
+                                            let id = human.input.id.clone();
+                                            if let Err(error) = run_session_store_io(&session_store, move |store| {
+                                                store.update_replacement(&session, |records| {
+                                                    records.insert(id, crate::store::session::StoredReplacement::Held(saved));
+                                                    Ok(((), true))
+                                                })
+                                            }).await {
+                                                let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
+                                                    "The new prompt was not saved, and the running turn was left alone: {error}"
+                                                ))));
+                                                continue;
+                                            }
+                                            Some(HumanDelivery {
+                                                id: human.input.id.clone(),
+                                                action: protocol::HumanInputAction::InterruptAndSend,
+                                                config: human.config.clone(),
+                                            })
+                                        } else {
+                                            None
+                                        };
                                         if interrupt_turn
                                             && !backend
                                                 .as_ref()
@@ -10243,21 +10384,43 @@ pub(crate) fn spawn_agent_actor(
                                                 .interrupt()
                                                 .await
                                         {
-                                            let payload = AgentErrorPayload {
-                                                agent_id: current_start.agent_id.clone(),
-                                                code: AgentErrorCode::Internal,
-                                                message: "agent backend could not interrupt".to_owned(),
-                                                fatal: false,
-                                            };
-                                            append_event(
-                                                &canonical_stream,
-                                                &mut event_log,
-                                                &mut subscribers,
-                                                FrameKind::AgentError,
-                                                &payload,
-                                            )
-                                            .await;
+                                            if let (Some(human), Some(session)) = (&human, current_session_id.as_ref())
+                                                && let Err(error) = remove_saved_replacement(&session_store, session, &human.id).await
+                                            {
+                                                let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
+                                                    "{DELIVERY_REJECTED_INTERRUPT_FAILED}. Tyde could not clear the recovery record: {error}"
+                                                ))));
+                                                continue;
+                                            }
+                                            // Checked human delivery has a typed outcome; the tool
+                                            // caller still gets the established transcript error.
+                                            if human.is_none() {
+                                                let payload = AgentErrorPayload {
+                                                    agent_id: current_start.agent_id.clone(),
+                                                    code: AgentErrorCode::Internal,
+                                                    message: "agent backend could not interrupt".to_owned(),
+                                                    fatal: false,
+                                                };
+                                                append_event(
+                                                    &canonical_stream,
+                                                    &mut event_log,
+                                                    &mut subscribers,
+                                                    FrameKind::AgentError,
+                                                    &payload,
+                                                )
+                                                .await;
+                                            }
                                             reject_agent_delivery(Some(reply), DELIVERY_REJECTED_INTERRUPT_FAILED);
+                                            continue;
+                                        }
+                                        if human.is_some() {
+                                            held_controls.push_back(HeldControlDelivery {
+                                                payload,
+                                                redirect: RunningTurnRedirect::ReplacementOnIdle,
+                                                release,
+                                                reply: reply.reply,
+                                                human,
+                                            });
                                             continue;
                                         }
                                         hold_agent_control(
@@ -10289,31 +10452,14 @@ pub(crate) fn spawn_agent_actor(
                                             sequence,
                                             entry: queued_entry_from_send_payload(payload),
                                         };
-                                        let queued_message_id = queued.entry.id.clone();
                                         queue.push_front(queued);
-                                        if redirect == RunningTurnRedirect::Interrupt {
-                                            if let Err(error) = admit_human_queued_message(
-                                                &canonical_stream, &mut event_log, &mut subscribers,
-                                                &mut queue, &queued_message_id, &status_handle,
-                                            ).await {
-                                                // Nothing has changed yet: the
-                                                // running turn is interrupted only
-                                                // once the prompt is durably queued.
-                                                if let Some(reply) = delivery_ack.take() {
-                                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
-                                                        "The new prompt was not queued, and the running turn was left alone: {error}"
-                                                    ))));
-                                                }
-                                                continue;
-                                            }
-                                        } else {
-                                            update_queued_messages_snapshot(
-                                                &canonical_stream,
-                                                &mut event_log,
-                                                &mut subscribers,
-                                                &queue,
-                                                &status_handle,).await;
-                                        }
+                                        update_queued_messages_snapshot(
+                                            &canonical_stream,
+                                            &mut event_log,
+                                            &mut subscribers,
+                                            &queue,
+                                            &status_handle,
+                                        ).await;
                                         if let Some(reply) = delivery_ack.take() {
                                             if reply.is_control() && in_turn { mark_agent_turn_active(&status_handle).await; }
                                             let _ = reply.send(Ok(()));
@@ -12097,6 +12243,18 @@ pub(crate) fn spawn_agent_actor(
                             let _ = reply.send(outcome);
                         }
                         AgentCommand::Interrupt { reply } => {
+                            if let Some(index) = held_controls.iter().position(|held| held.human.is_some())
+                                && let Some(held) = held_controls.remove(index)
+                                && let Some(human) = held.human
+                            {
+                                let mut reason = "The replacement was not sent because you pressed Stop.".to_owned();
+                                if let Some(session) = current_session_id.as_ref()
+                                    && let Err(error) = remove_saved_replacement(&session_store, session, &human.id).await
+                                {
+                                    reason.push_str(&format!(" Tyde could not clear the recovery record: {error}"));
+                                }
+                                let _ = held.reply.send(Err(AgentDeliveryFailure::Rejected(reason)));
+                            }
                             tracing::info!(target: "tyde_project_entry_diagnostic", in_turn,
                                 pending_responses = pending_tool_response_ids.len(),
                                     pending_move = project_moves.scheduled.is_some(), "actor received Stop");
@@ -13555,6 +13713,59 @@ pub(crate) fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("system time is before UNIX_EPOCH")
         .as_millis() as u64
+}
+
+async fn remove_saved_replacement(
+    store: &Arc<SessionStoreHandle>,
+    session: &SessionId,
+    id: &protocol::HumanInputId,
+) -> Result<(), String> {
+    let session = session.clone();
+    let id = id.clone();
+    run_session_store_io(store, move |store| {
+        store.update_replacement(&session, |records| Ok(((), records.remove(&id).is_some())))
+    })
+    .await
+}
+
+async fn settle_sent_replacement(
+    mut ack: DeliveryAcknowledgement<'_>,
+    store: &Arc<SessionStoreHandle>,
+    session: SessionId,
+    id: protocol::HumanInputId,
+) {
+    let Some(human) = ack.human.take() else {
+        let _ = ack.send(Err(AgentDeliveryFailure::AcceptedWithWarning(
+            "The backend received the replacement, but Tyde could not record its input identity. Do not resend.".into(),
+        )));
+        return;
+    };
+    human.accepted.insert(id.clone(), human.input.clone());
+    // The learning journal already durably deduplicates accepted human inputs.
+    // Keep only the write-ahead record until that journal has committed.
+    let result = match human.config.human(human.input).await {
+        Ok(_) => remove_saved_replacement(store, &session, &id).await,
+        Err(error) => {
+            let written = run_session_store_io(store, move |store| {
+                store.update_replacement(&session, |records| {
+                    records.insert(id, crate::store::session::StoredReplacement::Sent);
+                    Ok(((), true))
+                })
+            })
+            .await;
+            Err(match written {
+                Ok(()) => format!("Learning journal failed: {error}"),
+                Err(write_error) => format!(
+                    "Learning journal failed: {error}. Recovery write failed: {write_error}"
+                ),
+            })
+        }
+    };
+    let _ = ack.send(result.map_err(|error| {
+        AgentDeliveryFailure::AcceptedWithWarning(format!(
+            "The backend received the replacement. Do not resend. {error}"
+        ))
+    }));
 }
 
 async fn run_session_store_io<T, F>(

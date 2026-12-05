@@ -1849,7 +1849,10 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     let replacement = protocol::HumanInputPayload {
         id: protocol::HumanInputId("mobile-replacement".to_owned()),
         action: protocol::HumanInputAction::InterruptAndSend,
-        input: steer_payload("replace the current turn"),
+        input: SendMessagePayload {
+            images: startup_input.input.images.clone(),
+            ..steer_payload("replace the current turn")
+        },
     };
     fixture
         .client
@@ -1857,24 +1860,53 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         .await
         .unwrap();
     stop.wait_until_entered().await;
-    let admitted = admitted_queue(&mut fixture, &agent, &replacement.id, 3).await;
-    assert_eq!(admitted.messages[0].message, replacement.input.message);
-    assert_eq!(
-        admitted.messages[1..],
-        original.messages[..],
-        "human queue identity and content survive"
-    );
+    let competing = protocol::HumanInputPayload {
+        id: protocol::HumanInputId("competing-replacement".to_owned()),
+        input: steer_payload("do not overwrite the held replacement"),
+        ..replacement.clone()
+    };
+    fixture
+        .client
+        .human_input(&agent.stream, competing.clone())
+        .await
+        .unwrap();
+    let refused = fixture
+        .next_frame_matching(
+            "replacement cannot enter the tray or be overwritten",
+            |env| {
+                if env.stream == agent.stream && env.kind == FrameKind::QueuedMessages {
+                    let snapshot: QueuedMessagesPayload = env.parse_payload().unwrap();
+                    assert_eq!(snapshot.messages, original.messages);
+                }
+                if env.kind != FrameKind::HumanInputStatus {
+                    return false;
+                }
+                let status: protocol::HumanInputStatusPayload = env.parse_payload().unwrap();
+                assert_ne!(
+                    status.id, replacement.id,
+                    "a saved replacement has not been sent yet"
+                );
+                status.id == competing.id
+            },
+        )
+        .await
+        .parse_payload::<protocol::HumanInputStatusPayload>()
+        .unwrap();
+    assert!(matches!(
+        refused.status,
+        protocol::HumanInputStatus::Refused { .. }
+    ));
     stop.release_one();
     let mut cancelled = false;
+    let mut idle = false;
     fixture
         .next_chat_event_matching(&agent, "replacement visible after cancellation", |event| {
-            if matches!(event, ChatEvent::OperationCancelled(_)) {
-                cancelled = true;
-            }
+            cancelled |= matches!(event, ChatEvent::OperationCancelled(_));
+            idle |= cancelled && matches!(event, ChatEvent::TypingStatusChanged(false));
             if is_user_message(event, &replacement.input.message) {
                 assert!(
-                    cancelled,
-                    "cancel must precede new prompt delivery even with native steering"
+                    idle,
+                    "replacement must wait for the cancelled turn's idle boundary"
                 );
                 return true;
             }
@@ -1884,6 +1916,14 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     fixture.next_chat_event_matching(&agent, "replacement held turn", |event| {
         matches!(event, ChatEvent::StreamEnd(end) if end.message.content == "replacement reply")
     }).await;
+    assert!(
+        mock.requests().await.iter().any(|request| matches!(
+            request,
+            server::backend::mock::MockRequest::Input(input)
+                if input.message == replacement.input.message && input.images == replacement.input.images
+        )),
+        "the replacement reached the backend with its attached image"
+    );
     // Replaying an already accepted human operation must not cancel its successor.
     fixture
         .client
@@ -1924,13 +1964,18 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     assert_eq!(queued.messages[..2], original.messages[..]);
     assert_eq!(queued.messages[2].message, "queued B");
 
-    // A queue write that fails mid-turn refuses before anything changes: the
-    // running turn is interrupted only once the new prompt is durable.
+    // A failed replacement write leaves the original turn alone.
     let database = rusqlite::Connection::open(server::store::session::SessionStore::database_path(
         &fixture.session_store_path(),
     ))
     .unwrap();
-    database.execute_batch(REJECT_QUEUE_GROWTH).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER reject_replacement BEFORE UPDATE OF record ON sessions
+        WHEN json_type(NEW.record, '$.replacement_inputs.mobile-turn-write-refusal') IS NOT NULL
+        BEGIN SELECT RAISE(ABORT, 'injected replacement persistence failure'); END;",
+        )
+        .unwrap();
     let interrupts_before = mock.unawaited_interrupt_requests();
     let turn_write_refusal = protocol::HumanInputPayload {
         id: protocol::HumanInputId("mobile-turn-write-refusal".to_owned()),
@@ -1943,7 +1988,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         .await
         .unwrap();
     let refused: protocol::HumanInputStatusPayload = fixture
-        .next_frame_matching("mid-turn queue persistence verdict", |env| {
+        .next_frame_matching("mid-turn replacement persistence verdict", |env| {
             env.kind == FrameKind::HumanInputStatus
                 && env
                     .parse_payload::<protocol::HumanInputStatusPayload>()
@@ -1954,7 +1999,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         .unwrap();
     assert!(
         matches!(&refused.status, protocol::HumanInputStatus::Refused { reason }
-            if reason.contains("left alone") && reason.contains("injected queued-message persistence failure")),
+            if reason.contains("left alone") && reason.contains("injected replacement persistence failure")),
         "{:?}",
         refused.status
     );
@@ -1964,31 +2009,74 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         "a refused InterruptAndSend must not cancel the running turn"
     );
     database
-        .execute_batch("DROP TRIGGER reject_mobile_queue_growth;")
+        .execute_batch("DROP TRIGGER reject_replacement;")
         .unwrap();
     drop(database);
 
-    // A prior Stop is fenced to its own turn; the new prompt starts only after idle.
-    fixture.client.interrupt(&agent.stream).await.unwrap();
-    stop.wait_until_entered().await;
+    let abandoned = protocol::HumanInputPayload {
+        id: protocol::HumanInputId("replacement-abandoned-by-stop".to_owned()),
+        action: protocol::HumanInputAction::InterruptAndSend,
+        input: steer_payload("must not send this replacement"),
+    };
     fixture
         .client
-        .human_input(
-            &agent.stream,
-            protocol::HumanInputPayload {
-                id: protocol::HumanInputId("mobile-after-stop".to_owned()),
-                action: protocol::HumanInputAction::InterruptAndSend,
-                input: steer_payload("new prompt after Stop"),
+        .human_input(&agent.stream, abandoned.clone())
+        .await
+        .unwrap();
+    stop.wait_until_entered().await;
+    fixture.client.interrupt(&agent.stream).await.unwrap();
+    let stop_refusal: protocol::HumanInputStatusPayload = fixture
+        .next_frame_matching("Stop refuses the held replacement", |env| {
+            env.kind == FrameKind::HumanInputStatus
+                && env
+                    .parse_payload::<protocol::HumanInputStatusPayload>()
+                    .is_ok_and(|status| status.id == abandoned.id)
+        })
+        .await
+        .parse_payload()
+        .unwrap();
+    assert!(
+        matches!(stop_refusal.status, protocol::HumanInputStatus::Refused { reason } if reason.contains("pressed Stop"))
+    );
+    // With idle still held, another replacement must take custody before the
+    // gate opens, or the ordinary queue could start legitimately.
+    let after_stop = protocol::HumanInputPayload {
+        id: protocol::HumanInputId("mobile-after-stop".to_owned()),
+        action: protocol::HumanInputAction::InterruptAndSend,
+        input: steer_payload("new prompt after Stop"),
+    };
+    fixture
+        .client
+        .human_input(&agent.stream, after_stop.clone())
+        .await
+        .unwrap();
+    fixture
+        .client
+        .human_input(&agent.stream, after_stop.clone())
+        .await
+        .unwrap();
+    let held_again: protocol::HumanInputStatusPayload = fixture
+        .next_frame_matching(
+            "same-id retry observes the in-progress replacement",
+            |env| {
+                env.kind == FrameKind::HumanInputStatus
+                    && env
+                        .parse_payload::<protocol::HumanInputStatusPayload>()
+                        .is_ok_and(|status| status.id == after_stop.id)
             },
         )
         .await
+        .parse_payload()
         .unwrap();
-    let queued_after_stop = fixture.expect_queued_messages(&agent, 4).await;
+    assert!(matches!(
+        held_again.status,
+        protocol::HumanInputStatus::Unconfirmed { .. }
+    ));
     assert_eq!(
-        queued_after_stop.messages[0].message,
-        "new prompt after Stop"
+        mock.unawaited_interrupt_requests(),
+        interrupts_before + 3,
+        "both replacements and the ordinary Stop reached the backend"
     );
-    assert_eq!(&queued_after_stop.messages[1..], queued.messages.as_slice());
     stop.release_one();
     let mut delivered = Vec::new();
     fixture

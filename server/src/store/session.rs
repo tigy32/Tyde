@@ -172,6 +172,13 @@ pub(crate) enum TaskAccountingSource {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum StoredReplacement {
+    Held(protocol::SendMessagePayload),
+    Dispatching(protocol::SendMessagePayload),
+    Sent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) board_card_id: Option<protocol::BoardCardId>,
@@ -227,6 +234,8 @@ pub struct SessionRecord {
     pub session_settings: Option<SessionSettingsValues>,
     #[serde(default)]
     pub queued_messages: Vec<protocol::QueuedMessageEntry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) replacement_inputs: HashMap<protocol::HumanInputId, StoredReplacement>,
     #[serde(default = "default_resumable")]
     pub resumable: bool,
     #[serde(default)]
@@ -476,6 +485,7 @@ impl SessionStore {
                     token_count: session.token_count,
                     session_settings: None,
                     queued_messages: Vec::new(),
+                    replacement_inputs: HashMap::new(),
                     resumable: session.resumable,
                     compacted_from_session_id: None,
                     compacted_to_session_id: None,
@@ -571,6 +581,21 @@ impl SessionStore {
             };
             update(record);
             Ok(((), true))
+        })
+    }
+
+    pub(crate) fn update_replacement<T>(
+        &self,
+        session: &SessionId,
+        update: impl FnOnce(
+            &mut HashMap<protocol::HumanInputId, StoredReplacement>,
+        ) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        self.cas(&[session], |records| {
+            let record = records
+                .get_mut(&session.0)
+                .ok_or("Replacement session is missing")?;
+            update(&mut record.replacement_inputs)
         })
     }
 
