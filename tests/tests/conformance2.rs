@@ -271,8 +271,10 @@ macro_rules! conformance2_scenario {
                 if matches!(
                     stringify!($scenario),
                     "real_conversation"
+                        | "real_full_startup_mcp_catalog"
                         | "real_immediate_user_question_answer"
                         | "real_user_question"
+                        | "real_tyde_agent_spawn"
                 ) {
                     Profile::new(&[], &[])
                 } else {
@@ -2363,6 +2365,64 @@ async fn real_mcp_tool_call<B: Backend>(host: &mut Harness<B>) {
     assert_universal_contract(&[launched, called, twice, risk]);
     assert_clean_close(host, &agent).await;
 }
+
+async fn real_full_startup_mcp_catalog<B: Backend>(host: &mut Harness<B>) {
+    let script = host.workspace().join("catalog.py");
+    let journal = host.workspace().join("catalog.jsonl");
+    std::fs::write(&script, include_str!("conformance2/mcp_catalog.py"))
+        .expect("write MCP catalog server");
+    install_mcp_server(
+        host,
+        MCP_SERVER_NAME,
+        "python3",
+        vec![
+            script.to_string_lossy().into_owned(),
+            journal.to_string_lossy().into_owned(),
+        ],
+    )
+    .await;
+
+    let agent = spawn_agent(host, &launch_prompt()).await;
+    let launched = collect_turn(host, &agent, &launch_prompt()).await;
+    assert_ready_handshake(&launched);
+    for tool in ["catalog_ping", "catalog_read_details"] {
+        let instruction = match host.backend() {
+            BackendKind::Hermes => format!(
+                "Via the native MCP tool broker, call the configured MCP tool whose name ends in `{tool}` with the argument key set to `probe`."
+            ),
+            BackendKind::Antigravity => format!(
+                "Call the configured MCP tool `{MCP_SERVER_NAME}/{tool}` with key `probe`. If the tool is lazy-loaded, read the advertised schema and invoke it through the native call_mcp_tool broker. Call the MCP tool exactly once."
+            ),
+            _ => format!(
+                "Call the configured MCP tool whose name ends in `{tool}` with the argument key set to `probe`."
+            ),
+        };
+        let turn = ask(
+            host,
+            &agent,
+            format!(
+                "{instruction} Do not call any unrelated tool. Reply with exactly the result returned by the MCP server."
+            ),
+        )
+        .await;
+        let receipt = std::fs::read_to_string(&journal).expect("provider fetched the MCP catalog");
+        assert!(
+            receipt.lines().any(|line| line == "list"),
+            "provider never requested the catalog"
+        );
+        assert_eq!(
+            receipt.lines().filter(|line| *line == tool).count(),
+            1,
+            "{tool} was advertised by the server but never called exactly once"
+        );
+        assert_final_text_contains(&turn, &format!("CATALOG_RESULT_{tool}"));
+    }
+    assert_clean_close(host, &agent).await;
+}
+conformance2_scenario!(
+    real_full_startup_mcp_catalog,
+    [BackendCapability::StartupMcpServers]
+);
 
 async fn real_immediate_user_question_answer<B: Backend>(host: &mut Harness<B>) {
     let agent = spawn_agent(host, &launch_prompt()).await;

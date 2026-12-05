@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,6 +42,7 @@ pub struct AntigravityAdapter {
     startup_warning: Option<String>,
     excludes_ask_user: bool,
     storage_root: Option<PathBuf>,
+    mcp_profile: Option<tempfile::TempDir>,
 }
 
 pub(in crate::backend::acp) struct QuestionForm {
@@ -214,6 +216,153 @@ impl QuestionForm {
     }
 }
 
+fn project_mcp_profile(
+    args: Vec<String>,
+    servers: &[crate::backend::StartupMcpServer],
+) -> Result<(tempfile::TempDir, Vec<String>), String> {
+    use crate::backend::StartupMcpTransport::{Http, Stdio};
+    use crate::backend::skill_projection::symlink_path;
+
+    let mut gemini = crate::paths::execution_home_dir()?.join(".gemini");
+    let mut app_data = "antigravity-cli".to_owned();
+    let mut projected_args = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(flag, value)| {
+                (flag, Some(value.to_owned()))
+            });
+        match flag {
+            "--gemini-dir" | "--gemini_dir" => {
+                gemini = PathBuf::from(
+                    inline
+                        .or_else(|| args.next())
+                        .ok_or("Missing Antigravity Gemini directory")?,
+                );
+            }
+            "--app-data-dir" | "--app_data_dir" => {
+                app_data = inline
+                    .or_else(|| args.next())
+                    .ok_or("Missing Antigravity app data directory")?;
+                projected_args.extend([flag.to_owned(), app_data.clone()]);
+            }
+            _ => projected_args.push(arg),
+        }
+    }
+    if !gemini.is_absolute()
+        || Path::new(&app_data).components().count() != 1
+        || !matches!(
+            Path::new(&app_data).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+        || app_data == "config"
+    {
+        return Err(
+            "Antigravity MCP requires an absolute Gemini directory and an app-data directory name"
+                .into(),
+        );
+    }
+    let mut config = match fs::read_to_string(gemini.join("config/mcp_config.json")) {
+        Ok(contents) => serde_json::from_str(&contents)
+            .map_err(|_| "Invalid Antigravity MCP configuration".to_owned())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => {
+            return Err(format!(
+                "Cannot read Antigravity MCP configuration: {error}"
+            ));
+        }
+    };
+    let configured = config
+        .as_object_mut()
+        .ok_or("Antigravity MCP configuration must be an object")?
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Antigravity mcpServers must be an object")?;
+    for server in servers {
+        let transport = match &server.transport {
+            Stdio { command, args, env } => json!({"command": command, "args": args, "env": env}),
+            Http {
+                url,
+                headers,
+                bearer_token_env_var,
+            } => {
+                let mut headers = headers.clone();
+                if !headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("authorization"))
+                    && let Some(key) = bearer_token_env_var
+                {
+                    let token = std::env::var(key)
+                        .ok()
+                        .filter(|token| !token.trim().is_empty())
+                        .ok_or("Configured Antigravity MCP bearer credential is unavailable")?;
+                    headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
+                }
+                json!({"serverUrl": url, "headers": headers, "timeoutSeconds": -1})
+            }
+        };
+        configured.insert(server.name.clone(), transport);
+    }
+    let profile = tempfile::Builder::new()
+        .prefix("tyde-antigravity-mcp-")
+        .tempdir()
+        .map_err(|error| format!("Cannot create Antigravity MCP profile: {error}"))?;
+    let path = profile.path();
+    fs::create_dir(path.join("config"))
+        .and_then(|()| fs::create_dir(path.join(&app_data)))
+        .map_err(|error| format!("Cannot prepare Antigravity MCP profile: {error}"))?;
+    // Keep native sign-in and history in the user's store. Only the config and schema cache
+    // belong to this process; otherwise competing sessions can overwrite each other's schemas.
+    for directory in ["conversations", "brain"] {
+        fs::create_dir_all(gemini.join(&app_data).join(directory))
+            .map_err(|error| format!("Cannot prepare Antigravity session storage: {error}"))?;
+    }
+    for (relative, exclude) in [
+        ("", vec!["config", app_data.as_str()]),
+        ("config", vec!["mcp_config.json"]),
+        (app_data.as_str(), vec!["mcp"]),
+    ] {
+        let source = gemini.join(relative);
+        let entries = match fs::read_dir(&source) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && relative == "config" => {
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Cannot read Antigravity profile directory: {error}"
+                ));
+            }
+        };
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("Cannot inspect Antigravity profile: {error}"))?;
+            let name = entry.file_name();
+            let name_text = name.to_string_lossy();
+            if exclude.contains(&name_text.as_ref())
+                || ["-wal", "-shm", "-journal", ".tmp"]
+                    .iter()
+                    .any(|suffix| name_text.ends_with(suffix))
+            {
+                continue;
+            }
+            symlink_path(&entry.path(), &path.join(relative).join(name))
+                .map_err(|error| format!("Cannot link Antigravity profile entry: {error}"))?;
+        }
+    }
+    crate::store::permissions::atomic_write_owner_only(
+        &path.join("config/mcp_config.json"),
+        config.to_string().as_bytes(),
+    )?;
+    projected_args.extend([
+        "--gemini-dir".into(),
+        WorkspacePath::host(path)?.execution_string()?,
+    ]);
+    Ok((profile, projected_args))
+}
+
 impl AntigravityAdapter {
     pub fn new(spec: AcpAgentSpec) -> Self {
         Self {
@@ -223,17 +372,35 @@ impl AntigravityAdapter {
             startup_warning: None,
             excludes_ask_user: false,
             storage_root: None,
+            mcp_profile: None,
         }
     }
 
-    pub(in crate::backend::acp) fn for_session(
-        spec: AcpAgentSpec,
+    pub(in crate::backend::acp) async fn for_session(
+        mut spec: AcpAgentSpec,
         config: &crate::backend::ResolvedSpawnConfig,
         storage_root: Option<&Path>,
+        startup_mcp_servers: &[crate::backend::StartupMcpServer],
     ) -> Result<Self, String> {
         let skill_setup = prepare_antigravity_skills(&config.skills)?;
         let tool_policy_projection =
             prepare_antigravity_tool_policy(&config.excluded_tool_categories)?;
+        let mcp_profile = if startup_mcp_servers.is_empty() {
+            None
+        } else {
+            let servers = startup_mcp_servers.to_vec();
+            let mut args = std::mem::take(&mut spec.args);
+            let (profile, projected_args) = crate::backend::subprocess::spawn_blocking(move || {
+                if args.is_empty() {
+                    args.push("acp".into());
+                }
+                project_mcp_profile(args, &servers)
+            })
+            .await
+            .map_err(|error| format!("Antigravity MCP profile worker failed: {error}"))??;
+            spec.args = projected_args;
+            Some(profile)
+        };
         Ok(Self {
             spec,
             skill_projection: skill_setup.projection.map(Arc::new),
@@ -243,6 +410,7 @@ impl AntigravityAdapter {
                 .excluded_tool_categories
                 .contains(&protocol::ToolCategory::AskUser),
             storage_root: storage_root.map(Path::to_path_buf),
+            mcp_profile,
         })
     }
 
@@ -323,6 +491,18 @@ impl AcpAgentAdapter for AntigravityAdapter {
         // tools with structured diffs and exit codes when the client does not
         // intercept fs/terminal calls.
         json!({"elicitation": {"form": {}}})
+    }
+
+    fn acp_mcp_servers<'a>(
+        &self,
+        servers: &'a [crate::backend::StartupMcpServer],
+    ) -> &'a [crate::backend::StartupMcpServer] {
+        // The session profile owns registration. ACP would force those same tools eager.
+        if self.mcp_profile.is_some() {
+            &[]
+        } else {
+            servers
+        }
     }
 
     fn delivers_system_prompt_natively(&self) -> bool {

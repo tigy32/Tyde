@@ -359,7 +359,9 @@ impl KiroSession {
         storage_root: Option<&Path>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), String> {
         let (adapter, steering_content) = match agent {
-            Some(spec) => adapter_for_session(spec, config, storage_root).await?,
+            Some(spec) => {
+                adapter_for_session(spec, config, storage_root, startup_mcp_servers).await?
+            }
             None => (
                 kiro_adapter(None),
                 render_combined_spawn_instructions(config),
@@ -457,7 +459,7 @@ impl KiroSession {
         let session_result: Result<(String, Value), String> = async {
             let mut session_params = json!({
                 "cwd": tyde_process_env::launch::WorkspacePath::host(&roots.session_cwd)?.execution_string()?,
-                "mcpServers": acp_mcp_servers_json(mode.startup_mcp_servers)
+                "mcpServers": acp_mcp_servers_json(adapter.acp_mcp_servers(mode.startup_mcp_servers))
             });
             adapter.decorate_session_new(
                 &mut session_params,
@@ -1365,7 +1367,7 @@ impl KiroInner {
             let mut load_params = json!({
                 "sessionId": session_id,
                 "cwd": tyde_process_env::launch::WorkspacePath::host(cwd).and_then(|path| path.execution_string())?,
-                "mcpServers": acp_mcp_servers_json(&startup_mcp_servers),
+                "mcpServers": acp_mcp_servers_json(self.adapter.acp_mcp_servers(&startup_mcp_servers)),
             });
             self.adapter.decorate_session_load(
                 &mut load_params,
@@ -2474,7 +2476,7 @@ impl KiroInner {
         let mut load_params = json!({
             "sessionId": session_id,
             "cwd": tyde_process_env::launch::WorkspacePath::host(&cwd)?.execution_string()?,
-            "mcpServers": acp_mcp_servers_json(&startup_mcp_servers),
+            "mcpServers": acp_mcp_servers_json(self.adapter.acp_mcp_servers(&startup_mcp_servers)),
         });
         self.adapter.decorate_session_load(
             &mut load_params,

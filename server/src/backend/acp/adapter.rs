@@ -241,6 +241,13 @@ pub trait AcpAgentAdapter: Send + Sync + 'static {
         AcpAuthMethodHandling::ProtocolAuthenticate
     }
 
+    fn acp_mcp_servers<'a>(
+        &self,
+        servers: &'a [crate::backend::StartupMcpServer],
+    ) -> &'a [crate::backend::StartupMcpServer] {
+        servers
+    }
+
     /// Add non-standard fields to `session/new`. Default: nothing.
     fn decorate_session_new(
         &self,
@@ -543,6 +550,7 @@ pub(super) async fn adapter_for_session(
     spec: &AcpAgentSpec,
     config: &crate::backend::ResolvedSpawnConfig,
     storage_root: Option<&std::path::Path>,
+    startup_mcp_servers: &[crate::backend::StartupMcpServer],
 ) -> Result<(Arc<dyn AcpAgentAdapter>, Option<String>), String> {
     if spec.adapter == AcpAdapterId::Opencode
         && config.access_mode == protocol::BackendAccessMode::ReadOnly
@@ -560,7 +568,9 @@ pub(super) async fn adapter_for_session(
             spec.clone(),
             config,
             storage_root,
-        )?;
+            startup_mcp_servers,
+        )
+        .await?;
         return Ok((
             Arc::new(adapter),
             crate::backend::render_combined_spawn_instructions(config),

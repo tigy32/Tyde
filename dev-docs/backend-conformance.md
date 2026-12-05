@@ -566,7 +566,7 @@ new assistant reply, cleared the question attention and queue, and restored
 Send with no error cards. A new draft enabled Send normally. The instance,
 its stores, and the temporary experimental configuration were removed.
 
-## Antigravity ACP questions
+## Antigravity ACP questions and MCP registration
 
 Antigravity's ACP adapter advertises form elicitation. It presents the
 question only when the provider supplies a form attached to a live tool
@@ -575,9 +575,18 @@ completion retires the card; submitting an answer is not a second model
 prompt. The old headless stream-json driver auto-skipped questions and
 does not describe the current ACP contract.
 
+Antigravity registers Tyde startup MCP servers in a private native profile,
+not in the ACP session payload. The profile preserves native sign-in and
+conversation storage but has its own tool schema cache. This lets agy
+expose the original schemas through its native lazy tool loader rather
+than dropping large tools from the forced-eager catalog.
+
 `real_immediate_user_question_answer` submits a typed answer as soon as
 the request arrives; it requires a single successful completion, the
-model's answer, and an idle turn. It runs through the production Backend trait.
+model's answer, and an idle turn. `real_full_startup_mcp_catalog` requires
+both a small and a large tool from the same real MCP server to be called
+and their results to reach the model. Both run through the production
+Backend trait with capability-based eligibility.
 
 ## Async answer and previous completion overlap
 
