@@ -2386,36 +2386,7 @@ async fn real_full_startup_mcp_catalog<B: Backend>(host: &mut Harness<B>) {
     let launched = collect_turn(host, &agent, &launch_prompt()).await;
     assert_ready_handshake(&launched);
     for tool in ["catalog_ping", "catalog_read_details"] {
-        let instruction = match host.backend() {
-            BackendKind::Hermes => format!(
-                "Via the native MCP tool broker, call the configured MCP tool whose name ends in `{tool}` with the argument key set to `probe`."
-            ),
-            BackendKind::Antigravity => format!(
-                "Call the configured MCP tool `{MCP_SERVER_NAME}/{tool}` with key `probe`. If the tool is lazy-loaded, read the advertised schema and invoke it through the native call_mcp_tool broker. Call the MCP tool exactly once."
-            ),
-            _ => format!(
-                "Call the configured MCP tool whose name ends in `{tool}` with the argument key set to `probe`."
-            ),
-        };
-        let turn = ask(
-            host,
-            &agent,
-            format!(
-                "{instruction} Do not call any unrelated tool. Reply with exactly the result returned by the MCP server."
-            ),
-        )
-        .await;
-        let receipt = std::fs::read_to_string(&journal).expect("provider fetched the MCP catalog");
-        assert!(
-            receipt.lines().any(|line| line == "list"),
-            "provider never requested the catalog"
-        );
-        assert_eq!(
-            receipt.lines().filter(|line| *line == tool).count(),
-            1,
-            "{tool} was advertised by the server but never called exactly once"
-        );
-        assert_final_text_contains(&turn, &format!("CATALOG_RESULT_{tool}"));
+        call_catalog_tool(host, &agent, &journal, tool).await;
     }
     assert_clean_close(host, &agent).await;
 }
@@ -2423,6 +2394,119 @@ conformance2_scenario!(
     real_full_startup_mcp_catalog,
     [BackendCapability::StartupMcpServers]
 );
+
+async fn call_catalog_tool<B: Backend>(
+    host: &mut Harness<B>,
+    agent: &Agent,
+    journal: &Path,
+    tool: &str,
+) {
+    let before = match std::fs::read_to_string(journal) {
+        Ok(receipt) => receipt.lines().filter(|line| *line == tool).count(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => panic!("Cannot read MCP journal: {error}"),
+    };
+    let instruction = match host.backend() {
+        BackendKind::Hermes => format!(
+            "Via the native MCP tool broker, call the configured MCP tool whose name ends in `{tool}` with the argument key set to `probe`."
+        ),
+        BackendKind::Antigravity => format!(
+            "Call the configured MCP tool `{MCP_SERVER_NAME}/{tool}` with key `probe`. If the tool is lazy-loaded, read the advertised schema and invoke it through the native call_mcp_tool broker. Call the MCP tool exactly once."
+        ),
+        _ => format!(
+            "Call the configured MCP tool whose name ends in `{tool}` with the argument key set to `probe`."
+        ),
+    };
+    let turn = ask(
+        host,
+        agent,
+        format!(
+            "{instruction} Do not call any unrelated tool. Reply with exactly the result returned by the MCP server."
+        ),
+    )
+    .await;
+    let receipt = std::fs::read_to_string(journal).expect("provider fetched the MCP catalog");
+    assert!(
+        receipt.lines().any(|line| line == "list"),
+        "provider never requested the catalog"
+    );
+    assert_eq!(
+        receipt.lines().filter(|line| *line == tool).count(),
+        before + 1,
+        "{tool} was advertised by the server but never called exactly once"
+    );
+    assert_final_text_contains(&turn, &format!("CATALOG_RESULT_{tool}"));
+}
+
+#[test]
+#[ignore = "real backend conformance; requires TYDE_RUN_REAL_AI_TESTS=1"]
+fn real_antigravity_legacy_mcp_resume() {
+    run_native_scenario::<server::backend::antigravity::AntigravityBackend>(
+        "real_antigravity_legacy_mcp_resume",
+        "antigravity",
+        Profile::new(&["gemini-4-neon"], &[("model", "gemini-4-neon")]),
+        |host| Box::pin(antigravity_legacy_mcp_resume(host)),
+    );
+}
+
+async fn antigravity_legacy_mcp_resume<B: Backend>(host: &mut Harness<B>) {
+    let catalog = host.workspace().join("catalog.py");
+    let journal = host.workspace().join("catalog.jsonl");
+    let legacy_journal = host.workspace().join("legacy-catalog.jsonl");
+    let seed = host.workspace().join("seed.py");
+    std::fs::write(&catalog, include_str!("conformance2/mcp_catalog.py")).expect("write catalog");
+    std::fs::write(
+        &seed,
+        include_str!("conformance2/antigravity_legacy_mcp.py"),
+    )
+    .expect("write legacy ACP seed client");
+    let output = tokio::process::Command::new("python3")
+        .arg(&seed)
+        .arg(host.workspace())
+        .arg(MCP_SERVER_NAME)
+        .arg(&catalog)
+        .arg(&legacy_journal)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("start legacy ACP seed client");
+    assert!(
+        output.status.success(),
+        "failed to seed an Antigravity session through legacy ACP: {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    assert!(
+        std::fs::read_to_string(&legacy_journal)
+            .is_ok_and(|receipt| receipt.lines().any(|event| event == "list")),
+        "legacy ACP did not request the eager catalog"
+    );
+    let output = String::from_utf8(output.stdout).expect("read legacy session receipt");
+    let id = SessionId(output.trim().to_owned());
+    assert!(
+        Uuid::parse_str(&id.0).is_ok(),
+        "legacy seed did not return a native session identity"
+    );
+    install_mcp_server(
+        host,
+        MCP_SERVER_NAME,
+        "python3",
+        vec![
+            catalog.to_string_lossy().into_owned(),
+            journal.to_string_lossy().into_owned(),
+        ],
+    )
+    .await;
+
+    let resumed = resume_agent(host, &id).await;
+    assert_replayed_history_is_not_empty(&resumed, host.backend());
+    call_catalog_tool(host, &resumed, &journal, "catalog_read_details").await;
+    assert_clean_close(host, &resumed).await;
+
+    let resumed = resume_agent(host, &id).await;
+    call_catalog_tool(host, &resumed, &journal, "catalog_read_details").await;
+    assert_clean_close(host, &resumed).await;
+}
 
 async fn real_immediate_user_question_answer<B: Backend>(host: &mut Harness<B>) {
     let agent = spawn_agent(host, &launch_prompt()).await;

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,7 +43,13 @@ pub struct AntigravityAdapter {
     startup_warning: Option<String>,
     excludes_ask_user: bool,
     storage_root: Option<PathBuf>,
-    mcp_profile: Option<tempfile::TempDir>,
+    mcp_profile: Option<McpProfile>,
+}
+
+struct McpProfile {
+    _directory: tempfile::TempDir,
+    conversations: PathBuf,
+    server_names: Arc<BTreeSet<String>>,
 }
 
 pub(in crate::backend::acp) struct QuestionForm {
@@ -219,7 +226,7 @@ impl QuestionForm {
 fn project_mcp_profile(
     args: Vec<String>,
     servers: &[crate::backend::StartupMcpServer],
-) -> Result<(tempfile::TempDir, Vec<String>), String> {
+) -> Result<(McpProfile, Vec<String>), String> {
     use crate::backend::StartupMcpTransport::{Http, Stdio};
     use crate::backend::skill_projection::symlink_path;
 
@@ -360,7 +367,14 @@ fn project_mcp_profile(
         "--gemini-dir".into(),
         WorkspacePath::host(path)?.execution_string()?,
     ]);
-    Ok((profile, projected_args))
+    Ok((
+        McpProfile {
+            _directory: profile,
+            conversations: gemini.join(app_data).join("conversations"),
+            server_names: Arc::new(servers.iter().map(|server| server.name.clone()).collect()),
+        },
+        projected_args,
+    ))
 }
 
 impl AntigravityAdapter {
@@ -491,6 +505,20 @@ impl AcpAgentAdapter for AntigravityAdapter {
         // tools with structured diffs and exit codes when the client does not
         // intercept fs/terminal calls.
         json!({"elicitation": {"form": {}}})
+    }
+
+    fn before_session_load<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if let Some(profile) = &self.mcp_profile {
+                crate::backend::antigravity::migrate_legacy_acp_mcp(
+                    &profile.conversations,
+                    protocol::SessionId(session_id.to_owned()),
+                    Arc::clone(&profile.server_names),
+                )
+                .await?;
+            }
+            Ok(())
+        })
     }
 
     fn acp_mcp_servers<'a>(

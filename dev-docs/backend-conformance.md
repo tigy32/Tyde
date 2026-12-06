@@ -581,6 +581,15 @@ conversation storage but has its own tool schema cache. This lets agy
 expose the original schemas through its native lazy tool loader rather
 than dropping large tools from the forced-eager catalog.
 
+A conversation created before the profile change still has ACP server
+overrides in two native launch snapshots. On resume those overrides
+shadow same-name servers in the current profile. Before loading the
+conversation, Tyde removes only overlapping overrides in one conditional
+metadata update. The native conversation ID, history, unrelated servers,
+and unknown fields are preserved. `real_antigravity_legacy_mcp_resume`
+seeds a real Gemini 4 Neon chat with pre-profile ACP registration, then
+requires the large tool to be called through Tyde on two successive resumes.
+
 `real_immediate_user_question_answer` submits a typed answer as soon as
 the request arrives; it requires a single successful completion, the
 model's answer, and an idle turn. `real_full_startup_mcp_catalog` requires

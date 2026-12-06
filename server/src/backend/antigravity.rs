@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -323,18 +324,97 @@ pub(crate) fn replace_antigravity_metadata(
             "UPDATE trajectory_metadata_blob SET data = ?1 WHERE id = 'main' AND data = ?2",
             rusqlite::params![replacement, expected],
         )
-        .map_err(|error| {
-            format!("Cannot update native conversation workspace metadata: {error}")
-        })?;
+        .map_err(|error| format!("Cannot update native conversation metadata: {error}"))?;
     if changed != 1 {
-        return Err(
-            "Native conversation metadata changed concurrently; relocation cannot proceed"
-                .to_owned(),
-        );
+        return Err("Native conversation metadata changed concurrently".to_owned());
     }
     transaction
         .commit()
         .map_err(|error| format!("Cannot commit native conversation workspace metadata: {error}"))
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct AntigravityMcpOverride {
+    #[prost(string, tag = "1")]
+    name: String,
+}
+
+fn remove_mcp_overrides(
+    bytes: &[u8],
+    path: &[u32],
+    names: &BTreeSet<String>,
+) -> Result<Vec<u8>, prost::DecodeError> {
+    use prost::Message;
+    use prost::encoding::{DecodeContext, WireType, bytes as wire_bytes, decode_key, skip_field};
+
+    let mut remaining = bytes;
+    let mut revised = Vec::with_capacity(bytes.len());
+    while !remaining.is_empty() {
+        let field = remaining;
+        let (tag, wire) = decode_key(&mut remaining)?;
+        if tag == path[0] && wire == WireType::LengthDelimited {
+            let mut value = Vec::new();
+            wire_bytes::merge(wire, &mut value, &mut remaining, DecodeContext::default())?;
+            if path.len() == 1 {
+                if names.contains(&AntigravityMcpOverride::decode(value.as_slice())?.name) {
+                    continue;
+                }
+            } else {
+                let inner = remove_mcp_overrides(&value, &path[1..], names)?;
+                if inner != value {
+                    wire_bytes::encode(tag, &inner, &mut revised);
+                    continue;
+                }
+            }
+        } else {
+            skip_field(wire, tag, &mut remaining, DecodeContext::default())?;
+        }
+        revised.extend_from_slice(&field[..field.len() - remaining.len()]);
+    }
+    Ok(revised)
+}
+
+pub(crate) async fn migrate_legacy_acp_mcp(
+    conversations: &Path,
+    session_id: SessionId,
+    current_names: Arc<BTreeSet<String>>,
+) -> Result<(), String> {
+    if !is_antigravity_native_session_id(&session_id) {
+        return Err("Invalid Antigravity session identity for MCP migration".to_owned());
+    }
+    let database = antigravity_conversation_db_path(&session_id, conversations);
+    crate::backend::subprocess::spawn_blocking(move || {
+        let connection = rusqlite::Connection::open_with_flags(
+            &database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|error| format!("Cannot open Antigravity MCP migration metadata: {error}"))?;
+        let before: Vec<u8> = connection
+            .query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("Cannot read Antigravity MCP migration metadata: {error}"))?;
+        drop(connection);
+
+        // agy saves overrides in both the initial and current launch snapshots. On
+        // load they shadow same-name servers in mcp_config.json and stay force-eager.
+        // Drop just those map entries, preserving foreign fields byte-for-byte.
+        let initial = remove_mcp_overrides(&before, &[4, 7, 11, 1, 57, 3, 2], &current_names)
+            .map_err(|error| format!("Cannot decode initial Antigravity MCP overrides: {error}"))?;
+        let after = remove_mcp_overrides(&initial, &[10, 11, 1, 57, 3, 2], &current_names)
+            .map_err(|error| format!("Cannot decode active Antigravity MCP overrides: {error}"))?;
+        if before != after {
+            replace_antigravity_metadata(&database, &before, &after)?;
+            tracing::info!(
+                "Removed legacy ACP overrides for profile-managed Antigravity MCP servers"
+            );
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("Antigravity MCP migration worker failed: {error}"))?
 }
 
 fn relocate_antigravity_metadata(

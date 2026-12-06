@@ -2429,6 +2429,8 @@ impl KiroInner {
     }
 
     async fn resume_session(&self, session_id: String) -> Result<(), String> {
+        self.adapter.before_session_load(&session_id).await?;
+
         let (cwd, workspace_roots, steering, startup_mcp_servers) = {
             self.state
                 .with({
@@ -2466,12 +2468,6 @@ impl KiroInner {
         self.clear_active_stream(None).await;
         self.emitter.conversation_cleared();
         self.emitter.typing_status_changed(false);
-
-        // kiro-cli-chat doesn't check PID liveness when reading .lock files,
-        // so stale locks from dead processes block session/load. Remove the
-        // lock file before attempting to load.
-        // Agent-specific pre-load cleanup (Kiro's stale `.lock` files).
-        let _ = self.adapter.before_session_load(&session_id).await;
 
         let mut load_params = json!({
             "sessionId": session_id,
