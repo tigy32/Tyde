@@ -881,7 +881,20 @@ and Root see only `tyde_board_lanes`. After editing, Agent sees read and move;
 Orchestrator and Root see all three. Invocation rechecks these rules, project
 ownership and the current role. Agent cannot pass `card_id`, even its own;
 privileged roles may specify any card on their project board. Unknown lane
-errors list the project's lane names. A move sends no agent messages.
+errors list the project's lane names. A move sends no agent messages, except
+the keep-working wake below.
+
+### Keep-working lanes (protocol 104)
+
+`BoardLane.keep_working` forbids idling. Whenever a top-level agent whose card
+(or nested card's parent) sits in such a lane is idle, its actor immediately
+sends a `MessageOrigin::LaneKeepWorking` message naming the lane. There is no
+kick budget: wakes repeat on every idle edge, and moving an idle card into the
+lane (or enabling the flag) wakes it too. The host publishes card placement
+through a watch; the actor alone decides from its own idle state. It does not
+wake while a turn, queued or held input, user question, background work,
+compaction, project move or usage pause is pending, and a user Stop suspends
+wakes until the next user or agent message.
 
 Lane reads omit the optional `lanes` input; replacements include it. Move input
 is `BoardToolMoveInput` (destination, optional note, optional card_id). Tool

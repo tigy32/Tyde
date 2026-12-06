@@ -1,6 +1,9 @@
 use protocol::*;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use crate::store::session::{SessionStore, SessionStoreHandle};
 
@@ -68,6 +71,12 @@ impl BoardHandle {
     ) -> Result<(), String> {
         self.0
             .call(move |store| store.with_writer(|db| settle_card(db, start, owner)))
+            .await
+    }
+
+    pub(crate) async fn keep_working_projects(&self) -> Result<HashSet<ProjectId>, String> {
+        self.0
+            .read(|store| keep_working_projects(&store.reader()?))
             .await
     }
 
@@ -141,6 +150,7 @@ fn default_lanes() -> Vec<BoardLane> {
             name: name.into(),
             position: position as u64,
             instructions: None,
+            keep_working: false,
         })
         .collect()
 }
@@ -642,6 +652,27 @@ fn visible(mut board: BoardStatePayload) -> BoardStatePayload {
         .navigation
         .retain(|entry| !hidden.contains_key(&entry.card_id));
     board
+}
+fn keep_working_projects(db: &Connection) -> Result<HashSet<ProjectId>, String> {
+    let mut statement = db
+        .prepare("SELECT project_id,record FROM board_lanes")
+        .map_err(storage)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(storage)?;
+    let mut projects = HashSet::new();
+    for row in rows {
+        let (id, record) = row.map_err(storage)?;
+        if serde_json::from_str::<BoardLane>(&record)
+            .map_err(storage)?
+            .keep_working
+        {
+            projects.insert(ProjectId(id));
+        }
+    }
+    Ok(projects)
 }
 fn sections(db: &Connection) -> Result<HashMap<ProjectId, String>, String> {
     let mut statement = db

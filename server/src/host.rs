@@ -738,6 +738,9 @@ pub struct UsageWakeupLaunchForTest {
     pub control: crate::backend::mock::MockControl,
 }
 
+/// Board project -> live agent -> name of the keep-working lane its card is in.
+pub(crate) type LaneKeepWorking = HashMap<ProjectId, HashMap<AgentId, String>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SupervisorSettingsSignal {
     pub(crate) settings: settings_model::SupervisorSettings,
@@ -931,6 +934,7 @@ pub(crate) struct HostState {
     /// published to it. Fan-out skips a subscriber whose board did not change.
     board_subscriptions: HashMap<StreamPath, HashMap<ProjectId, Option<serde_json::Value>>>,
     board_membership_changes: watch::Sender<()>,
+    lane_keep_working: watch::Sender<LaneKeepWorking>,
     #[cfg(feature = "test-support")]
     tychat_bridge_disabled: bool,
     pub swarm_registry: SwarmRegistryHandle,
@@ -7686,6 +7690,7 @@ self.state.with_async_gated_reply(move |state| Box::pin(async move {
             #[cfg(feature = "test-support")]
             let request = consume_mock_launch_reservation(state, request);
             let supervisor_settings_rx = state.supervisor_settings_tx.subscribe();
+            let lane_keep_working_rx = state.lane_keep_working.subscribe();
             let usage_limits_rx = state.usage_limits_tx.subscribe();
             let supervisor_use_mock_backend = state.use_mock_backend;
             let supervisor_compaction_tx = state.supervisor_compaction_tx.clone();
@@ -7766,6 +7771,7 @@ self.state.with_async_gated_reply(move |state| Box::pin(async move {
                         usage_limits_rx,
                         session_store: Arc::clone(&session_store),
                         supervisor_settings_rx,
+                        lane_keep_working_rx,
                         use_mock_backend: supervisor_use_mock_backend,
                         supervisor_compaction_tx,
                         transcript_store,
@@ -8414,6 +8420,7 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((spawned_result, swarm_startup
                             #[cfg(feature = "test-support")]
                             let request = consume_mock_launch_reservation(state, request);
                             let supervisor_settings_rx = state.supervisor_settings_tx.subscribe();
+                            let lane_keep_working_rx = state.lane_keep_working.subscribe();
                             let usage_limits_rx = state.usage_limits_tx.subscribe();
                             let supervisor_use_mock_backend = state.use_mock_backend;
                             let supervisor_compaction_tx = state.supervisor_compaction_tx.clone();
@@ -8458,6 +8465,7 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((spawned_result, swarm_startup
                                             usage_limits_rx,
                                             session_store,
                                             supervisor_settings_rx,
+                                            lane_keep_working_rx,
                                             use_mock_backend: supervisor_use_mock_backend,
                                             supervisor_compaction_tx,
                                             transcript_store,
@@ -21400,6 +21408,7 @@ fn spawn_host_inner(
         board,
         board_subscriptions: HashMap::new(),
         board_membership_changes: watch::channel(()).0,
+        lane_keep_working: watch::channel(LaneKeepWorking::default()).0,
         dots,
         #[cfg(feature = "test-support")]
         tychat_bridge_disabled: runtime_config.tychat_bridge_disabled,

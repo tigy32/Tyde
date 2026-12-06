@@ -321,6 +321,7 @@ pub(crate) struct AgentActorRuntimeContext {
     pub(crate) review_registry: ReviewRegistryHandle,
     pub(crate) status_handle: registry::AgentStatusHandle,
     pub(crate) supervisor_settings_rx: watch::Receiver<crate::host::SupervisorSettingsSignal>,
+    pub(crate) lane_keep_working_rx: watch::Receiver<crate::host::LaneKeepWorking>,
     pub(crate) usage_limits_rx: watch::Receiver<crate::host::UsageLimitSignal>,
     pub(crate) use_mock_backend: bool,
     pub(crate) supervisor_compaction_tx: crate::host::SupervisorCompactionTx,
@@ -344,6 +345,7 @@ pub(crate) struct AgentActorRuntimeResources {
     /// The supervisor runs inside the actor, so it holds the settings watch for
     /// its whole life instead of being handed one per host command.
     pub(crate) supervisor_settings_rx: watch::Receiver<crate::host::SupervisorSettingsSignal>,
+    pub(crate) lane_keep_working_rx: watch::Receiver<crate::host::LaneKeepWorking>,
     pub(crate) usage_limits_rx: watch::Receiver<crate::host::UsageLimitSignal>,
     pub(crate) use_mock_backend: bool,
     pub(crate) supervisor_compaction_tx: crate::host::SupervisorCompactionTx,
@@ -371,6 +373,7 @@ impl AgentActorRuntimeResources {
             review_registry: self.review_registry,
             status_handle,
             supervisor_settings_rx: self.supervisor_settings_rx,
+            lane_keep_working_rx: self.lane_keep_working_rx,
             usage_limits_rx: self.usage_limits_rx,
             use_mock_backend: self.use_mock_backend,
             supervisor_compaction_tx: self.supervisor_compaction_tx,
@@ -4365,6 +4368,7 @@ pub(crate) fn spawn_agent_actor(
         host_sub_agent_spawn_tx,
         capacity_tx,
         mut supervisor_settings_rx,
+        mut lane_keep_working_rx,
         mut usage_limits_rx,
         use_mock_backend: supervisor_use_mock_backend,
         supervisor_compaction_tx,
@@ -6702,6 +6706,44 @@ pub(crate) fn spawn_agent_actor(
             );
             tokio::pin!(supervisor_sleep);
             tokio::pin!(stall_sleep);
+            let keep_working_lane = lane_keep_working_rx
+                .borrow_and_update()
+                .values()
+                .find_map(|agents| agents.get(&current_start.agent_id).cloned());
+            if let Some(lane) = keep_working_lane
+                && backend.is_some()
+                && matches!(lifecycle, ActorLifecycle::Running)
+                && !in_turn
+                && !supervisor_status.terminated
+                && !supervisor_status.is_active()
+                && !supervisor_status.is_user_response_pending()
+                && !supervisor_status.has_background_work
+                && queue.is_empty()
+                && pending_inputs.is_empty()
+                && held_controls.is_empty()
+                && initial_follow_up.is_none()
+                && project_moves.pending.is_none()
+                && project_moves.scheduled.is_none()
+                && project_moves.entry_pending.is_none()
+                && !resume_replay_gate_pending
+                && !usage_paused
+                && context_compaction.is_none()
+                && active_compaction.is_none()
+                && !compaction_blocked
+                && let context = supervisor::supervision_context_snapshot(&event_log)
+                && context.last_user_message.is_some()
+                && !context.cancelled_since_user_message
+            {
+                tracing::info!(agent_id = %current_start.agent_id, "waking idle agent in keep-working lane");
+                pending_inputs.push_back(AgentInput::SendMessage(SendMessagePayload {
+                    message: format!(
+                        "Lane \"{lane}\" doesn't allow going idle. Keep working on your task."
+                    ),
+                    images: None,
+                    origin: Some(MessageOrigin::LaneKeepWorking),
+                    tool_response: None,
+                }));
+            }
             let held_control_releasable = held_controls.front().is_some_and(|held| {
                 project_moves.pending.is_none()
                     && matches!(lifecycle, ActorLifecycle::Running)
@@ -7145,6 +7187,7 @@ pub(crate) fn spawn_agent_actor(
                 // may arm supervision that was switched off entirely, so it has
                 // to wake the loop rather than wait for unrelated traffic.
                 Ok(()) = supervisor_settings_rx.changed() => {}
+                Ok(()) = lane_keep_working_rx.changed() => {}
                 Ok(()) = usage_limits_rx.changed() => {}
                 _ = usage_tick.tick(), if usage_settings.enabled || usage_paused => {}
                 Some((launched_at, result)) = supervisor_verdict_rx.recv() => {
@@ -8871,7 +8914,7 @@ pub(crate) fn spawn_agent_actor(
 
                         let review_origin = match queued.origin.as_ref() {
                             Some(MessageOrigin::Review { review_id }) => Some(review_id.clone()),
-                            Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::HostRestart) | None => None,
+                            Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
                         };
                         if let Some(review_id) = review_origin.as_ref() {
                             tracing::info!(
@@ -9581,13 +9624,13 @@ pub(crate) fn spawn_agent_actor(
                                         Some(MessageOrigin::Review { review_id }) => {
                                             Some(review_id.clone())
                                         }
-                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::HostRestart) | None => None,
+                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
                                     };
                                     let message_len = msg.message.len();
                                     let images_count = msg.images.as_ref().map_or(0, Vec::len);
                                     let review_origin_for_queue = match msg.origin.clone() {
                                         Some(MessageOrigin::Review { review_id }) => Some(review_id),
-                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::HostRestart) | None => None,
+                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
                                     };
                                     let stale_tool_response = matches!(
                                         msg.tool_response.as_ref(),
@@ -10275,7 +10318,7 @@ pub(crate) fn spawn_agent_actor(
                                         Some(MessageOrigin::Review { review_id }) => {
                                             Some(review_id.clone())
                                         }
-                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::HostRestart) | None => None,
+                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
                                     };
                                     status_handle
                                         .update(|status| {
@@ -10542,7 +10585,7 @@ pub(crate) fn spawn_agent_actor(
                                     };
                                     if matches!(
                                         queue[index].origin.as_ref(),
-                                        Some(MessageOrigin::Supervisor)
+                                        Some(MessageOrigin::Supervisor | MessageOrigin::LaneKeepWorking)
                                     ) {
                                         emit_uneditable_queued_message_error(
                                             &canonical_stream,
@@ -10693,7 +10736,7 @@ pub(crate) fn spawn_agent_actor(
                                         Some(MessageOrigin::Review { review_id }) => {
                                             Some(review_id.clone())
                                         }
-                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::HostRestart) | None => None,
+                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
                                     };
                                     if let Some(review_id) = review_origin.as_ref() {
                                         tracing::info!(
@@ -14113,6 +14156,7 @@ fn nonhuman_input_sender(origin: Option<&MessageOrigin>) -> Option<MessageSender
             | MessageOrigin::System
             | MessageOrigin::Review { .. }
             | MessageOrigin::Supervisor
+            | MessageOrigin::LaneKeepWorking
             | MessageOrigin::HostRestart,
         ) => Some(MessageSender::System),
         Some(MessageOrigin::User | MessageOrigin::Tychat { .. }) | None => None,

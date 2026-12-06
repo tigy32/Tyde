@@ -841,14 +841,16 @@ struct LaneDraft {
     id: StoredValue<BoardLaneId>,
     name: RwSignal<String>,
     instructions: RwSignal<String>,
+    keep_working: RwSignal<bool>,
 }
 
 impl LaneDraft {
-    fn new(id: BoardLaneId, name: String, instructions: String) -> Self {
+    fn new(id: BoardLaneId, name: String, instructions: String, keep_working: bool) -> Self {
         Self {
             id: StoredValue::new(id),
             name: RwSignal::new(name),
             instructions: RwSignal::new(instructions),
+            keep_working: RwSignal::new(keep_working),
         }
     }
 }
@@ -1013,6 +1015,14 @@ fn LaneDraftRow(
                     }
                 }
             ></textarea>
+            <label class="pp-lane-keep-working">
+                <input
+                    type="checkbox"
+                    prop:checked=move || draft.keep_working.get()
+                    on:change=move |ev| draft.keep_working.set(event_target_checked(&ev))
+                />
+                "Keep agents working"
+            </label>
         </div>
     }
 }
@@ -1032,6 +1042,7 @@ fn LanesModal(board: BoardView, on_close: Callback<()>) -> impl IntoView {
                     lane.id.clone(),
                     lane.name.clone(),
                     lane.instructions.clone().unwrap_or_default(),
+                    lane.keep_working,
                 )
             })
             .collect::<Vec<_>>(),
@@ -1066,7 +1077,7 @@ fn LanesModal(board: BoardView, on_close: Callback<()>) -> impl IntoView {
     let on_add = move |_| {
         let id = new_lane_id();
         focus_new.set(Some(id.clone()));
-        drafts.update(|rows| rows.push(LaneDraft::new(id, String::new(), String::new())));
+        drafts.update(|rows| rows.push(LaneDraft::new(id, String::new(), String::new(), false)));
     };
     let on_save = move |_| {
         let lanes = drafts.with_untracked(|rows| {
@@ -1078,6 +1089,7 @@ fn LanesModal(board: BoardView, on_close: Callback<()>) -> impl IntoView {
                     position: position as u64,
                     instructions: Some(row.instructions.get_untracked())
                         .filter(|text| !text.trim().is_empty()),
+                    keep_working: row.keep_working.get_untracked(),
                 })
                 .collect::<Vec<_>>()
         });
@@ -2073,6 +2085,7 @@ mod wasm_tests {
             name: name.to_owned(),
             position,
             instructions: None,
+            keep_working: false,
         }
     }
 
@@ -2968,6 +2981,13 @@ mod wasm_tests {
             &elements(&container, "textarea[aria-label='Lane instructions']")[1],
             "   ",
         );
+        let keep_working = elements(&container, "[role='dialog'] input[type='checkbox']");
+        assert_eq!(keep_working.len(), 3, "every lane offers keep working");
+        assert_eq!(
+            text(&keep_working[0].parent_element().unwrap()),
+            "Keep agents working"
+        );
+        click(&keep_working[0]);
         click(&elements(&container, "button[aria-label='Remove lane']")[2]);
         click(&dialog_button(&container, "Add lane"));
         next_tick().await;
@@ -3048,6 +3068,15 @@ mod wasm_tests {
         assert_eq!(
             saved.lanes[2].instructions.as_deref(),
             Some("Work in a workbench.")
+        );
+        assert_eq!(
+            saved
+                .lanes
+                .iter()
+                .map(|lane| lane.keep_working)
+                .collect::<Vec<_>>(),
+            [false, false, true],
+            "keep working follows its lane through a reorder"
         );
         let saved = saved.clone();
         assert!(

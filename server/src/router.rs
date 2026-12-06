@@ -809,6 +809,7 @@ pub(crate) async fn route_client_envelope(
                     payload.origin,
                     Some(
                         protocol::MessageOrigin::HostRestart
+                            | protocol::MessageOrigin::LaneKeepWorking
                             | protocol::MessageOrigin::Tychat { .. }
                             | protocol::MessageOrigin::Agent { .. }
                             | protocol::MessageOrigin::System
@@ -839,6 +840,7 @@ pub(crate) async fn route_client_envelope(
                     payload.origin,
                     Some(
                         protocol::MessageOrigin::HostRestart
+                            | protocol::MessageOrigin::LaneKeepWorking
                             | protocol::MessageOrigin::Tychat { .. }
                             | protocol::MessageOrigin::Agent { .. }
                             | protocol::MessageOrigin::System

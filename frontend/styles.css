@@ -18467,6 +18467,8 @@ button.swarm-card-member:hover { background: var(--surface-hover); }
 .pp-lane-remove:hover { color: var(--text-primary); background: var(--surface-3); }
 .pp-lane-instructions { grid-column: 2; margin-left: 4px; display: block; min-height: 32px; padding: 6px 8px; color: var(--text-secondary); resize: none; overflow: hidden; }
 .pp-lane-instructions::placeholder { color: var(--text-tertiary); }
+.pp-lane-keep-working { grid-column: 2; margin-left: 4px; display: inline-flex; align-items: center; gap: 6px; justify-self: start; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
+.pp-lane-keep-working input { margin: 0; accent-color: var(--accent-primary); }
 .pp-lane-add { flex: none; align-self: flex-start; margin: 4px 0 8px 24px; padding: 0 0 0 8px; display: inline-flex; align-items: center; gap: 6px; border: 0; font: inherit; color: var(--text-secondary); background: none; cursor: pointer; }
 .pp-lane-add:hover { color: var(--text-primary); }
 .pp-dialog-error { flex: none; margin-top: 8px; color: var(--error); font-size: 12px; line-height: 16px; }

@@ -82,7 +82,10 @@ struct QueuedEditDraft {
 }
 
 fn queued_entry_is_user_editable(origin: Option<&MessageOrigin>) -> bool {
-    !matches!(origin, Some(MessageOrigin::Supervisor))
+    !matches!(
+        origin,
+        Some(MessageOrigin::Supervisor | MessageOrigin::LaneKeepWorking)
+    )
 }
 
 fn close_queued_edit(

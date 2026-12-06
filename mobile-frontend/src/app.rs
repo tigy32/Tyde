@@ -1525,6 +1525,7 @@ mod wasm_tests {
                             name: name.into(),
                             position: position as u64,
                             instructions: None,
+                            keep_working: false,
                         })
                         .collect(),
                     navigation: vec![BoardCardNavigation {

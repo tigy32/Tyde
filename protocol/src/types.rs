@@ -13,7 +13,7 @@ use serde_json::Value;
 /// `protocol::TydeReleaseVersion`.
 pub use host_config::{LOCAL_HOST_ID, TydeReleaseVersion};
 
-pub const PROTOCOL_VERSION: u32 = 103;
+pub const PROTOCOL_VERSION: u32 = 104;
 
 // Exported verbatim to TydeMobileService by tools/export-mobile-rtc.py.
 pub mod mobile_rtc {
@@ -3801,6 +3801,9 @@ pub enum MessageOrigin {
     Supervisor,
     /// Server-owned continuation after host restart; never accepted from clients.
     HostRestart,
+    /// Server-owned wake for an agent that went idle in a keep-working board
+    /// lane; never accepted from clients.
+    LaneKeepWorking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11700,6 +11703,9 @@ pub struct BoardLane {
     pub name: String,
     pub position: u64,
     pub instructions: Option<String>,
+    /// Agents whose card sits in this lane are woken every time they go idle.
+    #[serde(default)]
+    pub keep_working: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]

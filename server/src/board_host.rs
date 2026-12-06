@@ -244,6 +244,21 @@ impl HostHandle {
                         .map_err(|message| fail(BoardErrorCode::NotFound, message))?;
                     let mutation = !matches!(command, BoardCommandPayload::Read(_));
                     let result = board.apply(command, live, actor).await?;
+                    let keep_working = keep_working_agents(&result);
+                    state.lane_keep_working.send_if_modified(|projects| {
+                        if projects
+                            .get(&result.project_id)
+                            .map_or(keep_working.is_empty(), |agents| agents == &keep_working)
+                        {
+                            return false;
+                        }
+                        if keep_working.is_empty() {
+                            projects.remove(&result.project_id);
+                        } else {
+                            projects.insert(result.project_id.clone(), keep_working);
+                        }
+                        true
+                    });
                     if mutation {
                         state.board_membership_changes.send_replace(());
                     }
@@ -339,31 +354,55 @@ pub(super) fn start_live_updates(
         for entry in agents.borrow_and_update().values() {
             starts.push(changed(entry.start.clone()));
         }
+        let mut placement_changed = true;
         loop {
             tokio::select! {
                 result = changes.changed() => { if result.is_err() { break; } }
                 result = agents.changed() => {
                     if result.is_err() { break; }
+                    placement_changed = true;
                     starts = FuturesUnordered::new();
                     for entry in agents.borrow_and_update().values() { starts.push(changed(entry.start.clone())); }
                 }
                 result = starts.next(), if !starts.is_empty() => {
+                    placement_changed = true;
                     if let Some(Some(start)) = result { starts.push(changed(start)); }
                 }
             }
+            let read_placement = std::mem::take(&mut placement_changed);
             let Some(host) = host.upgrade() else {
                 break;
             };
+            // When agents start, stop or change project, boards with a
+            // keep-working lane are read so lane placement reaches agents
+            // nobody is watching. Status-only changes cannot move a card.
+            let keep_working_projects = if read_placement {
+                let board = host.state.with(|state| state.board.clone()).await;
+                match board.keep_working_projects().await {
+                    Ok(projects) => projects,
+                    Err(error) => {
+                        tracing::error!(%error, "Cannot list keep-working boards");
+                        HashSet::new()
+                    }
+                }
+            } else {
+                HashSet::new()
+            };
             let projects = host
                 .state
-                .with(|state| {
+                .with(move |state| {
                     state.board_membership_changes.send_replace(());
-                    state
+                    let mut projects = state
                         .board_subscriptions
                         .values()
                         .flat_map(|projects| projects.keys())
                         .cloned()
-                        .collect::<HashSet<_>>()
+                        .collect::<HashSet<_>>();
+                    if read_placement {
+                        projects.extend(keep_working_projects);
+                        projects.extend(state.lane_keep_working.borrow().keys().cloned());
+                    }
+                    projects
                 })
                 .await;
             for project_id in projects {
@@ -444,4 +483,31 @@ fn live_cards(state: &HostState) -> Result<Vec<(ProjectId, AgentStartPayload)>, 
         ));
     }
     Ok(cards)
+}
+
+fn keep_working_agents(board: &BoardStatePayload) -> HashMap<AgentId, String> {
+    board
+        .cards
+        .iter()
+        .filter_map(|card| {
+            let location = match &card.location {
+                protocol::BoardLocation::Parent { card_id } => {
+                    &board
+                        .cards
+                        .iter()
+                        .find(|parent| &parent.id == card_id)?
+                        .location
+                }
+                location => location,
+            };
+            let protocol::BoardLocation::Lane { lane_id, .. } = location else {
+                return None;
+            };
+            let lane = board
+                .lanes
+                .iter()
+                .find(|lane| &lane.id == lane_id && lane.keep_working)?;
+            Some((card.agent_id.clone(), lane.name.clone()))
+        })
+        .collect()
 }

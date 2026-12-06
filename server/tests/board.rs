@@ -1275,3 +1275,218 @@ async fn board_membership_waits_are_scoped_event_driven_and_cancelled() {
         .expect("close waiting caller");
     assert_eq!(wait.result().await["result"]["isError"], true);
 }
+
+fn lane_message(event: &ChatEvent) -> Option<&ChatMessage> {
+    match event {
+        ChatEvent::MessageAdded(message)
+            if matches!(message.sender, MessageSender::User)
+                || message.origin == Some(MessageOrigin::LaneKeepWorking) =>
+        {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+async fn next_lane_message(f: &mut Fixture, agent: &TestAgent, context: &str) -> ChatMessage {
+    let event = f
+        .next_chat_event_matching(agent, context, |event| lane_message(event).is_some())
+        .await;
+    lane_message(&event).expect("lane message").clone()
+}
+#[track_caller]
+fn assert_lane_wake(message: &ChatMessage) {
+    assert!(matches!(message.sender, MessageSender::System));
+    assert_eq!(message.origin, Some(MessageOrigin::LaneKeepWorking));
+    assert_eq!(
+        message.content,
+        "Lane \"In Progress\" doesn't allow going idle. Keep working on your task."
+    );
+}
+async fn idle(f: &mut Fixture, agent: &TestAgent, context: &str) {
+    f.next_chat_event_matching(agent, context, |event| {
+        matches!(event, ChatEvent::TypingStatusChanged(false))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn keep_working_lane_wakes_idle_agents_until_stopped_or_moved() {
+    use server::backend::mock::{MockGateHandle, MockScript, MockTurn};
+    let mut f = Fixture::new().await;
+    f.client
+        .project_create(ProjectCreatePayload {
+            name: "Keep working".into(),
+            roots: vec![ProjectRootPath("/tmp".into())],
+        })
+        .await
+        .expect("create project");
+    let ProjectNotifyPayload::Upsert { project } =
+        next_frame_matching_on(&mut f.client, "project", |frame| {
+            frame.kind == FrameKind::ProjectNotify
+        })
+        .await
+        .parse_payload()
+        .expect("project notify")
+    else {
+        panic!("project upsert")
+    };
+    let gate = MockGateHandle::new();
+    let reservation = f
+        .reserve_next_mock_launch(
+            "Worker",
+            MockScript::one(MockTurn::echo())
+                .then(MockTurn::echo())
+                .then(MockTurn::held_echo())
+                .then(MockTurn::echo())
+                .then(MockTurn::gated_echo(&gate))
+                .then(MockTurn::echo())
+                .with_user_bubbles(),
+        )
+        .await;
+    let (agent, _) = f
+        .spawn_with(SpawnAgentPayload {
+            launch_context: AgentLaunchContext::Standard,
+            name: Some("Worker".into()),
+            custom_agent_id: None,
+            parent_agent_id: None,
+            project_id: Some(project.id.clone()),
+            params: SpawnAgentParams::New {
+                workspace_roots: vec!["/tmp".into()],
+                prompt: "Implement the feature".into(),
+                images: None,
+                backend_kind: BackendKind::Claude,
+                launch_profile_id: None,
+                cost_hint: None,
+                access_mode: Default::default(),
+                session_settings: None,
+            },
+        })
+        .await;
+    drop(reservation);
+    let first = next_lane_message(&mut f, &agent, "task prompt").await;
+    assert_eq!(first.content, "Implement the feature");
+    idle(&mut f, &agent, "task turn settled").await;
+
+    // Board edits go through a second connection so the agent stream on the
+    // primary client keeps every chat event in order.
+    let mut admin = observe(&f, &project.id).await;
+    admin
+        .board_command(BoardCommandPayload::Read(BoardReadPayload {
+            project_id: project.id.clone(),
+        }))
+        .await
+        .expect("read board");
+    let board = state_on(&mut admin, |board| board.project_id == project.id).await;
+    let mut configured = board.lanes.clone();
+    configured[0].name = "In Progress".into();
+    configured[0].keep_working = true;
+    admin
+        .board_command(BoardCommandPayload::Lanes(BoardLanesPayload {
+            project_id: board.project_id.clone(),
+            expected_version: board.version,
+            lanes: configured,
+        }))
+        .await
+        .expect("enable keep working");
+    let board = state_on(&mut admin, |next| next.version == board.version + 1).await;
+    assert!(board.lanes[0].keep_working);
+    assert!(!board.lanes[1].keep_working);
+
+    // Turning the lane on wakes the already-idle agent, and every later idle
+    // edge wakes it again.
+    assert_lane_wake(&next_lane_message(&mut f, &agent, "wake on lane enable").await);
+    idle(&mut f, &agent, "first wake settled").await;
+    assert_lane_wake(&next_lane_message(&mut f, &agent, "wake on idle").await);
+
+    // Stop is respected until a person speaks again.
+    f.client
+        .interrupt(&agent.stream)
+        .await
+        .expect("stop the woken agent");
+    idle(&mut f, &agent, "stopped").await;
+    f.client
+        .send_message(&agent.stream, "probe after stop".into())
+        .await
+        .expect("send probe after stop");
+    let probe = next_lane_message(&mut f, &agent, "probe after stop").await;
+    assert!(matches!(probe.sender, MessageSender::User));
+    assert_eq!(probe.content, "probe after stop");
+    idle(&mut f, &agent, "probe settled").await;
+    assert_lane_wake(&next_lane_message(&mut f, &agent, "wake after user message").await);
+
+    // Leaving the lane ends the wakes.
+    gate.wait_until_entered().await;
+    let card_id = board
+        .cards
+        .iter()
+        .find(|card| card.agent_id == agent.new_agent.agent_id)
+        .expect("worker card")
+        .id
+        .clone();
+    let version = card(&board, &card_id).version;
+    admin
+        .board_command(BoardCommandPayload::Move(BoardMovePayload {
+            project_id: board.project_id.clone(),
+            card_id: card_id.clone(),
+            destination: BoardDestination::Lane {
+                name: board.lanes[1].name.clone(),
+            },
+            expected_version: version,
+            position: None,
+            note: None,
+        }))
+        .await
+        .expect("move worker out of keep-working lane");
+    state_on(&mut admin, |next| {
+        next.cards
+            .iter()
+            .any(|card| card.id == card_id && card.version == version + 1)
+    })
+    .await;
+    gate.release_one();
+    idle(&mut f, &agent, "last woken turn settled").await;
+    f.client
+        .send_message(&agent.stream, "probe after move".into())
+        .await
+        .expect("send probe after move");
+    let probe = next_lane_message(&mut f, &agent, "probe after move").await;
+    assert!(matches!(probe.sender, MessageSender::User));
+    assert_eq!(probe.content, "probe after move");
+    idle(&mut f, &agent, "probe after move settled").await;
+
+    // With nobody watching the board, a newly spawned agent still lands in
+    // the keep-working first lane and is woken on its first idle.
+    drop(admin);
+    let reservation = f
+        .reserve_next_mock_launch(
+            "Newcomer",
+            MockScript::one(MockTurn::echo())
+                .then(MockTurn::held_echo())
+                .with_user_bubbles(),
+        )
+        .await;
+    let (newcomer, _) = f
+        .spawn_with(SpawnAgentPayload {
+            launch_context: AgentLaunchContext::Standard,
+            name: Some("Newcomer".into()),
+            custom_agent_id: None,
+            parent_agent_id: None,
+            project_id: Some(project.id.clone()),
+            params: SpawnAgentParams::New {
+                workspace_roots: vec!["/tmp".into()],
+                prompt: "Start the next task".into(),
+                images: None,
+                backend_kind: BackendKind::Claude,
+                launch_profile_id: None,
+                cost_hint: None,
+                access_mode: Default::default(),
+                session_settings: None,
+            },
+        })
+        .await;
+    drop(reservation);
+    let first = next_lane_message(&mut f, &newcomer, "newcomer task prompt").await;
+    assert_eq!(first.content, "Start the next task");
+    idle(&mut f, &newcomer, "newcomer task settled").await;
+    assert_lane_wake(&next_lane_message(&mut f, &newcomer, "unwatched board wake").await);
+}

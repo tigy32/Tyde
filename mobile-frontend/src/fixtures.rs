@@ -732,12 +732,14 @@ fn seed_board(state: &AppState, host: &LocalHostId) {
                 name: "Active".into(),
                 position: 0,
                 instructions: None,
+                keep_working: false,
             },
             BoardLane {
                 id: BoardLaneId("done".into()),
                 name: "Done".into(),
                 position: 1,
                 instructions: None,
+                keep_working: false,
             },
         ],
         navigation: vec![
