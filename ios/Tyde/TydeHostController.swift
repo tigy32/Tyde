@@ -249,6 +249,8 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
         overrideUserInterfaceStyle = .dark
         view.backgroundColor = UIColor(white: 0.071, alpha: 1)
         let configuration = WKWebViewConfiguration()
+        // UIKit's background task doesn't change WebKit's inactive-page scheduling.
+        configuration.preferences.inactiveSchedulingPolicy = .none
         var startupScripts: [WKUserScript] = []
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
