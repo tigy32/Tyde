@@ -26,6 +26,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 }
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    // The assertion belongs to the application, even if UIKit releases the scene.
+    private static var connectionGraceTask: UIBackgroundTaskIdentifier = .invalid
     var window: UIWindow?
     private var host: TydeHostController?
 
@@ -67,8 +69,30 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         #endif
     }
 
-    func sceneDidEnterBackground(_ scene: UIScene) { host?.send(.background) }
-    func sceneWillEnterForeground(_ scene: UIScene) { host?.willEnterForeground() }
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        if Self.connectionGraceTask == .invalid {
+            Self.connectionGraceTask = UIApplication.shared.beginBackgroundTask(withName: "TydeConnectionGrace") {
+                Self.endConnectionGrace()
+            }
+            if Self.connectionGraceTask == .invalid {
+                NSLog("iOS did not grant Tyde connection grace time")
+            }
+        }
+        host?.send(.background)
+    }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        Self.endConnectionGrace()
+        host?.willEnterForeground()
+    }
+
+    private static func endConnectionGrace() {
+        let task = connectionGraceTask
+        guard task != .invalid else { return }
+        connectionGraceTask = .invalid
+        UIApplication.shared.endBackgroundTask(task)
+    }
+
     func sceneDidBecomeActive(_ scene: UIScene) { host?.didBecomeActive() }
 }
 
