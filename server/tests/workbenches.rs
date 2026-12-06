@@ -4753,6 +4753,130 @@ async fn agent_enters_its_workbench_at_turn_boundary_and_reviews_that_project() 
     let review: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(review["status"], "completed");
 
+    let drain = MockGateHandle::new();
+    fixture
+        .mock(&agent)
+        .await
+        .enqueue(
+            MockTurn::text("Started a background command")
+                .with_background_task_until("move-background", &drain),
+        )
+        .await;
+    fixture
+        .client
+        .send_message(&agent.stream, "Run a background command".to_owned())
+        .await
+        .unwrap();
+    let background_work = |active: bool| {
+        let agent_id = start.agent_id.clone();
+        move |env: &Envelope| {
+            env.kind == FrameKind::AgentBackgroundWorkNotify
+                && env
+                    .parse_payload::<protocol::AgentBackgroundWorkNotifyPayload>()
+                    .is_ok_and(|p| p.agent_id == agent_id && p.has_background_work == active)
+        }
+    };
+    next_frame_matching_on(
+        &mut fixture.client,
+        "background command running",
+        background_work(true),
+    )
+    .await;
+    for (tool, input) in [
+        ("tyde_move_to_project", json!({"project_id": parent.id.0})),
+        (
+            "tyde_create_workbench",
+            json!({"parent_project_id": parent.id.0, "branch": "feature/blocked-entry", "action": "enter"}),
+        ),
+    ] {
+        let (failed, body) = call_agent_control(&fixture, &start.agent_id, tool, input).await;
+        assert!(
+            failed,
+            "{tool} must reject entry while a background command runs"
+        );
+        assert!(
+            body.contains("background commands"),
+            "{tool} rejection must name the running background work: {body}"
+        );
+    }
+    assert!(
+        !expected_worktree_path(repo.path(), "feature-blocked-entry").exists(),
+        "a rejected entry must not create its workbench"
+    );
+    drain.release_one();
+    next_frame_matching_on(
+        &mut fixture.client,
+        "background command finished",
+        background_work(false),
+    )
+    .await;
+
+    let started = MockGateHandle::new();
+    let drain = MockGateHandle::new();
+    fixture
+        .mock(&agent)
+        .await
+        .enqueue_all([
+            MockTurn::gated_background_task_wait(&started, "late-background", &drain),
+            MockTurn::text("Background work cancelled the entry"),
+        ])
+        .await;
+    fixture
+        .client
+        .send_message(
+            &agent.stream,
+            "Schedule entry, then run a command".to_owned(),
+        )
+        .await
+        .unwrap();
+    started.wait_until_entered().await;
+    let (failed, _) = call_agent_control(
+        &fixture,
+        &start.agent_id,
+        "tyde_move_to_project",
+        json!({"project_id": parent.id.0}),
+    )
+    .await;
+    assert!(!failed, "entry schedules before background work starts");
+    started.release_one();
+    let error = expect_kind(
+        &mut fixture.client,
+        FrameKind::AgentError,
+        "scheduled entry blocked by later background work",
+    )
+    .await
+    .parse_payload::<protocol::AgentErrorPayload>()
+    .unwrap();
+    assert!(!error.fatal);
+    assert!(
+        error.message.contains("background commands"),
+        "the blocked entry must fail visibly: {}",
+        error.message
+    );
+    drain.release_one();
+    let continuation = fixture.finish_turn(&agent).await;
+    assert!(
+        continuation
+            .chat_events()
+            .iter()
+            .any(|event| matches!(event,
+            protocol::ChatEvent::MessageAdded(message)
+                if message.origin == Some(protocol::MessageOrigin::System)
+                    && message.content.contains("cancelled your scheduled project entry"))),
+        "the agent learns its entry was cancelled"
+    );
+    let (_, unchanged) = fixture.connect_with_bootstrap().await;
+    assert_ne!(
+        unchanged
+            .agents
+            .iter()
+            .find(|entry| entry.agent_id == start.agent_id)
+            .unwrap()
+            .project_id,
+        Some(parent.id.clone()),
+        "cancelled entry leaves the agent in place"
+    );
+
     let returned = MockGateHandle::new();
     fixture
         .mock(&agent)

@@ -3786,17 +3786,6 @@ async fn do_create_workbench(
     caller: &AgentId,
     input: CreateWorkbenchToolInput,
 ) -> Result<CreateWorkbenchResult, String> {
-    let parent_project_id = parse_project_id(&input.parent_project_id)?;
-    let (canonical_project_id, projects) = caller_project_scope(host, caller).await?;
-    if !projects
-        .iter()
-        .any(|project| project.id == parent_project_id && !project.is_workbench())
-    {
-        return Err(format!(
-            "parent_project_id {} is outside caller project scope {}",
-            parent_project_id, canonical_project_id
-        ));
-    }
     if input.action == protocol::WorkbenchCreateAction::Enter {
         let handle = host.validate_agent_project_entry(caller).await?;
         let start = handle.snapshot();
@@ -3809,6 +3798,17 @@ async fn do_create_workbench(
         {
             crate::workbench::require_backend_restart_capability(start.backend_kind)?;
         }
+    }
+    let parent_project_id = parse_project_id(&input.parent_project_id)?;
+    let (canonical_project_id, projects) = caller_project_scope(host, caller).await?;
+    if !projects
+        .iter()
+        .any(|project| project.id == parent_project_id && !project.is_workbench())
+    {
+        return Err(format!(
+            "parent_project_id {} is outside caller project scope {}",
+            parent_project_id, canonical_project_id
+        ));
     }
     let branch = input.branch.trim();
     if branch.is_empty() {

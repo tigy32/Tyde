@@ -8921,6 +8921,15 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((spawned_result, swarm_startup
                             "This agent is closing or already moving".to_owned(),
                         )));
                     }
+                    if state
+                        .registry
+                        .agent_status_handle(agent_id)
+                        .is_some_and(|status| status.current().has_background_work)
+                    {
+                        return Ok(std::ops::ControlFlow::Break(Err(
+                            crate::agent::BACKGROUND_WORK_MOVE_REJECTION.to_owned(),
+                        )));
+                    }
                     if !crate::backend::capabilities_for_backend_kind(start.backend_kind)
                         .contains(tyde_agent_adapter::BackendCapability::SetWorkspaceRoots)
                     {

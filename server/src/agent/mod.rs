@@ -1136,6 +1136,8 @@ const SCHEDULED_ENTRY_FAILED_MESSAGE: &str = "Tyde could not enter the destinati
 pub(crate) const CHILD_OWNERSHIP_MOVE_REJECTION: &str =
     "Close this agent's child agents before moving it";
 
+pub(crate) const BACKGROUND_WORK_MOVE_REJECTION: &str = "Cannot enter another project while background commands, workflows, or sub-agents are running. Cancel or finish them, then retry.";
+
 pub(crate) struct AgentProjectMoveGuard {
     moving: Arc<AtomicBool>,
 }
@@ -6059,11 +6061,44 @@ pub(crate) fn spawn_agent_actor(
                         })
                 }));
             }
-            let project_entry_quiescent = !in_turn
-                && !backend_typing
-                && pending_tool_response_ids.is_empty()
-                && open_tool_call_ids.is_empty()
-                && !status_handle.snapshot().await.has_background_work;
+            // Background tool calls stay open until they finish, so a settled
+            // turn may still have open calls.
+            let turn_settled = !in_turn && !backend_typing && pending_tool_response_ids.is_empty();
+            let has_background_work = status_handle.snapshot().await.has_background_work;
+            if turn_settled
+                && has_background_work
+                && project_moves.pending.is_none()
+                && project_moves.entry_pending.is_none()
+                && project_moves.entry_execution.is_none()
+                && !project_moves.restart_boundary_reached
+                && let Some(movement) = project_moves.scheduled.take()
+            {
+                drop(movement.guard);
+                tracing::info!("Cancelled scheduled project entry blocked by background work");
+                append_event(
+                    &canonical_stream,
+                    &mut event_log,
+                    &mut subscribers,
+                    FrameKind::AgentError,
+                    &AgentErrorPayload {
+                        agent_id: current_start.agent_id.clone(),
+                        code: AgentErrorCode::Internal,
+                        message: BACKGROUND_WORK_MOVE_REJECTION.to_owned(),
+                        fatal: false,
+                    },
+                )
+                .await;
+                pending_inputs.push_front(AgentInput::SendMessage(SendMessagePayload {
+                    message: format!(
+                        "Tyde cancelled your scheduled project entry. {BACKGROUND_WORK_MOVE_REJECTION}"
+                    ),
+                    images: None,
+                    origin: Some(MessageOrigin::System),
+                    tool_response: None,
+                }));
+            }
+            let project_entry_quiescent =
+                turn_settled && open_tool_call_ids.is_empty() && !has_background_work;
             if project_entry_quiescent
                 && project_moves
                     .scheduled
@@ -12008,6 +12043,8 @@ pub(crate) fn spawn_agent_actor(
                                 || compaction_blocked || active_compaction.is_some() || context_compaction.is_some()
                                     || resume_replay_gate_pending {
                                     let _ = reply.send(Err("Finish compaction before entering another project".to_owned()));
+                            } else if status_handle.snapshot().await.has_background_work {
+                                let _ = reply.send(Err(BACKGROUND_WORK_MOVE_REJECTION.to_owned()));
                             } else {
                                 tracing::info!(in_turn, "Scheduled agent project entry at the next turn boundary");
                                     project_moves.scheduled = Some(movement);

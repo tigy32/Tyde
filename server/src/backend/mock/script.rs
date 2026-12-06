@@ -572,7 +572,26 @@ impl MockTurn {
     }
 
     pub fn background_task_wait(tool_call_id: &str, drain: &MockGateHandle) -> Self {
+        Self::background_task_wait_steps(Vec::new(), tool_call_id, drain)
+    }
+
+    /// [`Self::background_task_wait`], parked at `start` mid-turn before the
+    /// background task begins.
+    pub fn gated_background_task_wait(
+        start: &MockGateHandle,
+        tool_call_id: &str,
+        drain: &MockGateHandle,
+    ) -> Self {
+        Self::background_task_wait_steps(vec![MockStep::Gate(start.gate())], tool_call_id, drain)
+    }
+
+    fn background_task_wait_steps(
+        before: Vec<MockStep>,
+        tool_call_id: &str,
+        drain: &MockGateHandle,
+    ) -> Self {
         let mut steps = vec![MockStep::emit(emit::typing(true))];
+        steps.extend(before);
         steps.extend(
             emit::background_task_started_frames(tool_call_id, false)
                 .into_iter()
