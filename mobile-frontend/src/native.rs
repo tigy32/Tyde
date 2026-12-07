@@ -532,6 +532,7 @@ pub fn open_created_chat(state: &AppState) {
         if target.source_draft.is_some() {
             state.set_chat_input(String::new());
             state.chat_images.set(Vec::new());
+            state.chat_compress_images.set(true);
             if target.clears_draft_options {
                 state.draft_backend_override.set(None);
                 state.draft_custom_agent_id.set(None);

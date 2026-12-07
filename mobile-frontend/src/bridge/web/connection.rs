@@ -23,7 +23,7 @@
 //! the app uses to drop stale lines within a live session is still kept.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -35,7 +35,7 @@ use mobile_shell_types::{
     LocalHostId, PairedHostConnectionStatus, PairedHostConnectionStatusEvent,
 };
 use protocol::MobileAccessErrorCode;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -54,6 +54,7 @@ use tyde_time::{sleep, timeout};
 const CONNECTION_CHANNEL_CAPACITY: usize = 256;
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITER_LIVENESS_DEADLINE: Duration = Duration::from_secs(45);
+const MAX_INTERLEAVED_PER_FRAGMENT: u8 = 4;
 #[cfg(all(test, target_arch = "wasm32"))]
 #[derive(Default)]
 enum TestSendBehavior {
@@ -1388,6 +1389,135 @@ struct CompletedWrite<S> {
 
 type PendingWrite<S> = Pin<Box<dyn Future<Output = CompletedWrite<S>>>>;
 
+struct PreparedCommand {
+    connection_instance_id: u64,
+    local_submission_id: LocalSubmissionId,
+    stream: protocol::StreamPath,
+    kind: protocol::FrameKind,
+    records: VecDeque<protocol::EncodedRecord>,
+    permit: Option<AudioPermit>,
+}
+
+struct ActiveFragmented {
+    connection_instance_id: u64,
+    local_submission_id: LocalSubmissionId,
+    stream: protocol::StreamPath,
+    remaining: VecDeque<protocol::EncodedRecord>,
+    permit: Option<AudioPermit>,
+}
+
+struct InFlightWrite {
+    connection_instance_id: u64,
+    local_submission_id: LocalSubmissionId,
+    completes_submission: bool,
+    permit: Option<AudioPermit>,
+}
+
+fn is_urgent_frame_kind(kind: protocol::FrameKind) -> bool {
+    matches!(
+        kind,
+        protocol::FrameKind::Heartbeat
+            | protocol::FrameKind::VoiceAudio
+            | protocol::FrameKind::Interrupt
+    )
+}
+
+fn command_submission_ids(command: &ConnectionCommand) -> (u64, LocalSubmissionId) {
+    match command {
+        ConnectionCommand::SendLine {
+            connection_instance_id,
+            local_submission_id,
+            ..
+        }
+        | ConnectionCommand::SendFrame {
+            connection_instance_id,
+            local_submission_id,
+            ..
+        } => (*connection_instance_id, *local_submission_id),
+    }
+}
+
+fn prepare_command(
+    command: ConnectionCommand,
+    message_id: &mut u64,
+) -> Result<PreparedCommand, (u64, LocalSubmissionId, std::io::Error)> {
+    let (connection_instance_id, local_submission_id) = command_submission_ids(&command);
+    let (frame, permit) = match command {
+        ConnectionCommand::SendLine { line, .. } => {
+            let envelope: protocol::Envelope = serde_json::from_str(&line).map_err(|error| {
+                (
+                    connection_instance_id,
+                    local_submission_id,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                )
+            })?;
+            (protocol::ProtocolFrame::json(envelope), None)
+        }
+        ConnectionCommand::SendFrame { frame, permit, .. } => (frame, permit),
+    };
+    let stream = frame.envelope.stream.clone();
+    let kind = frame.envelope.kind;
+    let records = protocol::encode_frame(&frame, *message_id).map_err(|error| {
+        (
+            connection_instance_id,
+            local_submission_id,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+        )
+    })?;
+    *message_id = message_id.wrapping_add(1).max(1);
+    Ok(PreparedCommand {
+        connection_instance_id,
+        local_submission_id,
+        stream,
+        kind,
+        records: records.into(),
+        permit,
+    })
+}
+
+fn dequeue_interleaved_command(
+    pending: &mut VecDeque<PreparedCommand>,
+    active_stream: &protocol::StreamPath,
+) -> Option<PreparedCommand> {
+    let urgent_stream = pending
+        .iter()
+        .find(|cmd| is_urgent_frame_kind(cmd.kind) && &cmd.stream != active_stream)
+        .map(|cmd| cmd.stream.clone())?;
+    // Preserve strict per-stream sequence ordering: always take the earliest
+    // queued frame on the target stream, and only interleave single-record frames.
+    let earliest_idx = pending.iter().position(|cmd| cmd.stream == urgent_stream)?;
+    if pending[earliest_idx].records.len() == 1 {
+        pending.remove(earliest_idx)
+    } else {
+        None
+    }
+}
+
+fn spawn_record_write<S>(
+    mut writer: tokio::io::WriteHalf<S>,
+    bytes: Vec<u8>,
+    flush: bool,
+    writer_deadline: Duration,
+) -> PendingWrite<S>
+where
+    S: AsyncWrite + Unpin + 'static,
+{
+    Box::pin(async move {
+        let write = async {
+            writer.write_all(&bytes).await?;
+            if flush {
+                writer.flush().await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let result = match timeout(writer_deadline, write).await {
+            Ok(result) => result.map_err(WriteAttemptFailure::Io),
+            Err(_) => Err(WriteAttemptFailure::Deadline),
+        };
+        CompletedWrite { writer, result }
+    })
+}
+
 /// A frame read owns the reader for its whole duration and hands it back on
 /// completion, exactly like [`CompletedWrite`] does for the writer. A TYD2
 /// record read is a multi-step `read_exact` sequence; if its future were
@@ -1423,7 +1553,11 @@ where
     let mut frames_slot = Some(protocol::FrameReader::new(BufReader::new(read_half)));
     let mut read_future: Option<PendingRead<S>> = None;
     let mut write_half = Some(write_half);
-    let mut in_flight = None;
+    let mut in_flight: Option<InFlightWrite> = None;
+    let mut active_fragmented: Option<ActiveFragmented> = None;
+    let mut pending: VecDeque<PreparedCommand> = VecDeque::new();
+    let mut interleaved_streak: u8 = 0;
+    let mut message_id: u64 = 1;
     let mut write_future: Option<PendingWrite<S>> = None;
 
     loop {
@@ -1447,14 +1581,26 @@ where
                 match control {
                     ConnectionControl::Running => continue,
                     ConnectionControl::Stop => {
-                        settle_connected_teardown(local_host_id, in_flight.take(), rx);
+                        settle_connected_teardown(
+                            local_host_id,
+                            in_flight.take(),
+                            active_fragmented.take(),
+                            &mut pending,
+                            rx,
+                        );
                         log::info!(
                             "mobile_connection_control host={local_host_id} control=Stop received=true"
                         );
                         return ConnectedOutcome::StopRequested;
                     }
                     ConnectionControl::Invalidate(reason) => {
-                        settle_connected_teardown(local_host_id, in_flight.take(), rx);
+                        settle_connected_teardown(
+                            local_host_id,
+                            in_flight.take(),
+                            active_fragmented.take(),
+                            &mut pending,
+                            rx,
+                        );
                         return ConnectedOutcome::Disconnected(ConnectErr::Invalidated(reason));
                     }
                 }
@@ -1466,46 +1612,74 @@ where
                 }
             }, if write_future.is_some() => {
                 let Some(CompletedWrite { writer, result }) = write_result else {
-                    settle_connected_teardown(local_host_id, in_flight.take(), rx);
+                    settle_connected_teardown(
+                        local_host_id,
+                        in_flight.take(),
+                        active_fragmented.take(),
+                        &mut pending,
+                        rx,
+                    );
                     return ConnectedOutcome::Disconnected(ConnectErr::Io(std::io::Error::other(
                         "mobile writer readiness changed before completion",
                     )));
                 };
                 write_future = None;
-                let Some((submission_connection_id, local_submission_id)) = in_flight.take() else {
-                    settle_connected_teardown(local_host_id, None, rx);
+                let Some(completed) = in_flight.take() else {
+                    settle_connected_teardown(
+                        local_host_id,
+                        None,
+                        active_fragmented.take(),
+                        &mut pending,
+                        rx,
+                    );
                     return ConnectedOutcome::Disconnected(ConnectErr::Io(std::io::Error::other(
                         "mobile writer completed without an in-flight submission",
                     )));
                 };
+                let submission_connection_id = completed.connection_instance_id;
+                let local_submission_id = completed.local_submission_id;
+                let completes_submission = completed.completes_submission;
+                drop(completed.permit);
                 match result {
                     Ok(()) => {
                         write_half = Some(writer);
-                        emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
-                            local_host_id: local_host_id.clone(),
-                            connection_instance_id: submission_connection_id,
-                            local_submission_id,
-                            outcome: SubmissionTransportOutcome::TransportAcknowledged,
-                        });
+                        if completes_submission {
+                            emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
+                                local_host_id: local_host_id.clone(),
+                                connection_instance_id: submission_connection_id,
+                                local_submission_id,
+                                outcome: SubmissionTransportOutcome::TransportAcknowledged,
+                            });
+                        }
                     }
                     Err(WriteAttemptFailure::Io(error)) => {
-                        emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
-                            local_host_id: local_host_id.clone(),
-                            connection_instance_id: submission_connection_id,
-                            local_submission_id,
-                            outcome: SubmissionTransportOutcome::DeliveryUnknown,
-                        });
-                        settle_connected_teardown(local_host_id, None, rx);
+                        settle_connected_teardown(
+                            local_host_id,
+                            Some(InFlightWrite {
+                                connection_instance_id: submission_connection_id,
+                                local_submission_id,
+                                completes_submission,
+                                permit: None,
+                            }),
+                            active_fragmented.take(),
+                            &mut pending,
+                            rx,
+                        );
                         return ConnectedOutcome::Disconnected(ConnectErr::Io(error));
                     }
                     Err(WriteAttemptFailure::Deadline) => {
-                        emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
-                            local_host_id: local_host_id.clone(),
-                            connection_instance_id: submission_connection_id,
-                            local_submission_id,
-                            outcome: SubmissionTransportOutcome::DeliveryUnknown,
-                        });
-                        settle_connected_teardown(local_host_id, None, rx);
+                        settle_connected_teardown(
+                            local_host_id,
+                            Some(InFlightWrite {
+                                connection_instance_id: submission_connection_id,
+                                local_submission_id,
+                                completes_submission,
+                                permit: None,
+                            }),
+                            active_fragmented.take(),
+                            &mut pending,
+                            rx,
+                        );
                         log::error!(
                             "mobile_writer_deadline host={local_host_id} local_submission_id={} code={:?} session_cancelled=true",
                             local_submission_id.0,
@@ -1528,7 +1702,13 @@ where
                 frames_slot = Some(frames);
                 match result {
                     Ok(None) => {
-                        settle_connected_teardown(local_host_id, in_flight.take(), rx);
+                        settle_connected_teardown(
+                            local_host_id,
+                            in_flight.take(),
+                            active_fragmented.take(),
+                            &mut pending,
+                            rx,
+                        );
                         return ConnectedOutcome::Disconnected(ConnectErr::Io(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
                             "Tyde byte stream closed",
@@ -1539,7 +1719,13 @@ where
                             let line = match serde_json::to_string(&frame.envelope) {
                                 Ok(line) => line,
                                 Err(error) => {
-                                    settle_connected_teardown(local_host_id, in_flight.take(), rx);
+                                    settle_connected_teardown(
+                                        local_host_id,
+                                        in_flight.take(),
+                                        active_fragmented.take(),
+                                        &mut pending,
+                                        rx,
+                                    );
                                     return ConnectedOutcome::Disconnected(ConnectErr::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)));
                                 }
                             };
@@ -1550,12 +1736,24 @@ where
                                 line,
                             );
                         } else if let Err(error) = crate::voice::handle_binary_frame(frame) {
-                            settle_connected_teardown(local_host_id, in_flight.take(), rx);
+                            settle_connected_teardown(
+                                local_host_id,
+                                in_flight.take(),
+                                active_fragmented.take(),
+                                &mut pending,
+                                rx,
+                            );
                             return ConnectedOutcome::Disconnected(ConnectErr::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error)));
                         }
                     }
                     Err(error) => {
-                        settle_connected_teardown(local_host_id, in_flight.take(), rx);
+                        settle_connected_teardown(
+                            local_host_id,
+                            in_flight.take(),
+                            active_fragmented.take(),
+                            &mut pending,
+                            rx,
+                        );
                         // A transport failure (e.g. the planned renewal-deadline
                         // teardown) reaches here as `FrameError::Io`; keep the
                         // original io error so retryability and credential
@@ -1569,12 +1767,168 @@ where
                     }
                 }
             }
-            command = rx.recv(), if write_future.is_none() => {
+            () = std::future::ready(()), if write_future.is_none() && (active_fragmented.is_some() || !pending.is_empty()) => {
+                // Drain any newly arrived commands so urgent frames (e.g. Heartbeat)
+                // can interleave between 48 KiB fragments without head-of-line blocking.
+                loop {
+                    match rx.try_recv() {
+                        Ok(command) => {
+                            let (submission_connection_id, local_submission_id) =
+                                command_submission_ids(&command);
+                            if submission_connection_id != connection_instance_id {
+                                emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
+                                    local_host_id: local_host_id.clone(),
+                                    connection_instance_id: submission_connection_id,
+                                    local_submission_id,
+                                    outcome: SubmissionTransportOutcome::DeliveryUnknown,
+                                });
+                                continue;
+                            }
+                            match prepare_command(command, &mut message_id) {
+                                Ok(prepared) => pending.push_back(prepared),
+                                Err((submission_connection_id, local_submission_id, error)) => {
+                                    settle_connected_teardown(
+                                        local_host_id,
+                                        Some(InFlightWrite {
+                                            connection_instance_id: submission_connection_id,
+                                            local_submission_id,
+                                            completes_submission: true,
+                                            permit: None,
+                                        }),
+                                        active_fragmented.take(),
+                                        &mut pending,
+                                        rx,
+                                    );
+                                    return ConnectedOutcome::Disconnected(ConnectErr::Io(error));
+                                }
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            settle_connected_teardown(
+                                local_host_id,
+                                None,
+                                active_fragmented.take(),
+                                &mut pending,
+                                rx,
+                            );
+                            return ConnectedOutcome::StopRequested;
+                        }
+                    }
+                }
+
+                let Some(writer) = write_half.take() else {
+                    settle_connected_teardown(
+                        local_host_id,
+                        None,
+                        active_fragmented.take(),
+                        &mut pending,
+                        rx,
+                    );
+                    return ConnectedOutcome::Disconnected(ConnectErr::Io(std::io::Error::other(
+                        "mobile writer was unavailable after dequeue",
+                    )));
+                };
+
+                if active_fragmented.is_some() {
+                    let interleaved = if interleaved_streak < MAX_INTERLEAVED_PER_FRAGMENT {
+                        let active_stream = &active_fragmented.as_ref().unwrap().stream;
+                        dequeue_interleaved_command(&mut pending, active_stream)
+                    } else {
+                        None
+                    };
+                    if let Some(mut urgent) = interleaved {
+                        interleaved_streak = interleaved_streak.saturating_add(1);
+                        let record = urgent
+                            .records
+                            .pop_front()
+                            .expect("interleaved command has one encoded record");
+                        in_flight = Some(InFlightWrite {
+                            connection_instance_id: urgent.connection_instance_id,
+                            local_submission_id: urgent.local_submission_id,
+                            completes_submission: true,
+                            permit: urgent.permit,
+                        });
+                        write_future = Some(spawn_record_write(
+                            writer,
+                            record.bytes,
+                            true,
+                            writer_deadline,
+                        ));
+                    } else {
+                        interleaved_streak = 0;
+                        let active = active_fragmented.as_mut().unwrap();
+                        let record = active
+                            .remaining
+                            .pop_front()
+                            .expect("active fragmented submission has remaining records");
+                        let final_record = active.remaining.is_empty();
+                        let (submission_connection_id, local_submission_id, permit) = if final_record
+                        {
+                            let finished = active_fragmented.take().unwrap();
+                            (
+                                finished.connection_instance_id,
+                                finished.local_submission_id,
+                                finished.permit,
+                            )
+                        } else {
+                            (active.connection_instance_id, active.local_submission_id, None)
+                        };
+                        in_flight = Some(InFlightWrite {
+                            connection_instance_id: submission_connection_id,
+                            local_submission_id,
+                            completes_submission: final_record,
+                            permit,
+                        });
+                        write_future = Some(spawn_record_write(
+                            writer,
+                            record.bytes,
+                            final_record,
+                            writer_deadline,
+                        ));
+                    }
+                } else if let Some(mut cmd) = pending.pop_front() {
+                    let record = cmd
+                        .records
+                        .pop_front()
+                        .expect("prepared command has at least one encoded record");
+                    let final_record = cmd.records.is_empty();
+                    let permit = if final_record {
+                        cmd.permit
+                    } else {
+                        interleaved_streak = 0;
+                        active_fragmented = Some(ActiveFragmented {
+                            connection_instance_id: cmd.connection_instance_id,
+                            local_submission_id: cmd.local_submission_id,
+                            stream: cmd.stream,
+                            remaining: cmd.records,
+                            permit: cmd.permit,
+                        });
+                        None
+                    };
+                    in_flight = Some(InFlightWrite {
+                        connection_instance_id: cmd.connection_instance_id,
+                        local_submission_id: cmd.local_submission_id,
+                        completes_submission: final_record,
+                        permit,
+                    });
+                    write_future = Some(spawn_record_write(
+                        writer,
+                        record.bytes,
+                        final_record,
+                        writer_deadline,
+                    ));
+                } else {
+                    write_half = Some(writer);
+                }
+            }
+            command = rx.recv(), if write_future.is_none() && active_fragmented.is_none() && pending.is_empty() => {
                 let Some(command) = command else {
-                    settle_connected_teardown(local_host_id, None, rx);
+                    settle_connected_teardown(local_host_id, None, None, &mut pending, rx);
                     return ConnectedOutcome::StopRequested;
                 };
-                let (submission_connection_id,local_submission_id)=match &command { ConnectionCommand::SendLine{connection_instance_id,local_submission_id,..}|ConnectionCommand::SendFrame{connection_instance_id,local_submission_id,..}=>(*connection_instance_id,*local_submission_id) };
+                let (submission_connection_id, local_submission_id) =
+                    command_submission_ids(&command);
                 if submission_connection_id != connection_instance_id {
                     emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
                         local_host_id: local_host_id.clone(),
@@ -1584,29 +1938,24 @@ where
                     });
                     continue;
                 }
-                let Some(mut writer) = write_half.take() else {
-                    emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
-                        local_host_id: local_host_id.clone(),
-                        connection_instance_id: submission_connection_id,
-                        local_submission_id,
-                        outcome: SubmissionTransportOutcome::DeliveryUnknown,
-                    });
-                    settle_connected_teardown(local_host_id, None, rx);
-                    return ConnectedOutcome::Disconnected(ConnectErr::Io(std::io::Error::other(
-                        "mobile writer was unavailable after dequeue",
-                    )));
-                };
-                in_flight = Some((submission_connection_id, local_submission_id));
-                // Do not batch mobile writes. One logical line per write+flush is
-                // what makes TransportAcknowledged attributable to this submission.
-                write_future = Some(Box::pin(async move {
-                    let write = async { match command { ConnectionCommand::SendLine{line,..}=>write_host_line(&mut writer,&line).await, ConnectionCommand::SendFrame{frame,permit,..}=>{let result=protocol::write_frame(&mut writer,&frame).await.map_err(|error|std::io::Error::new(std::io::ErrorKind::InvalidData,error));drop(permit);result} } };
-                    let result = match timeout(writer_deadline, write).await {
-                        Ok(result) => result.map_err(WriteAttemptFailure::Io),
-                        Err(_) => Err(WriteAttemptFailure::Deadline),
-                    };
-                    CompletedWrite { writer, result }
-                }));
+                match prepare_command(command, &mut message_id) {
+                    Ok(prepared) => pending.push_back(prepared),
+                    Err((submission_connection_id, local_submission_id, error)) => {
+                        settle_connected_teardown(
+                            local_host_id,
+                            Some(InFlightWrite {
+                                connection_instance_id: submission_connection_id,
+                                local_submission_id,
+                                completes_submission: true,
+                                permit: None,
+                            }),
+                            None,
+                            &mut pending,
+                            rx,
+                        );
+                        return ConnectedOutcome::Disconnected(ConnectErr::Io(error));
+                    }
+                }
             }
         }
     }
@@ -1614,11 +1963,18 @@ where
 
 fn settle_connected_teardown(
     local_host_id: &LocalHostId,
-    in_flight: Option<(u64, LocalSubmissionId)>,
+    in_flight: Option<InFlightWrite>,
+    active_fragmented: Option<ActiveFragmented>,
+    pending: &mut VecDeque<PreparedCommand>,
     rx: &mut mpsc::Receiver<ConnectionCommand>,
 ) {
-    let delivery_unknown_count = usize::from(in_flight.is_some());
-    if let Some((connection_instance_id, local_submission_id)) = in_flight {
+    let mut delivery_unknown_count = 0usize;
+    let in_flight_ids = in_flight.map(|item| {
+        drop(item.permit);
+        (item.connection_instance_id, item.local_submission_id)
+    });
+    if let Some((connection_instance_id, local_submission_id)) = in_flight_ids {
+        delivery_unknown_count += 1;
         emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
             local_host_id: local_host_id.clone(),
             connection_instance_id,
@@ -1626,21 +1982,33 @@ fn settle_connected_teardown(
             outcome: SubmissionTransportOutcome::DeliveryUnknown,
         });
     }
+    if let Some(active) = active_fragmented {
+        drop(active.permit);
+        let active_ids = (active.connection_instance_id, active.local_submission_id);
+        if in_flight_ids != Some(active_ids) {
+            delivery_unknown_count += 1;
+            emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
+                local_host_id: local_host_id.clone(),
+                connection_instance_id: active.connection_instance_id,
+                local_submission_id: active.local_submission_id,
+                outcome: SubmissionTransportOutcome::DeliveryUnknown,
+            });
+        }
+    }
 
-    let mut not_sent_count = 0;
+    let mut not_sent_count = 0usize;
+    while let Some(prepared) = pending.pop_front() {
+        drop(prepared.permit);
+        not_sent_count += 1;
+        emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
+            local_host_id: local_host_id.clone(),
+            connection_instance_id: prepared.connection_instance_id,
+            local_submission_id: prepared.local_submission_id,
+            outcome: SubmissionTransportOutcome::NotSent,
+        });
+    }
     while let Ok(command) = rx.try_recv() {
-        let (connection_instance_id, local_submission_id) = match command {
-            ConnectionCommand::SendLine {
-                connection_instance_id,
-                local_submission_id,
-                ..
-            }
-            | ConnectionCommand::SendFrame {
-                connection_instance_id,
-                local_submission_id,
-                ..
-            } => (connection_instance_id, local_submission_id),
-        };
+        let (connection_instance_id, local_submission_id) = command_submission_ids(&command);
         not_sent_count += 1;
         emit_submission_transport_outcome(SubmissionTransportOutcomeEvent {
             local_host_id: local_host_id.clone(),
@@ -1654,17 +2022,6 @@ fn settle_connected_teardown(
         SubmissionTransportOutcome::NotSent,
         SubmissionTransportOutcome::DeliveryUnknown,
     );
-}
-
-async fn write_host_line<W>(writer: &mut W, line: &str) -> Result<(), std::io::Error>
-where
-    W: AsyncWrite + Unpin,
-{
-    let envelope: protocol::Envelope = serde_json::from_str(line)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    protocol::write_envelope(writer, &envelope)
-        .await
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 async fn next_control(control_rx: &mut watch::Receiver<ConnectionControl>) -> ConnectionControl {
@@ -1716,4 +2073,117 @@ async fn emit_paired_hosts_changed() {
 
 fn now_ms() -> u64 {
     js_sys::Date::now() as u64
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod wasm_tests {
+    use super::*;
+    use wasm_bindgen_test::*;
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen_test]
+    async fn heartbeat_interleaves_between_fragments_without_breaking_stream_order() {
+        let host = LocalHostId("interleave-host".to_owned());
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (tx, mut rx) = mpsc::channel(CONNECTION_CHANNEL_CAPACITY);
+        let (control_tx, mut control_rx) = watch::channel(ConnectionControl::Running);
+        let connection_instance_id = 42;
+        let manager = manager();
+
+        let large_body = "x".repeat(protocol::framing::MAX_RECORD_HEADER + 256 * 1024);
+        let large_envelope = protocol::Envelope {
+            stream: protocol::StreamPath("/agent/a1/s1".to_owned()),
+            seq: 0,
+            kind: protocol::FrameKind::SendMessage,
+            payload: serde_json::json!({
+                "message": large_body,
+                "images": null,
+                "origin": null,
+                "tool_response": null,
+            }),
+        };
+        let follow_up_envelope = protocol::Envelope {
+            stream: protocol::StreamPath("/agent/a1/s1".to_owned()),
+            seq: 1,
+            kind: protocol::FrameKind::SendMessage,
+            payload: serde_json::json!({
+                "message": "same-stream-after-fragment",
+                "images": null,
+                "origin": null,
+                "tool_response": null,
+            }),
+        };
+        let heartbeat_envelope = protocol::Envelope {
+            stream: protocol::StreamPath("/host/h1".to_owned()),
+            seq: 0,
+            kind: protocol::FrameKind::Heartbeat,
+            payload: serde_json::json!({ "client_sent_at_ms": 12345 }),
+        };
+
+        tx.try_send(ConnectionCommand::SendLine {
+            line: serde_json::to_string(&large_envelope).unwrap(),
+            connection_instance_id,
+            local_submission_id: LocalSubmissionId(1),
+        })
+        .unwrap();
+        tx.try_send(ConnectionCommand::SendLine {
+            line: serde_json::to_string(&follow_up_envelope).unwrap(),
+            connection_instance_id,
+            local_submission_id: LocalSubmissionId(2),
+        })
+        .unwrap();
+        tx.try_send(ConnectionCommand::SendLine {
+            line: serde_json::to_string(&heartbeat_envelope).unwrap(),
+            connection_instance_id,
+            local_submission_id: LocalSubmissionId(3),
+        })
+        .unwrap();
+
+        let peer = async move {
+            let mut reader = protocol::FrameReader::new(BufReader::new(server_stream));
+            let first = reader.read_envelope().await.unwrap().expect("first frame");
+            let second = reader.read_envelope().await.unwrap().expect("second frame");
+            let third = reader.read_envelope().await.unwrap().expect("third frame");
+            let _ = control_tx.send(ConnectionControl::Stop);
+            (first, second, third)
+        };
+
+        let loop_task = run_connected_loop(
+            ConnectedSessionContext {
+                manager: &manager,
+                local_host_id: &host,
+                actor_instance_id: 1,
+                connection_instance_id,
+                writer_deadline: Duration::from_secs(10),
+            },
+            client_stream,
+            &mut rx,
+            &mut control_rx,
+        );
+
+        let ((first, second, third), outcome) = tokio::join!(peer, loop_task);
+        assert!(matches!(outcome, ConnectedOutcome::StopRequested));
+        assert_eq!(
+            first.kind,
+            protocol::FrameKind::Heartbeat,
+            "Heartbeat on /host stream must interleave ahead of completing a fragmented /agent upload"
+        );
+        assert_eq!(second.kind, protocol::FrameKind::SendMessage);
+        assert_eq!(second.seq, 0);
+        assert_eq!(
+            second.payload["message"].as_str().map(str::len),
+            Some(large_body.len()),
+            "Fragmented envelope payload must reassemble intact"
+        );
+        assert_eq!(third.kind, protocol::FrameKind::SendMessage);
+        assert_eq!(
+            third.seq, 1,
+            "Same-stream follow-up must remain strictly ordered after the fragmented envelope"
+        );
+        assert_eq!(
+            third.payload["message"].as_str(),
+            Some("same-stream-after-fragment")
+        );
+    }
 }

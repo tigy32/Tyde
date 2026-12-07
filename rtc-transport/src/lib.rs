@@ -32,9 +32,9 @@ pub use signaling::{
     connect_with_signaling_heartbeat,
 };
 
-const WINDOW_CHUNKS: usize = 4;
+const WINDOW_CHUNKS: usize = 32;
 const CHUNK_BYTES: usize = 16 * 1024;
-const BUFFER_BYTES: usize = 256 * 1024;
+const BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Runtime negotiation progress, not a claim about pairing authorization.
 #[derive(Debug, Clone, Copy)]
@@ -236,6 +236,25 @@ impl AsyncRead for RtcStream {
     }
 }
 
+impl RtcStream {
+    fn drain_ready_acks(&mut self) -> io::Result<()> {
+        while let Some(acknowledgement) = self.acknowledgements.front_mut() {
+            match acknowledgement.try_recv() {
+                Ok(result) => {
+                    self.acknowledgements.pop_front();
+                    result.map_err(io_failure)?;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => break,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.acknowledgements.pop_front();
+                    return Err(io_failure("WebRTC stream acknowledgement channel closed"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl AsyncWrite for RtcStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -245,8 +264,18 @@ impl AsyncWrite for RtcStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if self.acknowledgements.len() >= WINDOW_CHUNKS {
-            std::task::ready!(self.as_mut().poll_flush(cx))?;
+        self.drain_ready_acks()?;
+        // Sliding window: wait only for the oldest in-flight ACK once the window
+        // is full instead of flushing every outstanding chunk.
+        while self.acknowledgements.len() >= WINDOW_CHUNKS {
+            let acknowledgement = self
+                .acknowledgements
+                .front_mut()
+                .expect("window is full so at least one acknowledgement is pending");
+            let result = std::task::ready!(Pin::new(acknowledgement).poll(cx))
+                .map_err(|error| io_failure(error.to_string()))?;
+            self.acknowledgements.pop_front();
+            result.map_err(io_failure)?;
         }
         std::task::ready!(Pin::new(&mut self.outbound).poll_ready(cx))
             .map_err(|error| io_failure(error.to_string()))?;

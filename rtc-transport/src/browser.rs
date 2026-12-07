@@ -64,7 +64,7 @@ impl Peer {
 
         let (changed_tx, changed) = watch::channel(());
         let (failure_tx, failure_rx) = watch::channel(None);
-        let (messages_tx, messages) = mpsc::channel(BUFFER_BYTES / CHUNK_BYTES);
+        let (messages_tx, messages) = mpsc::channel((BUFFER_BYTES / CHUNK_BYTES) + WINDOW_CHUNKS);
         let mut handlers = Vec::new();
         let notify = changed_tx.clone();
         let state = Closure::<dyn FnMut(Event)>::new(move |_| {

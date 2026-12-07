@@ -27,6 +27,10 @@ pub enum RecoveryStatus {
     RestoreFailed,
 }
 
+fn default_compress_images() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Journal {
     version: u32,
@@ -42,6 +46,8 @@ struct Journal {
     edit_id: uuid::Uuid,
     text: String,
     images: Vec<PendingImage>,
+    #[serde(default = "default_compress_images")]
+    compress_images: bool,
     backend: Option<protocol::BackendKind>,
     custom_agent: Option<protocol::CustomAgentId>,
     settings: protocol::SessionSettingsValues,
@@ -78,6 +84,7 @@ impl Journal {
             edit_id: state.chat_edit_id.get(),
             text: state.chat_input.get(),
             images: state.chat_images.get(),
+            compress_images: state.chat_compress_images.get(),
             backend: state.draft_backend_override.get(),
             custom_agent: state.draft_custom_agent_id.get(),
             settings: state.draft_session_settings.get(),
@@ -148,6 +155,7 @@ impl Journal {
             state.set_chat_input(self.text);
             state.chat_edit_id.set(self.edit_id);
             state.chat_images.set(self.images);
+            state.chat_compress_images.set(self.compress_images);
             state.draft_backend_override.set(self.backend);
             state.draft_custom_agent_id.set(self.custom_agent);
             state.draft_session_settings.set(self.settings);
@@ -177,6 +185,7 @@ pub struct CapturedDraft {
     pub(crate) edit_id: uuid::Uuid,
     pub(crate) text: String,
     images: Vec<PendingImage>,
+    compress_images: bool,
     project: Option<ActiveProjectRef>,
     backend: Option<protocol::BackendKind>,
     custom_agent: Option<protocol::CustomAgentId>,
@@ -203,6 +212,7 @@ impl CapturedDraft {
             edit_id: state.chat_edit_id.get_untracked(),
             text: state.chat_input.get_untracked(),
             images: state.chat_images.get_untracked(),
+            compress_images: state.chat_compress_images.get_untracked(),
             project: state.active_project.get_untracked(),
             backend: state.draft_backend_override.get_untracked(),
             custom_agent: state.draft_custom_agent_id.get_untracked(),
@@ -228,6 +238,7 @@ impl CapturedDraft {
             && self.edit_id == state.chat_edit_id.get_untracked()
             && self.text == state.chat_input.get_untracked()
             && self.images == state.chat_images.get_untracked()
+            && self.compress_images == state.chat_compress_images.get_untracked()
             && self.project == state.active_project.get_untracked()
             && self.backend == state.draft_backend_override.get_untracked()
             && self.custom_agent == state.draft_custom_agent_id.get_untracked()

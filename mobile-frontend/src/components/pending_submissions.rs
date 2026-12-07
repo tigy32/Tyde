@@ -419,6 +419,7 @@ fn PendingSubmissionCard(local_submission_id: LocalSubmissionId) -> impl IntoVie
                         name: format!("Recovered photo {}", index + 1),
                         media_type: image.media_type.clone(),
                         data: image.data.clone(),
+                        compression: crate::state::ImageCompressionState::NotApplicable,
                     })
                     .collect(),
             );

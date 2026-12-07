@@ -519,6 +519,7 @@ pub fn open_new_chat(state: &AppState) {
         state.show_new_chat();
         state.set_chat_input(String::new());
         state.chat_images.set(Vec::new());
+        state.chat_compress_images.set(true);
     });
 }
 

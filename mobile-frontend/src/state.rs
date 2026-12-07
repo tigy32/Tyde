@@ -1152,6 +1152,7 @@ pub struct AppState {
     pub streaming_text: RwSignal<HashMap<AgentRef, StreamingState>>,
     pub chat_input: RwSignal<String>,
     pub chat_images: RwSignal<Vec<PendingImage>>,
+    pub chat_compress_images: RwSignal<bool>,
     pub recovery_status: RwSignal<crate::recovery::RecoveryStatus>,
     /// Outbound submissions the client is holding on the user's behalf, keyed by
     /// the connection layer's [`LocalSubmissionId`] — one entry per *transport
@@ -1550,6 +1551,7 @@ impl AppState {
             streaming_text: RwSignal::new(HashMap::new()),
             chat_input: RwSignal::new(String::new()),
             chat_images: RwSignal::new(Vec::new()),
+            chat_compress_images: RwSignal::new(true),
             recovery_status: RwSignal::new(crate::recovery::RecoveryStatus::Disabled),
             pending_submissions: RwSignal::new(HashMap::new()),
             in_flight_human_admissions: RwSignal::new(HashMap::new()),
@@ -2649,9 +2651,42 @@ impl AppState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImageCompressionState {
+    #[default]
+    NotApplicable,
+    Compressed(protocol::ImageData),
+    Failed {
+        error: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingImage {
     pub name: String,
     pub media_type: String,
     pub data: String,
+    #[serde(default)]
+    pub compression: ImageCompressionState,
+}
+
+impl PendingImage {
+    pub fn wire_payload(&self, compress: bool) -> Result<protocol::ImageData, String> {
+        if compress {
+            match &self.compression {
+                ImageCompressionState::Compressed(compressed) => return Ok(compressed.clone()),
+                ImageCompressionState::NotApplicable => {}
+                ImageCompressionState::Failed { error } => {
+                    return Err(format!(
+                        "{error} Disable Compress images to send the original file, or remove the attachment."
+                    ));
+                }
+            }
+        }
+        Ok(protocol::ImageData {
+            media_type: self.media_type.clone(),
+            data: self.data.clone(),
+        })
+    }
 }

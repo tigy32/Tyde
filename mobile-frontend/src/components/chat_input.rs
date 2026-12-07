@@ -7,8 +7,8 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::bridge::Accepted;
 use crate::send::SendFrameError;
 use crate::state::{
-    AgentRef, AppState, LocalHostId, PendingImage, PendingSubmission, PendingSubmissionState,
-    SubmissionTarget,
+    AgentRef, AppState, ImageCompressionState, LocalHostId, PendingImage, PendingSubmission,
+    PendingSubmissionState, SubmissionTarget,
 };
 
 const QUEUED_EDIT_MIN_HEIGHT_PX: i32 = 39;
@@ -244,6 +244,7 @@ impl OutboundSubmission {
 struct Composer {
     textarea: NodeRef<leptos::html::Textarea>,
     images: RwSignal<Vec<PendingImage>>,
+    compress_images: RwSignal<bool>,
     edit_id: RwSignal<uuid::Uuid>,
     attachment_error: RwSignal<Option<String>>,
     announcement: RwSignal<String>,
@@ -266,6 +267,7 @@ impl Composer {
         Self {
             textarea: NodeRef::new(),
             images: state.chat_images,
+            compress_images: state.chat_compress_images,
             edit_id: state.chat_edit_id,
             attachment_error: RwSignal::new(None),
             announcement: RwSignal::new(String::new()),
@@ -303,6 +305,7 @@ impl Composer {
             state.native_chat_destination.set(Some(destination));
         }
         self.images.set(Vec::new());
+        self.compress_images.set(true);
         self.attachment_error.set(None);
         if let Some(textarea) = self.textarea.get_untracked() {
             textarea.set_value("");
@@ -310,16 +313,38 @@ impl Composer {
         }
     }
 
-    fn image_payload(&self) -> Vec<protocol::ImageData> {
+    fn image_payload(&self) -> Result<Vec<protocol::ImageData>, String> {
+        let compress = self.compress_images.get_untracked();
         self.images.with_untracked(|images| {
             images
                 .iter()
-                .map(|image| protocol::ImageData {
-                    media_type: image.media_type.clone(),
-                    data: image.data.clone(),
-                })
+                .map(|image| image.wire_payload(compress))
                 .collect()
         })
+    }
+
+    fn validate_payload_size(
+        &self,
+        text: &str,
+        images: &[protocol::ImageData],
+    ) -> Result<(), String> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        let estimated_bytes = text.len()
+            + images
+                .iter()
+                .map(|image| image.media_type.len() + image.data.len() + 64)
+                .sum::<usize>()
+            + 1024;
+        if estimated_bytes <= protocol::framing::MAX_LOGICAL_HEADER {
+            return Ok(());
+        }
+        if !self.compress_images.get_untracked() {
+            Err("Attached images exceed the 16 MiB message limit. Enable Compress images or remove an attachment.".to_owned())
+        } else {
+            Err("Attached images exceed the 16 MiB message limit. Remove an attachment before sending.".to_owned())
+        }
     }
 }
 
@@ -357,6 +382,151 @@ fn selected_backend_kind(state: &AppState) -> Option<protocol::BackendKind> {
         })
 }
 
+const IMAGE_COMPRESS_MAX_DIMENSION: u32 = 2048;
+const IMAGE_COMPRESS_MIN_RAW_BYTES: usize = 256 * 1024;
+const IMAGE_COMPRESS_JPEG_QUALITY: f64 = 0.85;
+
+fn is_compressible_image_media_type(media_type: &str) -> bool {
+    !matches!(media_type, "image/gif" | "image/svg+xml")
+}
+
+fn scaled_image_dimensions(width: u32, height: u32, max_dimension: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= max_dimension {
+        return (width, height);
+    }
+    let scale = f64::from(max_dimension) / f64::from(longest);
+    let target_w = ((f64::from(width) * scale).round() as u32).max(1);
+    let target_h = ((f64::from(height) * scale).round() as u32).max(1);
+    (target_w, target_h)
+}
+
+async fn load_image_from_blob(blob: &web_sys::Blob) -> Result<web_sys::HtmlImageElement, String> {
+    let url = web_sys::Url::create_object_url_with_blob(blob)
+        .map_err(|_| "Failed to create object URL for image".to_owned())?;
+    let image = web_sys::HtmlImageElement::new()
+        .map_err(|_| "Failed to allocate image decoder".to_owned())?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let tx = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
+    let ok_tx = tx.clone();
+    let on_load = Closure::<dyn FnMut()>::new(move || {
+        if let Some(sender) = ok_tx.borrow_mut().take() {
+            let _ = sender.send(Ok(()));
+        }
+    });
+    let err_tx = tx;
+    let on_error = Closure::<dyn FnMut()>::new(move || {
+        if let Some(sender) = err_tx.borrow_mut().take() {
+            let _ = sender.send(Err("Image could not be decoded".to_owned()));
+        }
+    });
+    image.set_onload(Some(on_load.as_ref().unchecked_ref()));
+    image.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    image.set_src(&url);
+    let result = rx
+        .await
+        .map_err(|_| "Image decoding was interrupted".to_owned())?;
+    image.set_onload(None);
+    image.set_onerror(None);
+    let _ = web_sys::Url::revoke_object_url(&url);
+    drop(on_load);
+    drop(on_error);
+    result?;
+    Ok(image)
+}
+
+async fn compress_image_blob(
+    name: &str,
+    blob: &web_sys::Blob,
+    media_type: &str,
+    raw_bytes_len: usize,
+    original_base64_len: usize,
+) -> Result<Option<protocol::ImageData>, String> {
+    if !is_compressible_image_media_type(media_type) {
+        return Ok(None);
+    }
+    let image = load_image_from_blob(blob)
+        .await
+        .map_err(|error| format!("Failed to compress {name}: {error}"))?;
+    let width = image.natural_width();
+    let height = image.natural_height();
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "Failed to compress {name}: image has zero dimensions"
+        ));
+    }
+    if width <= IMAGE_COMPRESS_MAX_DIMENSION
+        && height <= IMAGE_COMPRESS_MAX_DIMENSION
+        && raw_bytes_len <= IMAGE_COMPRESS_MIN_RAW_BYTES
+    {
+        return Ok(None);
+    }
+    let (target_w, target_h) = scaled_image_dimensions(width, height, IMAGE_COMPRESS_MAX_DIMENSION);
+    let document = web_sys::window()
+        .and_then(|window| window.document())
+        .ok_or_else(|| format!("Failed to compress {name}: document unavailable"))?;
+    let canvas: web_sys::HtmlCanvasElement = document
+        .create_element("canvas")
+        .map_err(|_| format!("Failed to compress {name}: could not create canvas"))?
+        .dyn_into()
+        .map_err(|_| format!("Failed to compress {name}: unexpected canvas element type"))?;
+    canvas.set_width(target_w);
+    canvas.set_height(target_h);
+    let ctx: web_sys::CanvasRenderingContext2d = canvas
+        .get_context("2d")
+        .map_err(|_| format!("Failed to compress {name}: could not open 2D canvas context"))?
+        .ok_or_else(|| format!("Failed to compress {name}: 2D canvas context unavailable"))?
+        .dyn_into()
+        .map_err(|_| format!("Failed to compress {name}: unexpected 2D context type"))?;
+    ctx.draw_image_with_html_image_element_and_dw_and_dh(
+        &image,
+        0.0,
+        0.0,
+        f64::from(target_w),
+        f64::from(target_h),
+    )
+    .map_err(|_| format!("Failed to compress {name}: canvas draw failed"))?;
+    let has_alpha = if matches!(media_type, "image/jpeg" | "image/jpg") {
+        false
+    } else {
+        let pixels = ctx
+            .get_image_data(0.0, 0.0, f64::from(target_w), f64::from(target_h))
+            .map_err(|_| format!("Failed to compress {name}: could not inspect image alpha"))?;
+        pixels
+            .data()
+            .0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] < 255)
+    };
+    let data_url = if has_alpha {
+        canvas
+            .to_data_url_with_type("image/png")
+            .map_err(|_| format!("Failed to compress {name}: PNG encoding failed"))?
+    } else {
+        canvas
+            .to_data_url_with_type_and_encoder_options(
+                "image/jpeg",
+                &wasm_bindgen::JsValue::from_f64(IMAGE_COMPRESS_JPEG_QUALITY),
+            )
+            .map_err(|_| format!("Failed to compress {name}: JPEG encoding failed"))?
+    };
+    let (header, encoded) = data_url
+        .split_once(";base64,")
+        .ok_or_else(|| format!("Failed to compress {name}: invalid encoded data URL"))?;
+    let encoded_media_type = header
+        .strip_prefix("data:")
+        .ok_or_else(|| format!("Failed to compress {name}: missing data URL media type"))?;
+    if encoded.len() >= original_base64_len {
+        return Ok(None);
+    }
+    Ok(Some(protocol::ImageData {
+        media_type: encoded_media_type.to_owned(),
+        data: encoded.to_owned(),
+    }))
+}
+
 async fn read_image_file(file: web_sys::File) -> Result<PendingImage, String> {
     let name = file.name();
     let media_type = file.type_();
@@ -370,10 +540,19 @@ async fn read_image_file(file: web_sys::File) -> Result<PendingImage, String> {
             .unwrap_or_else(|| format!("Failed to read {name}"))
     })?;
     let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let compression =
+        match compress_image_blob(&name, file.as_ref(), &media_type, bytes.len(), data.len()).await
+        {
+            Ok(Some(compressed)) => ImageCompressionState::Compressed(compressed),
+            Ok(None) => ImageCompressionState::NotApplicable,
+            Err(error) => ImageCompressionState::Failed { error },
+        };
     Ok(PendingImage {
         name,
         media_type,
-        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        data,
+        compression,
     })
 }
 
@@ -1272,10 +1451,21 @@ pub fn ChatInput() -> impl IntoView {
                 return;
             }
             let text = state.chat_input.get_untracked().trim().to_string();
-            let images = composer.image_payload();
+            let images = match composer.image_payload() {
+                Ok(images) => images,
+                Err(error) => {
+                    composer.attachment_error.set(Some(error));
+                    return;
+                }
+            };
             if text.is_empty() && images.is_empty() {
                 return;
             }
+            if let Err(error) = composer.validate_payload_size(&text, &images) {
+                composer.attachment_error.set(Some(error));
+                return;
+            }
+            composer.attachment_error.set(None);
 
             let state = state.clone();
             // Resolve the destination *before* anything moves, so a target we
@@ -1447,7 +1637,18 @@ pub fn ChatInput() -> impl IntoView {
             };
 
             let text = state.chat_input.get_untracked().trim().to_string();
-            let images = composer.image_payload();
+            let images = match composer.image_payload() {
+                Ok(images) => images,
+                Err(error) => {
+                    composer.attachment_error.set(Some(error));
+                    return;
+                }
+            };
+            if let Err(error) = composer.validate_payload_size(&text, &images) {
+                composer.attachment_error.set(Some(error));
+                return;
+            }
+            composer.attachment_error.set(None);
             let host = active.local_host_id.clone();
             if (!text.is_empty() || !images.is_empty()) && refuse_unholdable(&state, &host) {
                 return;
@@ -1555,10 +1756,21 @@ pub fn ChatInput() -> impl IntoView {
                 return;
             }
             let text = state.chat_input.get_untracked().trim().to_string();
-            let images = composer.image_payload();
+            let images = match composer.image_payload() {
+                Ok(images) => images,
+                Err(error) => {
+                    composer.attachment_error.set(Some(error));
+                    return;
+                }
+            };
             if text.is_empty() && images.is_empty() {
                 return;
             }
+            if let Err(error) = composer.validate_payload_size(&text, &images) {
+                composer.attachment_error.set(Some(error));
+                return;
+            }
+            composer.attachment_error.set(None);
             let Some(host) = state
                 .active_agent
                 .get_untracked()
@@ -1828,6 +2040,15 @@ pub fn ChatInput() -> impl IntoView {
                     return;
                 }
                 if !added.is_empty() {
+                    if composer.compress_images.get_untracked() {
+                        for image in &added {
+                            if let ImageCompressionState::Failed { error } = &image.compression {
+                                errors.push(format!(
+                                    "{error} Disable Compress images to send the original file, or remove the attachment."
+                                ));
+                            }
+                        }
+                    }
                     composer.edit_id.set(uuid::Uuid::new_v4());
                     composer.images.update(|images| images.extend(added));
                 }
@@ -2105,6 +2326,9 @@ pub fn ChatInput() -> impl IntoView {
                                                         images.remove(index);
                                                     }
                                                 });
+                                                if composer.images.with_untracked(Vec::is_empty) {
+                                                    composer.compress_images.set(true);
+                                                }
                                                 attachment_error.set(None);
                                             }
                                         >
@@ -2115,6 +2339,41 @@ pub fn ChatInput() -> impl IntoView {
                             })
                             .collect::<Vec<_>>()
                     }}
+                </div>
+                <div class="chat-photo-options">
+                    <label class="chat-photo-compress-toggle">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || composer.compress_images.get()
+                            data-mobile-test="chat-photo-compress"
+                            on:change=move |ev| {
+                                let checked = event_target_checked(&ev);
+                                composer.edit_id.set(uuid::Uuid::new_v4());
+                                composer.compress_images.set(checked);
+                                if checked {
+                                    let failed = composer.images.with_untracked(|images| {
+                                        images
+                                            .iter()
+                                            .filter_map(|image| match &image.compression {
+                                                ImageCompressionState::Failed { error } => {
+                                                    Some(format!(
+                                                        "{error} Disable Compress images to send the original file, or remove the attachment."
+                                                    ))
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect::<Vec<_>>()
+                                    });
+                                    attachment_error.set(
+                                        (!failed.is_empty()).then(|| failed.join(" ")),
+                                    );
+                                } else {
+                                    attachment_error.set(None);
+                                }
+                            }
+                        />
+                        <span>"Compress images"</span>
+                    </label>
                 </div>
             </Show>
             <Show when=move || attachment_error.get().is_some()>
@@ -2445,7 +2704,7 @@ fn settle_submission(
             let unchanged = same_target
                 && draft.matches(state)
                 && state.chat_input.get_untracked().trim() == text
-                && composer.image_payload() == images;
+                && composer.image_payload().ok().as_deref() == Some(images.as_slice());
             state.hold_submission(PendingSubmission {
                 human_input_id,
                 failure_reason: None,
@@ -2773,8 +3032,9 @@ mod wasm_tests {
             name: "photo.jpg".to_owned(),
             media_type: "image/jpeg".to_owned(),
             data: "cGhvdG8=".to_owned(),
+            compression: ImageCompressionState::NotApplicable,
         }]);
-        let images = composer.image_payload();
+        let images = composer.image_payload().unwrap();
 
         settle_submission(
             &state,
@@ -6464,5 +6724,289 @@ mod wasm_tests {
             "another agent's work never lights this composer"
         );
         assert_eq!(announcement.text_content().unwrap(), "");
+    }
+
+    #[wasm_bindgen_test]
+    async fn photo_compression_toggle_defaults_on_and_preserves_full_size_when_disabled() {
+        let _send_guard = crate::bridge::test_capture_sends();
+        let state = AppState::new();
+        let host = LocalHostId("host-photo-compress".to_owned());
+        let agent_ref = AgentRef {
+            local_host_id: host.clone(),
+            agent_id: AgentId("agent-photo-compress".to_owned()),
+        };
+        state.active_local_host_id.set(Some(host.clone()));
+        state.active_agent.set(Some(crate::state::ActiveAgentRef {
+            local_host_id: host.clone(),
+            agent_id: agent_ref.agent_id.clone(),
+        }));
+        state.agents.set(vec![AgentInfo {
+            local_host_id: host.clone(),
+            agent_id: agent_ref.agent_id.clone(),
+            name: "Photo agent".to_owned(),
+            origin: AgentOrigin::User,
+            backend_kind: BackendKind::Claude,
+            workspace_roots: Vec::new(),
+            project_id: None,
+            parent_agent_id: None,
+            session_id: Some(SessionId("sess-photo".to_owned())),
+            custom_agent_id: None,
+            created_at_ms: 0,
+            instance_stream: StreamPath("/agent/agent-photo-compress/s1".to_owned()),
+            started: true,
+            fatal_error: None,
+            review_recipient: false,
+        }]);
+
+        let container = make_container();
+        let mount_state = state.clone();
+        let _mount = mount_to(container.clone(), move || {
+            provide_context(mount_state);
+            view! { <ChatInput /> }
+        });
+        next_tick().await;
+
+        assert!(
+            container
+                .query_selector("[data-mobile-test='chat-photo-compress']")
+                .unwrap()
+                .is_none(),
+            "Compress images toggle must not appear before a photo is in the draft"
+        );
+
+        // Generate a real 2400x1600 opaque noisy PNG via canvas and attach it through
+        // the real file input so the browser decode + resize + JPEG re-encode path runs.
+        let attach_large_png = js_sys::Function::new_with_args(
+            "root",
+            r#"
+            return new Promise((resolve, reject) => {
+                const canvas = document.createElement('canvas');
+                canvas.width = 2400;
+                canvas.height = 1600;
+                const ctx = canvas.getContext('2d');
+                const img = ctx.createImageData(canvas.width, canvas.height);
+                const data = img.data;
+                let seed = 1337;
+                for (let i = 0; i < data.length; i += 4) {
+                    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+                    data[i] = (seed >> 16) & 255;
+                    data[i + 1] = ((seed >> 8) ^ (i & 255)) & 255;
+                    data[i + 2] = (seed ^ ((i >> 2) & 255)) & 255;
+                    data[i + 3] = 255;
+                }
+                ctx.putImageData(img, 0, 0);
+                const dataUrl = canvas.toDataURL('image/png');
+                const b64 = dataUrl.split(';base64,')[1];
+                const raw = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+                const observer = new MutationObserver(() => {
+                    if (root.querySelector('[data-mobile-test="chat-photo-tray"] img')) {
+                        observer.disconnect();
+                        resolve(b64);
+                    } else {
+                        const errEl = root.querySelector('[data-mobile-test="chat-photo-error"]');
+                        if (errEl) {
+                            observer.disconnect();
+                            reject(new Error(errEl.textContent));
+                        }
+                    }
+                });
+                observer.observe(root, { childList: true, subtree: true, characterData: true });
+                const transfer = new DataTransfer();
+                transfer.items.add(new File([raw], 'large-asset.png', { type: 'image/png' }));
+                const input = root.querySelector('[data-mobile-test="chat-photo-input"]');
+                input.files = transfer.files;
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+            });
+            "#,
+        );
+        let original_b64 = JsFuture::from(js_sys::Promise::from(
+            attach_large_png
+                .call1(&wasm_bindgen::JsValue::NULL, &container)
+                .unwrap(),
+        ))
+        .await
+        .expect("large PNG attachment should succeed")
+        .as_string()
+        .unwrap();
+
+        let toggle: web_sys::HtmlInputElement = container
+            .query_selector("[data-mobile-test='chat-photo-compress']")
+            .unwrap()
+            .expect("Compress images toggle must appear once a photo is attached")
+            .dyn_into()
+            .unwrap();
+        assert!(
+            toggle.checked(),
+            "Compress images toggle must default to enabled"
+        );
+
+        let send_btn: HtmlElement = container
+            .query_selector("[data-mobile-test='chat-send']")
+            .unwrap()
+            .unwrap()
+            .dyn_into()
+            .unwrap();
+        send_btn.click();
+        next_tick().await;
+        next_tick().await;
+
+        let sent = crate::bridge::test_sent_lines();
+        assert_eq!(sent.len(), 1, "first send should emit one frame");
+        let compressed_frame: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+        let compressed_img = &compressed_frame["payload"]["input"]["images"][0];
+        assert_eq!(
+            compressed_img["media_type"].as_str(),
+            Some("image/jpeg"),
+            "opaque oversized PNG should compress to image/jpeg when Compress images is enabled"
+        );
+        let compressed_len = compressed_img["data"].as_str().unwrap().len();
+        assert!(
+            compressed_len < original_b64.len() / 2,
+            "compressed payload ({compressed_len}) must be significantly smaller than original ({})",
+            original_b64.len()
+        );
+
+        // Attach the same large PNG again, disable compression, and confirm full-size PNG is sent.
+        let _ = JsFuture::from(js_sys::Promise::from(
+            attach_large_png
+                .call1(&wasm_bindgen::JsValue::NULL, &container)
+                .unwrap(),
+        ))
+        .await
+        .expect("second large PNG attachment should succeed");
+
+        let toggle: web_sys::HtmlInputElement = container
+            .query_selector("[data-mobile-test='chat-photo-compress']")
+            .unwrap()
+            .expect("toggle must reappear for the new draft")
+            .dyn_into()
+            .unwrap();
+        assert!(
+            toggle.checked(),
+            "toggle must reset to enabled for a fresh draft"
+        );
+        toggle.click();
+        next_tick().await;
+        assert!(
+            !toggle.checked(),
+            "clicking toggle must disable compression"
+        );
+
+        send_btn.click();
+        next_tick().await;
+        next_tick().await;
+
+        let sent = crate::bridge::test_sent_lines();
+        assert_eq!(sent.len(), 2, "second send should emit a second frame");
+        let full_frame: serde_json::Value = serde_json::from_str(&sent[1]).unwrap();
+        let full_img = &full_frame["payload"]["input"]["images"][0];
+        assert_eq!(
+            full_img["media_type"].as_str(),
+            Some("image/png"),
+            "disabling Compress images must preserve the original media_type"
+        );
+        assert_eq!(
+            full_img["data"].as_str(),
+            Some(original_b64.as_str()),
+            "disabling Compress images must send the exact full-size original bytes"
+        );
+
+        // Oversized uncompressed draft fails fast with a clear inline error instead of sending.
+        state.chat_compress_images.set(false);
+        state.chat_images.set(vec![PendingImage {
+            name: "huge.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            data: "A".repeat(protocol::framing::MAX_LOGICAL_HEADER),
+            compression: ImageCompressionState::NotApplicable,
+        }]);
+        next_tick().await;
+        send_btn.click();
+        next_tick().await;
+        assert_eq!(
+            crate::bridge::test_sent_lines().len(),
+            2,
+            "over-limit draft must be refused before transport"
+        );
+        let error_text = container
+            .query_selector("[data-mobile-test='chat-photo-error']")
+            .unwrap()
+            .expect("inline attachment error must render")
+            .text_content()
+            .unwrap_or_default();
+        assert!(
+            error_text.contains("Compress images"),
+            "error should guide the user to enable Compress images when off: {error_text}"
+        );
+
+        // An image whose canvas decode/compression fails must surface an explicit inline
+        // error and block sending while Compress images is on (never silently falling back
+        // to the original), while still allowing the user to disable Compress images and
+        // send the original bytes explicitly.
+        state.chat_images.set(Vec::new());
+        state.chat_compress_images.set(true);
+        next_tick().await;
+        let attach_uncompressible_png = js_sys::Function::new_with_args(
+            "root",
+            r#"
+            return new Promise((resolve) => {
+                const observer = new MutationObserver(() => {
+                    const errEl = root.querySelector('[data-mobile-test="chat-photo-error"]');
+                    if (errEl && errEl.textContent) {
+                        observer.disconnect();
+                        resolve(errEl.textContent);
+                    }
+                });
+                observer.observe(root, { childList: true, subtree: true, characterData: true });
+                const transfer = new DataTransfer();
+                transfer.items.add(new File([new Uint8Array([1, 2, 3, 4])], 'broken.png', { type: 'image/png' }));
+                const input = root.querySelector('[data-mobile-test="chat-photo-input"]');
+                input.files = transfer.files;
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+            });
+            "#,
+        );
+        let corrupt_error = JsFuture::from(js_sys::Promise::from(
+            attach_uncompressible_png
+                .call1(&wasm_bindgen::JsValue::NULL, &container)
+                .unwrap(),
+        ))
+        .await
+        .expect("compression failure must surface an inline attachment error")
+        .as_string()
+        .unwrap();
+        assert!(
+            corrupt_error.contains("Failed to compress broken.png"),
+            "compression failure must explain why it failed: {corrupt_error}"
+        );
+        send_btn.click();
+        next_tick().await;
+        assert_eq!(
+            crate::bridge::test_sent_lines().len(),
+            2,
+            "compression failure must block sending while Compress images is enabled"
+        );
+        let toggle: web_sys::HtmlInputElement = container
+            .query_selector("[data-mobile-test='chat-photo-compress']")
+            .unwrap()
+            .expect("Compress images toggle must remain available to opt into original bytes")
+            .dyn_into()
+            .unwrap();
+        toggle.click();
+        next_tick().await;
+        send_btn.click();
+        next_tick().await;
+        next_tick().await;
+        let sent = crate::bridge::test_sent_lines();
+        assert_eq!(
+            sent.len(),
+            3,
+            "disabling Compress images must allow sending the original bytes explicitly"
+        );
+        let original_frame: serde_json::Value = serde_json::from_str(&sent[2]).unwrap();
+        assert_eq!(
+            original_frame["payload"]["input"]["images"][0]["data"].as_str(),
+            Some("AQIDBA=="),
+            "disabling Compress images must transmit the exact original bytes"
+        );
     }
 }
