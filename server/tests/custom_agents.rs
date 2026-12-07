@@ -1891,7 +1891,11 @@ async fn steering_ordering_combines_host_and_project_by_title() {
                 })
                 .await
                 .expect("remove shipped default");
-            let _ = expect_next_event(&mut fixture.client, "default delete").await;
+            fixture
+                .next_frame_matching("default delete", |env| {
+                    env.kind == FrameKind::SteeringNotify
+                })
+                .await;
             let bootstrap = fixture.restart_host().await;
             assert!(!bootstrap.steering.iter().any(|rule| rule.id == default.id));
             assert_eq!(bootstrap.steering.len(), 2);
@@ -1915,15 +1919,19 @@ async fn steering_ordering_combines_host_and_project_by_title() {
                 },
             })
             .await;
-        let turn = fixture.finish_turn(&help).await;
-        let output = turn
-            .chat_events()
-            .into_iter()
-            .filter_map(|event| match event {
-                protocol::ChatEvent::StreamEnd(end) => Some(end.message.content),
-                _ => None,
+        // A completed bootstrap replays output, not the prior busy transition.
+        // Steering assertions need the completed message, not a live turn edge.
+        eprintln!("Steering ordering: awaiting Help output; default_deleted={deleted}");
+        let completed = fixture
+            .next_chat_event_matching(&help, "Help steering output", |event| {
+                matches!(event, protocol::ChatEvent::StreamEnd(_))
             })
-            .collect::<String>();
+            .await;
+        let protocol::ChatEvent::StreamEnd(completed) = completed else {
+            unreachable!("matched completed Help output")
+        };
+        let output = completed.message.content;
+        eprintln!("Steering ordering: received Help output; default_deleted={deleted}");
         assert_eq!(output.contains(&edited.content), !deleted);
         assert!(!output.contains(&default.content));
         assert!(output.contains("project alpha"));
