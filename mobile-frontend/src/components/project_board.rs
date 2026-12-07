@@ -1,10 +1,11 @@
 use leptos::prelude::*;
 use protocol::{
-    BoardCard, BoardCardId, BoardCommandPayload, BoardDestination, BoardLocation, BoardMovePayload,
-    BoardNavigationTarget, BoardReadPayload, BoardStatePayload,
+    BoardCard, BoardCardId, BoardCommandPayload, BoardDestination, BoardLaneId, BoardLocation,
+    BoardMovePayload, BoardNavigationTarget, BoardReadPayload, BoardStatePayload,
 };
 use wasm_bindgen_futures::spawn_local;
 
+use super::agents_view::FilterPopover;
 use super::ui::{Button, ButtonSize, ButtonVariant, Spinner};
 use crate::state::{ActiveAgentRef, ActiveProjectRef, AgentRef, AppState, LocalHostId};
 
@@ -22,7 +23,11 @@ fn send(
 }
 
 #[component]
-pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
+pub fn ProjectBoard(
+    target: ActiveProjectRef,
+    #[prop(optional)] sidebar_back: Option<Callback<()>>,
+    #[prop(optional)] filter_open: bool,
+) -> impl IntoView {
     let state = use_context::<AppState>().unwrap();
     let error = RwSignal::new(None::<String>);
     let moving = RwSignal::new(None::<(BoardCardId, u64)>);
@@ -80,14 +85,51 @@ pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
                 .unwrap_or_else(|| "Project unavailable".into())
         })
     };
+    let sidebar = sidebar_back.is_some();
+    if let Some(back) = sidebar_back {
+        crate::native::track_agents_detail_back(Signal::derive(|| "Back to agents".into()), back);
+    }
+    let rail_state = state.clone();
+    let agents_rail = move || crate::native::agents_detail_rail_owned(&rail_state);
     let back_state = state.clone();
+    let go_back =
+        sidebar_back.unwrap_or_else(|| Callback::new(move |()| back_state.board_project.set(None)));
+    let filter_menu = RwSignal::new(filter_open);
+    let preferences = state.hidden_board_lanes;
+    let filter_target = target.clone();
+    let hidden = Memo::new(move |_| {
+        preferences.with(|projects| projects.get(&filter_target).cloned().unwrap_or_default())
+    });
+    let filter_target = target.clone();
+    let toggle_lane = Callback::new(move |(lane, visible): (BoardLaneId, bool)| {
+        preferences.update(|projects| {
+            if visible {
+                if let Some(lanes) = projects.get_mut(&filter_target) {
+                    lanes.remove(&lane);
+                    if lanes.is_empty() {
+                        projects.remove(&filter_target);
+                    }
+                }
+            } else {
+                projects
+                    .entry(filter_target.clone())
+                    .or_default()
+                    .insert(lane);
+            }
+        });
+    });
+    let filter_applied = Signal::derive(move || {
+        board.get().is_some_and(|snapshot| {
+            hidden.with(|hidden| snapshot.lanes.iter().any(|lane| hidden.contains(&lane.id)))
+        })
+    });
     let new_state = state.clone();
     let new_target = target.clone();
     let new_chat = Callback::new(move |_| {
         crate::actions::open_project_chat(&new_state, new_target.clone());
     });
     let toolbar_state = state.clone();
-    let shell_toolbar = move || crate::native::board_toolbar_owned(&toolbar_state);
+    let shell_toolbar = Signal::derive(move || crate::native::board_toolbar_owned(&toolbar_state));
     let error_state = state.clone();
     let error_key = (host.clone(), project.clone());
     let server_error = Signal::derive(move || {
@@ -122,22 +164,47 @@ pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
     let content_state = state.clone();
     let content_target = target.clone();
     view! {
-        <div class="view mobile-project-page" data-mobile-test="project-board">
+        <div class="view mobile-project-page" class:sidebar-project-board=sidebar data-mobile-test="project-board">
             <div class="shell-header tws-header">
-                {move || if shell_toolbar() {
-                    view! { <h1 class="board-title">{title.clone()}</h1> }.into_any()
-                } else {
-                    let back_state = back_state.clone();
-                    view! {
-                        <header class="view-header">
-                            <Button label="Back" variant=ButtonVariant::Ghost size=ButtonSize::Compact
-                                on_click=Callback::new(move |_| back_state.board_project.set(None)) />
-                            <h1 class="view-title">{title.clone()}</h1>
-                            <Button label="New agent" variant=ButtonVariant::Primary size=ButtonSize::Compact on_click=new_chat />
-                        </header>
-                    }.into_any()
-                }}
-                <super::ConnectionBanner inline=true />
+                <header class="board-toolbar" class:view-header=move || !sidebar && !shell_toolbar.get()>
+                    <Show when=move || sidebar && !agents_rail()>
+                        <button type="button" class="agents-filter-toggle" aria-label="Back to agents"
+                            on:click=move |_| go_back.run(())>
+                            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none"
+                                stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="m15 5-7 7 7 7" />
+                            </svg>
+                        </button>
+                    </Show>
+                    <Show when=move || !sidebar && !shell_toolbar.get()>
+                        <Button label="Back" variant=ButtonVariant::Ghost size=ButtonSize::Compact
+                            on_click=Callback::new(move |_| go_back.run(())) />
+                    </Show>
+                    <h1 class="board-title" class:view-title=move || !sidebar && !shell_toolbar.get()>{title}</h1>
+                    <Show when=move || board.get().is_some_and(|snapshot| !snapshot.lanes.is_empty())>
+                        <span class="board-count" data-mobile-test="board-total-count">
+                            {move || board.get().map(|snapshot| snapshot.cards.len())}
+                        </span>
+                        <FilterPopover open=filter_menu active=filter_applied label="Filter lanes" group_label="Visible lanes"
+                            test_toggle="board-filter-toggle" test_popover="board-filter-popover">
+                            {move || board.get().map(|snapshot| snapshot.lanes.into_iter().map(|lane| {
+                                let lane_id = lane.id.clone();
+                                view! {
+                                    <label class="agents-filter-option">
+                                        <span>{lane.name}</span>
+                                        <input type="checkbox"
+                                            prop:checked=move || !hidden.with(|hidden| hidden.contains(&lane_id))
+                                            on:change=move |event| toggle_lane.run((lane.id.clone(), event_target_checked(&event))) />
+                                    </label>
+                                }
+                            }).collect_view())}
+                        </FilterPopover>
+                    </Show>
+                    <Show when=move || !sidebar && !shell_toolbar.get()>
+                        <Button label="New agent" variant=ButtonVariant::Primary size=ButtonSize::Compact on_click=new_chat />
+                    </Show>
+                </header>
+                {(!sidebar).then(|| view! { <super::ConnectionBanner inline=true /> })}
                 {move || error_text().map(|message| view! {
                     <div class="board-error" role="alert"><span>{message}</span>
                         <Show when=can_dismiss><Button label="Dismiss" variant=ButtonVariant::Ghost on_click=dismiss /></Show>
@@ -149,7 +216,8 @@ pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
                     None if storage_failed.get() => ().into_any(),
                     None => view! { <Spinner aria_label="Loading board".to_owned() /> }.into_any(),
                     Some(snapshot) => {
-                        snapshot.lanes.iter().map(|lane| {
+                        let hidden = hidden.get();
+                        snapshot.lanes.iter().filter(|lane| !hidden.contains(&lane.id)).map(|lane| {
                             let roots = snapshot.cards.iter().filter(|card| matches!(&card.location,
                                 BoardLocation::Lane { lane_id, .. } if lane_id == &lane.id)).cloned().collect::<Vec<_>>();
                             let count = roots.len() + snapshot.cards.iter().filter(|card| matches!(&card.location,

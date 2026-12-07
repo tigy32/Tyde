@@ -6,7 +6,8 @@ use crate::components::ui::{
     StatusTone,
 };
 use crate::state::{
-    ActiveAgentRef, AgentInfo, AgentRef, AppState, LocalHostId, ProjectInfo, sort_project_infos,
+    ActiveAgentRef, ActiveProjectRef, AgentInfo, AgentRef, AppState, LocalHostId, ProjectInfo,
+    sort_project_infos,
 };
 use leptos::prelude::*;
 use protocol::{
@@ -90,6 +91,19 @@ pub fn AgentsView() -> impl IntoView {
     let show_workbenches = RwSignal::new(restore_bool_pref(STORAGE_SHOW_WORKBENCHES, false));
     let search = RwSignal::new(String::new());
     let collapsed_parents: RwSignal<HashSet<AgentId>> = RwSignal::new(HashSet::new());
+    let selected_project = RwSignal::new(None::<(ActiveProjectRef, bool)>);
+    let open_project = Callback::new(move |selection| selected_project.set(Some(selection)));
+    let close_project = Callback::new(move |()| selected_project.set(None));
+    let active_host = state.active_local_host_id;
+    Effect::new(move |_| {
+        active_host.track();
+        selected_project.set(None);
+    });
+    let selected_board = Memo::new(move |_| {
+        selected_project
+            .get()
+            .filter(|(target, _)| Some(&target.local_host_id) == active_host.get().as_ref())
+    });
     let selected_swarm = RwSignal::new(None::<(LocalHostId, SwarmId)>);
     let open_swarm = Callback::new(move |target: (LocalHostId, SwarmId)| {
         selected_swarm.set(Some(target));
@@ -115,7 +129,12 @@ pub fn AgentsView() -> impl IntoView {
     let rail_state = state.clone();
     let rail_owned = Signal::derive(move || crate::native::activity_rail_owned(&rail_state));
     view! {
-        <div class="view agents-view" data-mobile-test="agents-view">
+        {move || selected_board.get().map(|(target, filter_open)| view! {
+            <super::project_board::ProjectBoard target=target sidebar_back=close_project filter_open />
+        })}
+        <div class="view agents-view" data-mobile-test="agents-view"
+            hidden=move || selected_board.get().is_some()
+            inert=move || selected_board.get().is_some().then_some("")>
             <div class="shell-header tws-header">
             <header class="view-header">
                 <h1 class="view-title">{move || if segment.get() == AgentsSegment::Swarms { "Swarms" } else { "Agents" }}</h1>
@@ -182,7 +201,7 @@ pub fn AgentsView() -> impl IntoView {
                     }
                     view! {
                         <AgentRestorationNotice />
-                        {render_agents_body(&state, hide_sub_agents, show_workbenches, collapsed_parents, open_swarm, search)}
+                        {render_agents_body(&state, hide_sub_agents, show_workbenches, collapsed_parents, open_swarm, open_project, search)}
                         <Show when=move || !has_swarms.get()>
                             <LegacyTeams />
                         </Show>
@@ -196,11 +215,26 @@ pub fn AgentsView() -> impl IntoView {
 }
 
 #[component]
-fn AgentFilters(
-    hide_sub_agents: RwSignal<bool>,
-    show_workbenches: RwSignal<bool>,
+pub(super) fn FilterIcon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none"
+            stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M4 7h16M7 12h10M10 17h4" />
+        </svg>
+    }
+}
+
+#[component]
+pub(super) fn FilterPopover(
+    open: RwSignal<bool>,
+    label: &'static str,
+    group_label: &'static str,
+    test_toggle: &'static str,
+    test_popover: &'static str,
+    #[prop(optional)] active: Signal<bool>,
+    children: ChildrenFn,
 ) -> impl IntoView {
-    let open = RwSignal::new(false);
+    let trigger = NodeRef::<leptos::html::Button>::new();
     let menu: NodeRef<leptos::html::Div> = NodeRef::new();
     let outside_press = window_event_listener(leptos::ev::pointerdown, move |event| {
         if !open.get_untracked() {
@@ -217,6 +251,43 @@ fn AgentFilters(
         }
     });
     on_cleanup(move || outside_press.remove());
+    view! {
+        <div class="agents-filter-menu" node_ref=menu on:keydown=move |event| {
+            if event.key() == "Escape" && open.get_untracked() {
+                event.stop_propagation();
+                open.set(false);
+                if let Some(button) = trigger.get_untracked() {
+                    let _ = button.focus();
+                }
+            }
+        }>
+            <button
+                type="button"
+                class="agents-filter-toggle"
+                class:filter-applied=move || active.get()
+                node_ref=trigger
+                aria-label=label
+                aria-expanded=move || open.get().to_string()
+                data-mobile-test=test_toggle
+                on:click=move |_| open.update(|open| *open = !*open)
+            >
+                <FilterIcon />
+            </button>
+            <Show when=move || open.get()>
+                <div class="agents-filter-popover" role="group" aria-label=group_label
+                    data-mobile-test=test_popover>
+                    {children()}
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn AgentFilters(
+    hide_sub_agents: RwSignal<bool>,
+    show_workbenches: RwSignal<bool>,
+) -> impl IntoView {
     let toggle_sub_agents = move |_| {
         hide_sub_agents.update(|hidden| {
             *hidden = !*hidden;
@@ -230,41 +301,23 @@ fn AgentFilters(
         });
     };
     view! {
-        <div class="agents-filter-menu" node_ref=menu data-mobile-test="agents-filter-menu">
-            <button
-                type="button"
-                class="agents-filter-toggle"
-                aria-label="Filters"
-                aria-haspopup="true"
-                aria-expanded=move || open.get().to_string()
-                data-mobile-test="agents-filter-toggle"
-                on:click=move |_| open.update(|open| *open = !*open)
-            >
-                <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none"
-                    stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                    <path d="M4 7h16M7 12h10M10 17h4" />
-                </svg>
-            </button>
-            <Show when=move || open.get()>
-                <div class="agents-filter-popover" role="group" aria-label="Agent filters"
-                    data-mobile-test="agents-filter-popover">
-                    <label class="agents-filter-option">
-                        <span>"Sub-agents"</span>
-                        <input type="checkbox" aria-label="Show sub-agents"
-                            data-mobile-test="agents-filter-sub-agents"
-                            prop:checked=move || !hide_sub_agents.get()
-                            on:change=toggle_sub_agents />
-                    </label>
-                    <label class="agents-filter-option">
-                        <span>"Workbenches"</span>
-                        <input type="checkbox" aria-label="Show workbenches"
-                            data-mobile-test="agents-filter-workbenches"
-                            prop:checked=move || show_workbenches.get()
-                            on:change=toggle_workbenches />
-                    </label>
-                </div>
-            </Show>
-        </div>
+        <FilterPopover open=RwSignal::new(false) label="Filters" group_label="Agent filters"
+            test_toggle="agents-filter-toggle" test_popover="agents-filter-popover">
+            <label class="agents-filter-option">
+                <span>"Sub-agents"</span>
+                <input type="checkbox" aria-label="Show sub-agents"
+                    data-mobile-test="agents-filter-sub-agents"
+                    prop:checked=move || !hide_sub_agents.get()
+                    on:change=toggle_sub_agents />
+            </label>
+            <label class="agents-filter-option">
+                <span>"Workbenches"</span>
+                <input type="checkbox" aria-label="Show workbenches"
+                    data-mobile-test="agents-filter-workbenches"
+                    prop:checked=move || show_workbenches.get()
+                    on:change=toggle_workbenches />
+            </label>
+        </FilterPopover>
     }
 }
 
@@ -398,6 +451,7 @@ fn group_agents(agents: Vec<AgentInfo>) -> Vec<(AgentInfo, Vec<AgentInfo>)> {
 /// One project's worth of the agent list: the heading the user reads and the
 /// parent/child groups filed under it.
 struct ProjectSection {
+    target: Option<ActiveProjectRef>,
     label: String,
     swarms: Vec<Swarm>,
     groups: Vec<(AgentInfo, Vec<AgentInfo>)>,
@@ -424,9 +478,9 @@ fn project_sections(
     projects: &[ProjectInfo],
     show_workbenches: bool,
 ) -> Vec<ProjectSection> {
-    let labels: HashMap<ProjectId, String> = projects
+    let by_id: HashMap<&ProjectId, &ProjectInfo> = projects
         .iter()
-        .map(|info| (info.project.id.clone(), info.project.name.clone()))
+        .map(|info| (&info.project.id, info))
         .collect();
     let parents: HashMap<&ProjectId, &ProjectId> = projects
         .iter()
@@ -488,11 +542,17 @@ fn project_sections(
             if members.is_empty() && swarms.is_empty() {
                 return None;
             }
-            let label = match &project_id {
-                None => "No project".to_owned(),
-                Some(id) => labels.get(id).cloned().unwrap_or_else(|| id.0.clone()),
+            let info = project_id.as_ref().and_then(|id| by_id.get(id));
+            let label = match (info, project_id) {
+                (Some(info), _) => info.project.name.clone(),
+                (None, Some(id)) => id.0,
+                (None, None) => "No project".to_owned(),
             };
             Some(ProjectSection {
+                target: info.map(|info| ActiveProjectRef {
+                    local_host_id: info.local_host_id.clone(),
+                    project_id: info.project.id.clone(),
+                }),
                 label,
                 swarms,
                 groups: group_agents(members),
@@ -507,6 +567,7 @@ fn render_agents_body(
     show_workbenches: RwSignal<bool>,
     collapsed_parents: RwSignal<HashSet<AgentId>>,
     open_swarm: Callback<(LocalHostId, SwarmId)>,
+    open_project: Callback<(ActiveProjectRef, bool)>,
     search: RwSignal<String>,
 ) -> AnyView {
     let state = state.clone();
@@ -618,6 +679,15 @@ fn render_agents_body(
                                             .sum::<usize>();
                                     let label = section.label;
                                     let aria_label = format!("{label} agents");
+                                    let filter_label = format!("Filter {label} lanes");
+                                    let filter_target = section.target.clone();
+                                    let heading = match section.target {
+                                        Some(target) => view! {
+                                            <button type="button" class="agent-project-name agent-project-link"
+                                                on:click=move |_| open_project.run((target.clone(), false))>{label}</button>
+                                        }.into_any(),
+                                        None => view! { <span class="agent-project-name">{label}</span> }.into_any(),
+                                    };
                                     let swarm_rows = section.swarms.into_iter().map(|swarm| {
                                         swarm_row(active_host.clone(), swarm, open_swarm)
                                     }).collect::<Vec<_>>();
@@ -652,8 +722,14 @@ fn render_agents_body(
                                             aria-label=aria_label
                                         >
                                             <h2 class="agent-project-heading" data-mobile-test="agent-project-heading">
-                                                <span class="agent-project-name">{label}</span>
+                                                {heading}
                                                 <span class="agent-project-count">{agent_count.to_string()}</span>
+                                                {filter_target.map(|target| view! {
+                                                    <button type="button" class="agents-filter-toggle"
+                                                        aria-label=filter_label on:click=move |_| open_project.run((target.clone(), true))>
+                                                        <FilterIcon />
+                                                    </button>
+                                                })}
                                             </h2>
                                             {swarm_rows}
                                             {rows}

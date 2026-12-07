@@ -1093,6 +1093,8 @@ pub struct AppState {
     pub projects: RwSignal<Vec<ProjectInfo>>,
     pub active_project: RwSignal<Option<ActiveProjectRef>>,
     pub board_project: RwSignal<Option<ActiveProjectRef>>,
+    pub(crate) hidden_board_lanes:
+        RwSignal<HashMap<ActiveProjectRef, HashSet<protocol::BoardLaneId>>>,
     pub boards: RwSignal<HashMap<(LocalHostId, ProjectId), protocol::BoardStatePayload>>,
     pub board_errors: RwSignal<HashMap<(LocalHostId, ProjectId), protocol::BoardErrorPayload>>,
     /// Whether the new-chat project sheet is up. Mobile has no project rail to
@@ -1525,6 +1527,7 @@ impl AppState {
             projects: RwSignal::new(Vec::new()),
             active_project: RwSignal::new(None),
             board_project: RwSignal::new(None),
+            hidden_board_lanes: RwSignal::new(HashMap::new()),
             boards: RwSignal::new(HashMap::new()),
             board_errors: RwSignal::new(HashMap::new()),
             project_picker_open: RwSignal::new(false),

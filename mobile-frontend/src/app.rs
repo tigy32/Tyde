@@ -1459,8 +1459,18 @@ mod wasm_tests {
         use crate::state::{ActiveProjectRef, ProjectInfo};
         use protocol::*;
         crate::components::test_styles::ensure_styles_loaded();
-        let window = web_sys::window().unwrap();
-        js_sys::Reflect::set(&window, &"__tydeNativeHost".into(), &js_sys::Object::new()).unwrap();
+        let _native = BrowserOverride(
+            js_sys::Function::new_no_args(
+                "const previous = Object.getOwnPropertyDescriptor(window, '__tydeNativeHost');
+                window.__tydeNativeHost = {};
+                return () => {
+                    if (previous) Object.defineProperty(window, '__tydeNativeHost', previous);
+                    else delete window.__tydeNativeHost;
+                };",
+            )
+            .call0(&wasm_bindgen::JsValue::NULL)
+            .unwrap(),
+        );
         let container = make_container();
         container.set_class_name("mobile-app");
         container.set_attribute("data-native-host", "").unwrap();
@@ -1736,12 +1746,7 @@ mod wasm_tests {
             .unchecked_into::<HtmlElement>()
             .click();
         next_tick().await;
-        let buttons = find(".mobile-project-page .view-header")
-            .query_selector_all("button")
-            .unwrap();
-        buttons
-            .item(1)
-            .unwrap()
+        find(".mobile-project-page button[aria-label='New agent']")
             .unchecked_into::<HtmlElement>()
             .click();
         next_tick().await;
@@ -1758,7 +1763,6 @@ mod wasm_tests {
         );
         drop(handle);
         container.remove();
-        js_sys::Reflect::delete_property(&window, &"__tydeNativeHost".into()).unwrap();
     }
 
     #[wasm_bindgen::prelude::wasm_bindgen(module = "/src/bridge/loader-test.js")]
@@ -3180,6 +3184,94 @@ mod wasm_tests {
                 pane.has_attribute("hidden"), window.get_computed_style(&workspace).unwrap().unwrap()
                     .get_property_value("grid-template-columns").unwrap()
             ))?;
+            let project_id = protocol::ProjectId("sidebar-project".into());
+            state.projects.set(vec![crate::state::ProjectInfo {
+                local_host_id: host_id.clone(),
+                project: protocol::Project {
+                    id: project_id.clone(),
+                    name: "Sidebar project".into(),
+                    sort_order: 0,
+                    source: protocol::ProjectSource::Standalone { roots: vec![] },
+                },
+            }]);
+            let agent_id = protocol::AgentId("sidebar-agent".into());
+            state.agents.set(vec![crate::state::AgentInfo {
+                local_host_id: host_id.clone(),
+                agent_id: agent_id.clone(),
+                name: "Sidebar task".into(),
+                origin: protocol::AgentOrigin::User,
+                backend_kind: protocol::BackendKind::Claude,
+                workspace_roots: vec![], project_id: Some(project_id.clone()), parent_agent_id: None,
+                session_id: None, custom_agent_id: None, created_at_ms: 0,
+                instance_stream: protocol::StreamPath("/agent/sidebar-agent".into()),
+                started: true, fatal_error: None, review_recipient: false,
+            }]);
+            let lane = |id: &str, name: &str, position| protocol::BoardLane {
+                id: protocol::BoardLaneId(id.into()), name: name.into(), position, instructions: None,
+            };
+            let card_id = protocol::BoardCardId("sidebar-card".into());
+            let board_snapshot = protocol::BoardStatePayload {
+                project_id: project_id.clone(), version: 1, customized: true, live_agents: vec![],
+                lanes: vec![lane("active", "In Progress", 0), lane("done", "Done", 1)],
+                cards: vec![protocol::BoardCard {
+                    id: card_id.clone(), agent_id: agent_id.clone(), session_id: None,
+                    title: "Sidebar task".into(), retained: false, position: 0, version: 0, history: vec![],
+                    location: protocol::BoardLocation::Lane {
+                        project_id, lane_id: protocol::BoardLaneId("active".into()),
+                    },
+                }],
+                navigation: vec![protocol::BoardCardNavigation {
+                    card_id, target: protocol::BoardNavigationTarget::Live { agent_id },
+                }],
+            };
+            dispatch_envelope(&state, &host_id,
+                protocol::Envelope::from_payload(protocol::StreamPath("/test/sidebar-board".into()),
+                    FrameKind::BoardState, 0, &board_snapshot).unwrap());
+            next_tick().await;
+            let project_heading = find("[data-mobile-test='agent-project-heading'] button")?;
+            check(project_heading.text_content().as_deref() == Some("Sidebar project")
+                && project_heading.get_bounding_client_rect().height() >= 44.0,
+                "The plain project name has a touch-sized target")?;
+            project_heading.dyn_into::<HtmlElement>().unwrap().click();
+            next_tick().await;
+            let board = ".native-agents-pane [data-mobile-test='project-board']";
+            let done_lane = ".native-agents-pane section[aria-label='Done']";
+            check(find(done_lane)?.get_bounding_client_rect().height() > 0.0
+                && find(board)?.text_content().unwrap().contains("Sidebar task")
+                && agents.get_bounding_client_rect().height() == 0.0
+                && find("[data-mobile-test='chat-input']")?.is_same_node(Some(&composer))
+                && composer.value() == "Retained draft",
+                "Tapping the project opens its lanes in the sidebar without replacing the draft")?;
+            find("[data-mobile-test='board-filter-toggle']")?.dyn_into::<HtmlElement>().unwrap().click();
+            next_tick().await;
+            let popover = find("[data-mobile-test='board-filter-popover']")?;
+            let options = popover.query_selector_all("input").unwrap();
+            let done = options.item(1).unwrap().dyn_into::<web_sys::HtmlInputElement>().unwrap();
+            check(options.length() == 2 && done.checked()
+                && options.item(0).unwrap().dyn_into::<web_sys::HtmlInputElement>().unwrap().checked()
+                && popover.get_bounding_client_rect().right() <= pane.get_bounding_client_rect().right(),
+                "The lane checklist opens inside the sidebar with every lane checked")?;
+            done.click();
+            next_tick().await;
+            check(container.query_selector(done_lane).unwrap().is_none()
+                && find(board)?.text_content().unwrap().contains("Sidebar task")
+                && find("[data-mobile-test='board-total-count']")?.text_content().as_deref() == Some("1"),
+                "Hiding a lane leaves other cards and the total count intact")?;
+            find("[aria-label='Back to agents']")?.dyn_into::<HtmlElement>().unwrap().click();
+            next_tick().await;
+            find("[aria-label='Filter Sidebar project lanes']")?.dyn_into::<HtmlElement>().unwrap().click();
+            next_tick().await;
+            check(container.query_selector(done_lane).unwrap().is_none(),
+                "Reopening from the filter shortcut keeps the project's lane selection")?;
+            let popover = find("[data-mobile-test='board-filter-popover']")?;
+            popover.query_selector("label:last-child input").unwrap().unwrap()
+                .dyn_into::<web_sys::HtmlInputElement>().unwrap().click();
+            next_tick().await;
+            check(find(done_lane)?.get_bounding_client_rect().height() > 0.0,
+                "Checking a hidden lane immediately restores it")?;
+            find("[aria-label='Back to agents']")?.dyn_into::<HtmlElement>().unwrap().click();
+            state.agents.set(vec![]);
+            state.projects.set(vec![]);
             state.native_chat_header_owner.set(None);
             next_tick().await;
             check(projected()?.chat_header_owner.is_none(),

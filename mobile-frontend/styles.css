@@ -1041,6 +1041,10 @@ input, textarea, select {
     color: var(--text-secondary);
 }
 
+.agents-filter-toggle.filter-applied {
+    color: var(--accent-primary);
+}
+
 .agents-filter-toggle:hover,
 .agents-filter-toggle[aria-expanded="true"] {
     background: var(--bg-hover);
@@ -1079,6 +1083,7 @@ input, textarea, select {
 .agents-filter-option:hover { background: var(--bg-hover); }
 
 .agents-filter-option input {
+    flex-shrink: 0;
     width: 18px;
     height: 18px;
     accent-color: var(--accent-primary);
@@ -1105,8 +1110,7 @@ input, textarea, select {
     z-index: 1;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
+    gap: var(--space-1);
     margin: 0;
     padding: var(--space-1) 0;
     background: var(--bg-base);
@@ -1121,6 +1125,20 @@ input, textarea, select {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    flex: 1;
+}
+
+.agent-project-link {
+    border: 0;
+    padding: 0;
+    min-height: 44px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    text-align: start;
+    text-transform: inherit;
+    cursor: pointer;
 }
 
 .agent-project-count {
@@ -6000,10 +6018,17 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
 .mobile-project-page { display: flex; flex-direction: column; }
 .mobile-project-page > .shell-header { align-self: stretch; position: static; flex-shrink: 0; padding-block: var(--space-3); }
 .mobile-project-page > .view-body { min-height: 0; }
-.mobile-project-page .view-header { gap: 8px; }
-.mobile-project-page .view-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mobile-project-page > .shell-header:has(> .board-title) { margin-inline: 0; }
-.mobile-project-page .board-title { margin: 0; padding-inline: 16px; font-size: 22px; font-weight: 600; overflow-wrap: anywhere; }
+.view.agents-view[hidden], [data-native-host] .native-split .agents-view[hidden] { display: none; }
+.mobile-project-page .board-toolbar { display: flex; align-items: center; gap: 8px; }
+.mobile-project-page .board-toolbar:not(.view-header) { padding-inline: 16px; }
+.mobile-project-page .board-title { flex: 1; min-width: 0; margin: 0; font-size: 22px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-toolbar.view-header .board-title { font-size: 17px; }
+.mobile-project-page > .shell-header:has(.agents-filter-toggle[aria-expanded="true"]) { z-index: 4; }
+.board-toolbar .agents-filter-popover { max-height: 45dvh; overflow-y: auto; }
+.sidebar-project-board .board-title { font-size: 16px; }
+.sidebar-project-board .board-toolbar:not(.view-header) { padding-inline: 12px; }
+.sidebar-project-board .board-lanes { padding-inline: 12px; }
+.sidebar-project-board .board-lane-heading { font-size: var(--text-sm); }
 .mobile-project-page .board-lanes { gap: 24px; padding: 16px 16px max(16px, var(--tws-clear-bottom, 16px)); }
 .board-lane { min-width: 0; }
 .board-lane-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 16px; margin: 0 0 12px; }
@@ -6038,10 +6063,10 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
 .home-project-row:active { background: var(--bg-hover); }
 .home-project-row:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; }
 @container tws (min-width: 640px) {
-    .mobile-project-page > .view-body { display: flex; overflow: hidden; }
-    .mobile-project-page .board-lanes { display: flex; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; align-items: stretch; max-width: none; }
-    .board-lane { flex: 0 0 320px; overflow-y: auto; }
-    .board-lane + .board-lane { margin-top: 0; }
+    .mobile-project-page:not(.sidebar-project-board) > .view-body { display: flex; overflow: hidden; }
+    .mobile-project-page:not(.sidebar-project-board) .board-lanes { display: flex; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; align-items: stretch; max-width: none; }
+    .mobile-project-page:not(.sidebar-project-board) .board-lane { flex: 0 0 320px; overflow-y: auto; }
+    .mobile-project-page:not(.sidebar-project-board) .board-lane + .board-lane { margin-top: 0; }
 }
 
 .mobile-settings-category > summary {
