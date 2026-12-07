@@ -3207,6 +3207,7 @@ mod wasm_tests {
                 started: true, fatal_error: None, review_recipient: false,
             }]);
             let lane = |id: &str, name: &str, position| protocol::BoardLane {
+                keep_working: false,
                 id: protocol::BoardLaneId(id.into()), name: name.into(), position, instructions: None,
             };
             let card_id = protocol::BoardCardId("sidebar-card".into());
