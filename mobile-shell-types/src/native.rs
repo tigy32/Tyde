@@ -153,7 +153,8 @@ native_enum!(NativeIntent {
 });
 native_enum!(NativeEndpoint {
     Presentation = "presentation", Http = "http", HttpCancel = "http_cancel", Authenticate = "authenticate",
-    SecretScope = "secret_scope", SecretRead = "secret_read", SecretWrite = "secret_write", SecretDelete = "secret_delete"
+    SecretScope = "secret_scope", SecretRead = "secret_read", SecretWrite = "secret_write", SecretDelete = "secret_delete",
+    QuickLaunchCatalog = "quick_launch_catalog"
 });
 native_enum!(NativeAuthProvider { Apple = "apple", Google = "google" });
 native_enum!(NativeHttpMethod { Get = "get", Post = "post" });
@@ -211,6 +212,19 @@ native_struct!(NativeSecretWrite {
 native_struct!(NativeAuthRequest {
     provider: [NativeAuthProvider]
 });
+native_struct!(NativeQuickLaunchProject {
+    id: [String],
+    name: [String]
+});
+// `projects` is None until the host has bootstrapped in this client session.
+native_struct!(NativeQuickLaunchHost {
+    host_id: [String], label: [String], projects: [Option<Vec<NativeQuickLaunchProject>>]
+});
+native_struct!(NativeQuickLaunchCatalog { hosts: [Vec<NativeQuickLaunchHost>] });
+native_struct!(NativeQuickLaunchRequest {
+    host_id: [String], project_id: [String], prompt: [String], image_jpeg_base64: [Option<String>]
+});
+native_struct!(NativeQuickLaunchResult { agent_id: [String] });
 
 pub fn bootstrap_javascript() -> Result<String, serde_json::Error> {
     let loading = NativePresentation {
@@ -281,6 +295,11 @@ pub fn swift_source() -> String {
         NativeSecretScope::swift(),
         NativeSecretWrite::swift(),
         NativeAuthRequest::swift(),
+        NativeQuickLaunchProject::swift(),
+        NativeQuickLaunchHost::swift(),
+        NativeQuickLaunchCatalog::swift(),
+        NativeQuickLaunchRequest::swift(),
+        NativeQuickLaunchResult::swift(),
     ] {
         output.push_str(&definition);
         output.push('\n');
@@ -303,7 +322,10 @@ pub fn wire_contract() -> serde_json::Value {
             (NativeEndpoint::SecretScope.to_string()):NativeSecretScope::contract(),
             (NativeEndpoint::SecretRead.to_string()):NativeSecretKey::contract(),
             (NativeEndpoint::SecretWrite.to_string()):NativeSecretWrite::contract(),
-            (NativeEndpoint::SecretDelete.to_string()):NativeSecretKey::contract()
-        }
+            (NativeEndpoint::SecretDelete.to_string()):NativeSecretKey::contract(),
+            (NativeEndpoint::QuickLaunchCatalog.to_string()):NativeQuickLaunchCatalog::contract()
+        },
+        "quick_launch_request":NativeQuickLaunchRequest::contract(),
+        "quick_launch_result":NativeQuickLaunchResult::contract()
     })
 }

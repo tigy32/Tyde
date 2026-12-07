@@ -9,6 +9,7 @@ mod fixtures;
 mod markdown;
 mod native;
 mod push;
+mod quick_launch;
 mod recovery;
 mod send;
 mod shell;

@@ -117,6 +117,9 @@ final class PlatformBridge: NSObject, WKScriptMessageHandlerWithReply {
                     try authorizeSecret(key.key)
                     try deleteSecret(key.key)
                     replyHandler(NSNull(), nil)
+                case .quick_launch_catalog:
+                    try QuickLaunchCatalogStore.merge(try decoder.decode(NativeQuickLaunchCatalog.self, from: data))
+                    replyHandler(NSNull(), nil)
                 case .authenticate:
                     let request = try decoder.decode(NativeAuthRequest.self, from: data)
                     let callback = try await authenticate(request)

@@ -465,6 +465,11 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                     });
                 }
                 if matches!(payload.request_kind, FrameKind::SpawnAgent)
+                    && payload.stream == envelope.stream
+                {
+                    crate::quick_launch::spawn_failed(host, &envelope.stream, &payload.message);
+                }
+                if matches!(payload.request_kind, FrameKind::SpawnAgent)
                     && state
                         .native_chat_destination
                         .get_untracked()
@@ -784,6 +789,7 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
         FrameKind::AgentStart => match envelope.parse_payload::<AgentStartPayload>() {
             Ok(payload) => {
                 if envelope.stream.spawn_parent().is_some() {
+                    crate::quick_launch::spawn_published(host, &envelope.stream, &payload.agent_id);
                     crate::native::creation_published(
                         state,
                         host,

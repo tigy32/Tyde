@@ -95,6 +95,7 @@ pub(crate) fn AppSurface() -> impl IntoView {
     let state = use_context::<AppState>().unwrap();
     crate::bundle::install(state.clone());
     crate::native::install(state.clone());
+    crate::quick_launch::install(state.clone());
     mirror_theme_to_document(state.clone());
     let root = NodeRef::<leptos::html::Div>::new();
     crate::shell::install(root);

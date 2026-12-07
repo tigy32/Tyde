@@ -91,40 +91,9 @@ pub async fn spawn_new_chat(
         .host_stream_untracked(&host)
         .ok_or(SendFrameError::Rejected(SendRejected::NotConnected))?;
 
-    let host_settings = state.active_host_settings_untracked();
-
-    let default_profile_id = if state.draft_backend_override.get_untracked().is_none() {
-        state
-            .launch_profile_catalog_by_host
-            .with_untracked(|catalogs| {
-                catalogs
-                    .get(&host)
-                    .and_then(|catalog| catalog.default_profile_id.clone())
-            })
-    } else {
-        None
-    };
-    let default_profile_backend = state
-        .launch_profile_catalog_by_host
-        .with_untracked(|catalogs| {
-            let catalog = catalogs.get(&host)?;
-            catalog
-                .entries
-                .iter()
-                .find(|entry| Some(entry.id()) == default_profile_id.as_ref())
-                .map(|entry| entry.backend_kind())
-        });
-    let backend_kind = state
-        .draft_backend_override
-        .get_untracked()
-        .or(default_profile_backend)
-        .or_else(|| host_settings.as_ref().and_then(|s| s.default_backend))
-        .or_else(|| {
-            host_settings
-                .as_ref()
-                .and_then(|s| s.enabled_backends.first().copied())
-        })
-        .ok_or_else(|| frame_preparation_error("no backend available"))?;
+    let (backend_kind, default_profile_id) =
+        default_spawn_backend(state, &host, state.draft_backend_override.get_untracked())
+            .ok_or_else(|| frame_preparation_error("no backend available"))?;
 
     let custom_agent_id = state.draft_custom_agent_id.get_untracked();
     let session_settings = state.draft_session_settings.get_untracked();
@@ -193,6 +162,49 @@ pub async fn spawn_new_chat(
     .await?;
 
     Ok(accepted)
+}
+
+/// The backend and launch profile a new chat on `host` uses: an explicit
+/// override, else the host's default launch profile, else its default or
+/// first enabled backend.
+pub(crate) fn default_spawn_backend(
+    state: &AppState,
+    host: &LocalHostId,
+    backend_override: Option<protocol::BackendKind>,
+) -> Option<(protocol::BackendKind, Option<protocol::LaunchProfileId>)> {
+    let host_settings = state
+        .host_settings_by_host
+        .with_untracked(|settings| settings.get(host).cloned());
+    let default_profile_id = if backend_override.is_none() {
+        state
+            .launch_profile_catalog_by_host
+            .with_untracked(|catalogs| {
+                catalogs
+                    .get(host)
+                    .and_then(|catalog| catalog.default_profile_id.clone())
+            })
+    } else {
+        None
+    };
+    let default_profile_backend = state
+        .launch_profile_catalog_by_host
+        .with_untracked(|catalogs| {
+            let catalog = catalogs.get(host)?;
+            catalog
+                .entries
+                .iter()
+                .find(|entry| Some(entry.id()) == default_profile_id.as_ref())
+                .map(|entry| entry.backend_kind())
+        });
+    let backend_kind = backend_override
+        .or(default_profile_backend)
+        .or_else(|| host_settings.as_ref().and_then(|s| s.default_backend))
+        .or_else(|| {
+            host_settings
+                .as_ref()
+                .and_then(|s| s.enabled_backends.first().copied())
+        })?;
+    Some((backend_kind, default_profile_id))
 }
 
 /// Spawn a BTW / side question fork of the active agent's session. Mirrors

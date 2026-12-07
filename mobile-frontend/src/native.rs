@@ -30,6 +30,23 @@ fn back_surface_version() -> Result<Option<u32>, String> {
     }
 }
 
+/// Shells that predate Siri Shortcuts do not advertise the quick-launch
+/// endpoint; the client then has nothing to publish.
+pub fn supports_quick_launch() -> Result<bool, String> {
+    let window = web_sys::window().ok_or("Native host window is unavailable")?;
+    let api = js_sys::Reflect::get(&window, &"__tydeNativeHost".into())
+        .map_err(|_| "Native host bridge is unavailable")?;
+    let value = js_sys::Reflect::get(&api, &"quickLaunch".into())
+        .map_err(|_| "Native quick-launch capability is unavailable")?;
+    if value.is_undefined() {
+        return Ok(false);
+    }
+    value
+        .as_bool()
+        .filter(|supported| *supported)
+        .ok_or_else(|| "Native quick-launch capability is invalid".into())
+}
+
 pub async fn call<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     endpoint: NativeEndpoint,
     payload: &T,

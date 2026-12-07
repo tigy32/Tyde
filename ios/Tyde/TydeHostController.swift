@@ -178,6 +178,14 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
         didSet {
             guard documentState != oldValue else { return }
             logger.notice("Native document state=\(self.documentState.rawValue, privacy: .public)")
+            if documentState == .live || documentState == .failed {
+                let waiters = liveWaiters
+                liveWaiters.removeAll()
+                for waiter in waiters {
+                    if documentState == .live { waiter.resume() }
+                    else { waiter.resume(throwing: HostError("Tyde could not load. Open Tyde to retry.")) }
+                }
+            }
             if documentState != .live {
                 stopBackSurface()
                 backInteraction?.cancel()
@@ -191,6 +199,7 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
         }
     }
     private var ready: Bool { documentState == .live }
+    private var liveWaiters: [CheckedContinuation<Void, Error>] = []
     private var loadGeneration: UInt64 = 0
     private var loadDocument: (() -> Void)?
     private var documentNavigation: WKNavigation?
@@ -259,7 +268,7 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
         configuration.limitsNavigationsToAppBoundDomains = true
         platform.onPresentation = { [weak self] state in self?.render(state) }
         platform.presentingController = self
-        for endpoint in [NativeEndpoint.presentation, .http, .http_cancel, .authenticate, .secret_scope, .secret_read, .secret_write, .secret_delete] {
+        for endpoint in [NativeEndpoint.presentation, .http, .http_cancel, .authenticate, .secret_scope, .secret_read, .secret_write, .secret_delete, .quick_launch_catalog] {
             configuration.userContentController.addScriptMessageHandler(platform, contentWorld: .page, name: endpoint.rawValue)
         }
         #if DEBUG
@@ -382,6 +391,27 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
             NotificationCenter.default.addObserver(self, selector: #selector(observeKeyboardFrame(_:)), name: name, object: nil)
         }
         #endif
+    }
+
+    /// Starts an agent through the retained client, waiting for the document
+    /// to load when a Shortcut launched Tyde in the background.
+    func quickLaunch(_ request: NativeQuickLaunchRequest) async throws -> NativeQuickLaunchResult {
+        if documentState == .terminated || documentState == .failed { recoverDocument() }
+        if documentState != .live {
+            try await withCheckedThrowingContinuation { liveWaiters.append($0) }
+        }
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        let value: Any?
+        do {
+            value = try await webView.callAsyncJavaScript(
+                "if (typeof window.__tydeQuickLaunch !== 'function') throw new Error('This host runs a Tyde version without Shortcuts support. Update the host.'); return await window.__tydeQuickLaunch(request);",
+                arguments: ["request": json], in: nil, contentWorld: .page)
+        } catch let error as NSError {
+            guard let message = error.userInfo["WKJavaScriptExceptionMessage"] as? String else { throw error }
+            throw HostError(message)
+        }
+        guard let result = value as? String else { throw HostError("Tyde did not report the new agent") }
+        return try JSONDecoder().decode(NativeQuickLaunchResult.self, from: Data(result.utf8))
     }
 
     func willEnterForeground() {
@@ -1255,7 +1285,7 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
         attach(to: entry)
         if interruptedRecovery {
             documentFailed("The web content process ended during recovery. Retry to reconnect.")
-        } else if view.window?.windowScene?.activationState == .foregroundActive {
+        } else if view.window?.windowScene?.activationState == .foregroundActive || !liveWaiters.isEmpty {
             recoverDocument()
         }
     }

@@ -37,7 +37,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         #endif
         guard let scene = scene as? UIWindowScene else { return }
         let window: UIWindow
-        let host = TydeHostController()
+        let (host, needsStart) = TydeHostRegistry.forScene()
         #if DEBUG
         NativeStartupDiagnostics.record(.host_created)
         if ProcessInfo.processInfo.environment["TYDE_IOS_NAVIGATION_DIAGNOSTICS"] == "1" {
@@ -63,7 +63,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         #if DEBUG
         NativeStartupDiagnostics.record(.window_visible)
         #endif
-        host.start()
+        if needsStart { host.start() }
         #if DEBUG
         NativeStartupDiagnostics.record(.host_start_returned)
         #endif
