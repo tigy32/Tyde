@@ -209,6 +209,31 @@ pub(crate) fn page_background() {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn page_background() {}
 
+/// Revalidates `host`'s transport for a Shortcut that woke a backgrounded
+/// page, through the same probe/invalidate policy as foreground recovery.
+/// Returns whether a fresh transport was requested; the request is applied
+/// by the connection actor, so current status may still describe the old one.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn revalidate_suspended_host(state: &AppState, host: &LocalHostId) -> bool {
+    let Some(hidden_since) = PAGE_HIDDEN_SINCE_MS.with(|hidden_since| hidden_since.get()) else {
+        return false;
+    };
+    let background_ms = unix_time_ms().saturating_sub(hidden_since);
+    revalidate_host_transport(
+        state,
+        host,
+        background_ms,
+        sleep,
+        RevalidationTrigger::Shortcut,
+    )
+    .await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn revalidate_suspended_host(_state: &AppState, _host: &LocalHostId) -> bool {
+    false
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn page_foreground(state: AppState) {
     if let Some(hidden_since) = PAGE_HIDDEN_SINCE_MS.with(|hidden_since| hidden_since.take()) {
@@ -238,11 +263,42 @@ async fn recover_after_foreground_with_clock<F: Future<Output = ()>>(
     let Some(host) = state.active_local_host_id.get_untracked() else {
         return;
     };
+    revalidate_host_transport(
+        state,
+        &host,
+        background_ms,
+        probe_deadline,
+        RevalidationTrigger::PageForeground,
+    )
+    .await;
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevalidationTrigger {
+    /// The visible page resumed; it abandons the probe if it is hidden again
+    /// or the user switches hosts meanwhile.
+    PageForeground,
+    /// A Shortcut needs this host while the page stays in the background.
+    Shortcut,
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn revalidate_host_transport<F: Future<Output = ()>>(
+    state: &AppState,
+    host: &LocalHostId,
+    background_ms: u64,
+    probe_deadline: impl FnOnce(Duration) -> F,
+    trigger: RevalidationTrigger,
+) -> bool {
+    let host = host.clone();
     if background_ms < BACKGROUND_RECONNECT_AFTER.as_millis() as u64 {
-        heartbeat_tick(state).await;
-        return;
+        if trigger == RevalidationTrigger::PageForeground {
+            heartbeat_tick(state).await;
+        }
+        return false;
     }
-    if state.active_host_connection_status() == ConnectionStatus::Connected
+    if state.host_connection_status(&host) == ConnectionStatus::Connected
         && let Some(stream) = state.host_stream_untracked(&host)
     {
         let now = unix_time_ms();
@@ -275,14 +331,16 @@ async fn recover_after_foreground_with_clock<F: Future<Output = ()>>(
                     if sent.is_ok() { deadline.await; }
                 }
             }
-            if PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.get().is_some())
+            let page_abandoned = trigger == RevalidationTrigger::PageForeground
+                && (PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.get().is_some())
+                    || state.active_local_host_id.get_untracked().as_ref() != Some(&host));
+            if page_abandoned
                 || state.host_stream_untracked(&host).as_ref() != Some(&stream)
                 || !state
                     .heartbeat_pending_since_by_host
                     .with_untracked(|p| p.get(&host) == Some(&now))
-                || state.active_local_host_id.get_untracked().as_ref() != Some(&host)
             {
-                return;
+                return false;
             }
         }
     }
@@ -298,6 +356,7 @@ async fn recover_after_foreground_with_clock<F: Future<Output = ()>>(
     {
         log::warn!("foreground recovery could not reconnect host {host}: {error}");
     }
+    true
 }
 
 fn spawn_heartbeat_loop(state: AppState) {
@@ -2233,6 +2292,69 @@ mod wasm_tests {
                     .count())
                     == (3),
                 "Connection boundary result changed"
+            );
+            // A Shortcut run from another app finds the actor retrying behind
+            // that failure; it must start a fresh attempt and reach bootstrap
+            // instead of reporting the stale failure as its own outcome.
+            wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(
+                http.call3(
+                    &wasm_bindgen::JsValue::NULL,
+                    &format!("{base}/control").into(),
+                    &"POST".into(),
+                    &"ready".into(),
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            configure(&base);
+            PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.set(Some(
+                unix_time_ms() - BACKGROUND_RECONNECT_AFTER.as_millis() as u64,
+            )));
+            let stream = crate::quick_launch::bootstrapped_stream(&state, &host, "Studio").await;
+            PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.set(None));
+            let stream = stream?;
+            ensure!(
+                state.host_stream_untracked(&host).as_ref() == Some(&stream)
+                    && state.host_bootstrap_applied_for_current_stream_untracked(&host),
+                "the Shortcut must resolve on the freshly bootstrapped host stream"
+            );
+            // A long suspension can leave a host Connected on a dead transport.
+            // The unanswered probe must replace it, and the Shortcut must
+            // resolve only on the replacement, never on the suspended stream.
+            let suspended_instance = state.active_connection_instance_ids.get_untracked()[&host];
+            while statuses.try_recv().is_ok() {}
+            while lines.try_recv().is_ok() {}
+            PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.set(Some(
+                unix_time_ms() - BACKGROUND_RECONNECT_AFTER.as_millis() as u64,
+            )));
+            let stalled_write = bridge::test_defer_sends();
+            let relaunch = crate::quick_launch::bootstrapped_stream(&state, &host, "Studio");
+            tokio::pin!(relaunch);
+            let mut stalled_write = Some(stalled_write);
+            let relaunched = loop {
+                tokio::select! {
+                    result = &mut relaunch => break result,
+                    event = statuses.recv() => {
+                        let event = event.expect("connection actor status subscription");
+                        if event.local_host_id == host
+                            && event.status == PairedHostConnectionStatus::Connecting
+                        {
+                            stalled_write.take();
+                        }
+                    }
+                    _ = lines.recv() => {}
+                }
+            };
+            drop(stalled_write);
+            PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.set(None));
+            let relaunched = relaunched?;
+            ensure!(
+                relaunched != stream
+                    && state.host_stream_untracked(&host) == Some(relaunched)
+                    && state.active_connection_instance_ids.get_untracked()[&host]
+                        != suspended_instance,
+                "a suspended Connected host must be replaced before the Shortcut uses it"
             );
             bridge::disconnect_paired_host(&host).await.unwrap();
             Ok(())

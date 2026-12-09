@@ -198,33 +198,56 @@ async fn launch(
     })
 }
 
-async fn bootstrapped_stream(
+pub(crate) async fn bootstrapped_stream(
     state: &AppState,
     host: &LocalHostId,
     label: &str,
 ) -> Result<protocol::StreamPath, String> {
-    if !state.host_bootstrap_applied_for_current_stream_untracked(host)
-        && !matches!(
-            state
+    // A Shortcut usually wakes a backgrounded page whose transport may have
+    // died while suspended; it is revalidated like a foreground resume. A
+    // replacement is applied by the connection actor, so wait until the host
+    // leaves the replaced Connected state before judging what to reuse.
+    if crate::app::revalidate_suspended_host(state, host).await {
+        let watched = (state.clone(), host.clone());
+        until(move || {
+            let (state, host) = &watched;
+            (state
                 .connection_statuses
-                .with_untracked(|statuses| statuses.get(host).cloned()),
-            Some(ConnectionStatus::Connecting | ConnectionStatus::Bootstrapping)
+                .with(|statuses| statuses.get(host).cloned())
+                != Some(ConnectionStatus::Connected))
+            .then_some(())
+        })
+        .await;
+    }
+    // A retrying actor keeps its last failure visible during backoff. That is
+    // not this request's outcome, so only a live or in-flight attempt is
+    // reused; anything else starts a fresh attempt whose result is awaited.
+    if !matches!(
+        state
+            .connection_statuses
+            .with_untracked(|statuses| statuses.get(host).cloned()),
+        Some(
+            ConnectionStatus::Connected
+                | ConnectionStatus::Connecting
+                | ConnectionStatus::Bootstrapping
         )
-    {
-        crate::bridge::connect_paired_host(host)
+    ) {
+        crate::bridge::reconnect_paired_host(host)
             .await
             .map_err(|error| format!("Could not connect to {label}: {error}"))?;
     }
     let watched = (state.clone(), host.clone(), label.to_owned());
     until(move || {
         let (state, host, label) = &watched;
-        if state.host_bootstrap_applied_for_current_stream(host) {
-            return state.host_stream_untracked(host).map(Ok);
-        }
         match state
             .connection_statuses
             .with(|statuses| statuses.get(host).cloned())
         {
+            Some(ConnectionStatus::Connected)
+                if state.host_bootstrap_applied_for_current_stream(host) =>
+            {
+                state.host_stream_untracked(host).map(Ok)
+            }
             Some(ConnectionStatus::Error(message)) => {
                 Some(Err(format!("Could not connect to {label}: {message}")))
             }
@@ -445,6 +468,9 @@ mod wasm_tests {
             )?;
             state.bootstrapped_host_streams.update(|streams| {
                 streams.insert(host.clone(), host_stream.clone());
+            });
+            state.connection_statuses.update(|statuses| {
+                statuses.insert(host.clone(), ConnectionStatus::Connected);
             });
             next_tick().await;
             let catalog = published()?;
