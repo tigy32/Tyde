@@ -221,6 +221,13 @@ impl CapturedDraft {
         }
     }
 
+    fn wire_images(&self) -> Result<Vec<protocol::ImageData>, String> {
+        self.images
+            .iter()
+            .map(|image| image.wire_payload(self.compress_images))
+            .collect()
+    }
+
     pub fn clear_options(&self, state: &AppState) {
         if self.target == SubmissionTarget::NewChat && self.agent.is_none() {
             state.draft_backend_override.set(None);
@@ -302,6 +309,7 @@ impl Runtime {
                 && draft.custom_agent == journal.custom_agent
                 && draft.settings == journal.settings
                 && draft.text == journal.text
+                && draft.compress_images == journal.compress_images
                 && draft.images == journal.images
         }) {
             journal.text.clear();
@@ -561,7 +569,7 @@ pub async fn prepare_transport(
         };
         let captured = custody.and_then(|input| input.draft);
         if let Some(draft) = &captured {
-            let images = draft.images.iter().map(|image| protocol::ImageData { media_type: image.media_type.clone(), data: image.data.clone() }).collect::<Vec<_>>();
+            let images = draft.wire_images()?;
             if draft.host.as_ref() != Some(host) || draft.target != record.target || draft.text.trim() != record.text || images != record.images {
                 return Err("Input custody does not match the originating draft".into());
             }
@@ -656,6 +664,13 @@ pub async fn retain_rejected_input(
             return;
         }
     };
+    let images = match draft.wire_images() {
+        Ok(images) => images,
+        Err(error) => {
+            fail(&runtime.state, error);
+            return;
+        }
+    };
     let minimum = runtime
         .state
         .pending_submissions
@@ -676,14 +691,7 @@ pub async fn retain_rejected_input(
                 action,
                 target: draft.target,
                 text: draft.text.trim().to_owned(),
-                images: draft
-                    .images
-                    .into_iter()
-                    .map(|image| protocol::ImageData {
-                        media_type: image.media_type,
-                        data: image.data,
-                    })
-                    .collect(),
+                images,
                 tool_response: None,
                 state: if uncertain {
                     PendingSubmissionState::DeliveryUnknown

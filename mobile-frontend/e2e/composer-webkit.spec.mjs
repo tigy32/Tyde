@@ -125,9 +125,22 @@ test('document reload preserves committed input and never replays uncertain subm
   await open();
   const selectedHeading = await page.locator('[data-mobile-test=chat-title]').textContent();
   await input.fill('');
+  const png = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 2400;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    const pixels = ctx.createImageData(canvas.width, canvas.height);
+    let seed = 1337;
+    for (let i = 0; i < pixels.data.length; i++) {
+      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+      pixels.data[i] = i % 4 === 3 ? 255 : seed & 255;
+    }
+    ctx.putImageData(pixels, 0, 0);
+    return canvas.toDataURL('image/png').split(',')[1];
+  });
   await page.locator('[data-mobile-test=chat-photo-input]').setInputFiles({
-    name:'draft.png',mimeType:'image/png',
-    buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6lVQAAAAASUVORK5CYII=','base64'),
+    name:'draft.png',mimeType:'image/png',buffer:Buffer.from(png,'base64'),
   });
   await expect(page.locator('[data-mobile-test=chat-photo-tray] img')).toHaveCount(1);
   await commit();
@@ -141,6 +154,7 @@ test('document reload preserves committed input and never replays uncertain subm
   await page.locator('[data-mobile-test=chat-send]').click();
   await expect(input).toHaveValue('');
   expect(outbound.length,'the explicit Send is the only transmitted request').toBe(1);
+  expect(outbound[0].payload.input.images[0].media_type).toBe('image/jpeg');
   await input.fill('Newer unsent draft');
   await commit();
   await page.reload();
