@@ -2780,6 +2780,7 @@ mod wasm_tests {
     fn mk_user_msg(text: &str) -> ChatMessageEntry {
         ChatMessageEntry {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 0,
@@ -4216,6 +4217,7 @@ mod wasm_tests {
         container.style().set_property("width", "800px").unwrap();
         settle().await;
         dispatch(ChatEvent::MessageAdded(protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             timestamp: 10,
@@ -7698,6 +7700,7 @@ mod wasm_tests {
 
     fn tycode_terminal_message() -> ChatMessage {
         ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             timestamp: 1,

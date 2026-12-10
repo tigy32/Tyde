@@ -217,6 +217,7 @@ impl OpenCodeAdapter {
                 )
             });
             let message = ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: info
                     .get("id")

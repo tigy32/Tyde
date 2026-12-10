@@ -16141,6 +16141,7 @@ pub(crate) fn resolve_session_settings(
 
 fn backend_error_message(content: String) -> ChatEvent {
     ChatEvent::MessageAdded(ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: unix_now_ms(),
@@ -16194,6 +16195,9 @@ fn claude_steering_content(
     let mut sections = Vec::new();
     if config.resolved_spawn_config.access_mode == BackendAccessMode::ReadOnly {
         sections.push(READ_ONLY_ACCESS_MODE_INSTRUCTIONS.to_string());
+    }
+    if let Some(guidance) = config.resolved_spawn_config.reply_image_guidance() {
+        sections.push(guidance.to_owned());
     }
     if !config
         .resolved_spawn_config

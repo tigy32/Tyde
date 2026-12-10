@@ -344,6 +344,7 @@ impl TurnEmitter {
     ) {
         let mut state = self.lock();
         state.send_chat(ChatEvent::MessageAdded(protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin,
             message_id: None,
             timestamp: now_ms(),
@@ -919,6 +920,7 @@ impl TurnEmitterState {
             .or_else(|| response.model.map(|model| ModelInfo { model }));
 
         protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: Some(response.message_id),
             timestamp: now_ms(),
@@ -962,6 +964,7 @@ impl TurnEmitterState {
         message_id: ChatMessageId,
     ) -> protocol::ChatMessage {
         protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: Some(message_id),
             timestamp: now_ms(),
@@ -1403,6 +1406,7 @@ fn awaits_user_response(tool_type: &ToolRequestType) -> bool {
 
 fn simple_message(sender: protocol::MessageSender, content: &str) -> protocol::ChatMessage {
     protocol::ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: now_ms(),

@@ -4367,6 +4367,7 @@ mod wasm_tests {
                 AgentId(agent_id.to_owned()),
                 vec![ChatRowHandle::new(ChatMessageEntry {
                     message: ChatMessage {
+                        inline_images: Vec::new(),
                         origin: None,
                         message_id: None,
                         timestamp: 0,
@@ -5102,6 +5103,7 @@ mod wasm_tests {
                 protocol::AgentBootstrapEvent::ChatEvent(protocol::ChatEvent::StreamEnd(
                     protocol::StreamEndData {
                         message: protocol::ChatMessage {
+                            inline_images: Vec::new(),
                             origin: None,
                             message_id: None,
                             timestamp: 1,
@@ -5235,6 +5237,7 @@ mod wasm_tests {
         ));
         apply(protocol::ChatEvent::StreamEnd(protocol::StreamEndData {
             message: protocol::ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 1,
@@ -5499,6 +5502,7 @@ mod wasm_tests {
             "h",
             &id,
             protocol::ChatEvent::MessageAdded(protocol::ChatMessage {
+                inline_images: Vec::new(),
                 sender: protocol::MessageSender::User,
                 content: "Historical input is not live activity".into(),
                 origin: None,

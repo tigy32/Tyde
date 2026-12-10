@@ -5431,6 +5431,7 @@ fn apply_agent_error(state: &AppState, host_id: &str, payload: AgentErrorPayload
         agent_id,
         ChatMessageEntry {
             message: protocol::ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: crate::state::now_ms(),
@@ -9802,6 +9803,7 @@ mod wasm_tests {
             &agent_id,
             ChatEvent::StreamEnd(protocol::StreamEndData {
                 message: protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: None,
                     timestamp: 1,
@@ -9828,6 +9830,7 @@ mod wasm_tests {
             "host-1",
             &agent_id,
             ChatEvent::MessageAdded(protocol::ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 2,
@@ -9980,6 +9983,7 @@ mod wasm_tests {
         let tool_name = "mcp__tyde-agent-control__tyde_send_agent_message";
         let malformed_arguments = serde_json::json!({ "agent_id": "", "message": "" });
         let assistant = protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             timestamp: 1,
@@ -10000,6 +10004,7 @@ mod wasm_tests {
             images: None,
         };
         let error = protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             timestamp: 2,
@@ -10981,6 +10986,7 @@ mod wasm_tests {
             &agent_id,
             ChatEvent::StreamEnd(protocol::StreamEndData {
                 message: protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: Some(protocol::ChatMessageId("end-id".to_owned())),
                     timestamp: 1,
@@ -11029,6 +11035,7 @@ mod wasm_tests {
         let state = AppState::new();
         let agent_id = AgentId("desktop-empty-completion".to_owned());
         let assistant_message = |id: &str, content: &str| protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: Some(protocol::ChatMessageId(id.to_owned())),
             timestamp: 1,

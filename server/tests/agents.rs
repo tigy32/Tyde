@@ -17196,6 +17196,104 @@ async fn viewed_images_reach_remote_clients_and_survive_file_deletion() {
     )), "reconnecting must not depend on the temporary server file still existing");
 }
 
+#[tokio::test]
+async fn reply_markdown_embeds_workspace_image_bytes_in_live_and_reconnected_chat() {
+    use base64::Engine;
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const REPLY: &str = concat!(
+        "Before\n\n![Tech tree](tyde-image:tech%20tree.png)\n\nAfter\n\n",
+        "![Outside](tyde-image:%2e%2e/outside.png)\n\n",
+        "![Missing](tyde-image:missing.png)\n\n",
+        "```md\n![Example](tyde-image:code.png)\n```",
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let path = workspace.join("tech tree.png");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::write(directory.path().join("outside.png"), &bytes).unwrap();
+    std::fs::write(workspace.join("code.png"), &bytes).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        directory.path().join("outside.png"),
+        workspace.join("alias.png"),
+    )
+    .unwrap();
+    let reply = if cfg!(unix) {
+        format!("{REPLY}\n\n![Alias](tyde-image:alias.png)")
+    } else {
+        REPLY.to_owned()
+    };
+
+    let mut fixture = Fixture::new().await;
+    let project = create_project(
+        &mut fixture.client,
+        "image-embed",
+        vec![workspace.to_str().unwrap().to_owned()],
+    )
+    .await;
+    let _reservation = fixture
+        .reserve_next_mock_launch("image-embed", MockScript::one(MockTurn::text(&reply)))
+        .await;
+    let (agent, _) = fixture
+        .spawn_with(SpawnAgentPayload {
+            launch_context: protocol::AgentLaunchContext::Standard,
+            name: Some("image-embed".to_owned()),
+            custom_agent_id: None,
+            parent_agent_id: None,
+            project_id: Some(project.id.clone()),
+            params: SpawnAgentParams::New {
+                workspace_roots: project_roots(&project),
+                prompt: "Share the tech tree".to_owned(),
+                images: None,
+                backend_kind: BackendKind::Claude,
+                launch_profile_id: None,
+                cost_hint: None,
+                access_mode: Default::default(),
+                session_settings: None,
+            },
+        })
+        .await;
+    let live = expect_stream_end_on_stream(&mut fixture.client, &agent.stream, &reply).await;
+    assert_eq!(
+        live.message.content, reply,
+        "the wire preserves the Markdown"
+    );
+    let images = live.message.inline_images;
+    assert_eq!(images.len(), if cfg!(unix) { 4 } else { 3 });
+    assert_eq!(images[0].destination, "tyde-image:tech%20tree.png");
+    let image = images[0].result.as_ref().expect("inline image bytes");
+    assert_eq!(image.media_type, "image/png");
+    assert!(
+        image.data == PNG,
+        "the preview contains the original file bytes"
+    );
+    assert!(images[1..].iter().all(|image| image.result.is_err()));
+    #[cfg(unix)]
+    assert!(images[3].destination.ends_with("alias.png"));
+
+    std::fs::remove_file(path).unwrap();
+    let (mut late_client, bootstrap) = fixture.connect_with_bootstrap().await;
+    let replayed = bootstrapped_agent(&bootstrap, &agent.new_agent.agent_id);
+    let replay = expect_raw_agent_bootstrap_on_stream(
+        &mut late_client,
+        &replayed.instance_stream,
+        "inline reply image replay",
+    )
+    .await;
+    assert!(
+        replay.events.iter().any(|event| matches!(event,
+            AgentBootstrapEvent::ChatEvent(ChatEvent::StreamEnd(end))
+                if end.message.inline_images == images
+        )),
+        "the image snapshot survives source-file deletion and reconnect"
+    );
+}
+
 async fn config_agent_tool(url: &str, name: &str, arguments: Value) -> Value {
     post_json(
         url,

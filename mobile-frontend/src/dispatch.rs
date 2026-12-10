@@ -1817,6 +1817,7 @@ fn apply_agent_error(state: &AppState, agent_ref: &AgentRef, payload: &AgentErro
     }
     let entry = ChatMessageEntry {
         message: protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             // `unix_time_ms`, not `js_sys::Date::now`: this reducer is now
@@ -2202,6 +2203,7 @@ fn surface_load_agent_error(state: &AppState, host: &LocalHostId, payload: &Comm
     });
     let entry = ChatMessageEntry {
         message: protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             timestamp: js_sys::Date::now() as u64,
@@ -5064,6 +5066,7 @@ mod wasm_tests {
             created_at_ms: 1,
         };
         let chat_event = protocol::ChatEvent::MessageAdded(protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             timestamp: 2,
@@ -5371,6 +5374,7 @@ mod wasm_tests {
         let message_id = protocol::ChatMessageId("msg-meta-1".to_owned());
 
         let initial = protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: Some(message_id.clone()),
             timestamp: 1,
@@ -5529,6 +5533,7 @@ mod wasm_tests {
         );
 
         let chat_message = protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: Some(message_id.clone()),
             timestamp: 1,
@@ -5649,6 +5654,7 @@ mod wasm_tests {
             &agent_ref,
             ChatEvent::StreamEnd(protocol::StreamEndData {
                 message: protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: Some(protocol::ChatMessageId("end-id".to_owned())),
                     timestamp: 1,
@@ -5695,6 +5701,7 @@ mod wasm_tests {
             agent_id: AgentId("agent".to_owned()),
         };
         let assistant_message = |id: &str, content: &str| protocol::ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: Some(protocol::ChatMessageId(id.to_owned())),
             timestamp: 1,

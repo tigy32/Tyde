@@ -9719,6 +9719,7 @@ fn map_kiro_value_to_chat_event(value: &Value) -> Option<ChatEvent> {
 
     match kind {
         "Error" => Some(ChatEvent::MessageAdded(ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             timestamp: unix_now_ms(),
@@ -9773,6 +9774,7 @@ fn map_kiro_value_to_chat_event(value: &Value) -> Option<ChatEvent> {
                 .map(|s| s.to_string());
             Some(ChatEvent::StreamEnd(StreamEndData {
                 message: ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: msg
                         .get("message_id")

@@ -3174,6 +3174,9 @@ fn render_spawn_instructions(
     if include_read_only {
         sections.push(READ_ONLY_ACCESS_MODE_INSTRUCTIONS.to_string());
     }
+    if let Some(guidance) = config.reply_image_guidance() {
+        sections.push(guidance.to_owned());
+    }
     if !config.builtin_steering.trim().is_empty() {
         sections.push(config.builtin_steering.trim().to_string());
     }

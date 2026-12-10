@@ -151,6 +151,7 @@ impl MockEventSender {
                 && response.declarations.is_empty())
         {
             self.send_event(stream_end(ChatMessage {
+                inline_images: Vec::new(),
                 sender: MessageSender::Assistant {
                     agent: response.agent,
                 },
@@ -289,6 +290,7 @@ pub(super) fn mock_assistant_message(
     content: String,
 ) -> ChatMessage {
     ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id,
         timestamp: now_ms(),
@@ -309,6 +311,7 @@ pub(super) fn mock_assistant_message(
 
 pub(super) fn user_bubble(message: &str, origin: Option<protocol::MessageOrigin>) -> BackendEvent {
     message_added(ChatMessage {
+        inline_images: Vec::new(),
         origin,
         message_id: Some(ChatMessageId(Uuid::new_v4().to_string())),
         timestamp: now_ms(),
@@ -333,6 +336,7 @@ pub(super) fn warning_card(message: &str) -> BackendEvent {
 
 fn card(sender: MessageSender, message: &str) -> BackendEvent {
     message_added(ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: now_ms(),
@@ -392,6 +396,7 @@ pub(super) fn compact_turn_frames(
             CompactionMethod::NativeTextCommand,
         ),
         stream_end(ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: Some(message_id),
             timestamp: now_ms(),
@@ -988,6 +993,7 @@ pub(super) fn cancel_live_native_children(active_subagents: &[SubAgentHandle]) {
     for child in active_subagents {
         let _ = child.event_tx.send(ChatEvent::StreamEnd(StreamEndData {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: Some(ChatMessageId(live_native_child_message_id(child))),
                 timestamp: now_ms(),
@@ -1058,6 +1064,7 @@ fn emit_native_child_turn_with_usage(
     }));
     let _ = event_tx.send(ChatEvent::StreamEnd(StreamEndData {
         message: ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: message_id.map(ChatMessageId),
             timestamp: now_ms(),

@@ -1906,6 +1906,7 @@ async fn send(
 }
 fn provider_error() -> MockTurn {
     MockTurn::chat_events(vec![ChatEvent::MessageAdded(ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: 0,

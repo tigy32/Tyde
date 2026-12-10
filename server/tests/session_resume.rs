@@ -4691,6 +4691,7 @@ async fn resume_serves_history_written_before_a_torn_transcript_record() {
             record["provider_identity"] = serde_json::Value::Null;
             record["event"] =
                 serde_json::to_value(ChatEvent::MessageAdded(protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: origin.clone(),
                     message_id: Some(protocol::ChatMessageId(uuid::Uuid::new_v4().to_string())),
                     timestamp: 1,

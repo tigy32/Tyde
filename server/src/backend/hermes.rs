@@ -3645,6 +3645,7 @@ impl HermesSessionActor {
         }));
         self.emit(ChatEvent::StreamEnd(StreamEndData {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: unix_now_ms(),
@@ -4421,6 +4422,7 @@ impl HermesSessionActor {
                     ))));
                 } else {
                     child_events.push(ChatEvent::MessageAdded(ChatMessage {
+                        inline_images: Vec::new(),
                         origin: None,
                         message_id: None,
                         timestamp: unix_now_ms(),
@@ -7147,6 +7149,7 @@ impl HermesEventMapper {
             self.closed_response = Some(HermesClosedResponse::AwaitingUserResponse);
             events.push(ChatEvent::StreamEnd(StreamEndData {
                 message: ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: Some(protocol::ChatMessageId(message_id)),
                     timestamp: unix_now_ms(),
@@ -7347,6 +7350,7 @@ impl HermesEventMapper {
 
         vec![ChatEvent::StreamEnd(StreamEndData {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id,
                 timestamp: unix_now_ms(),
@@ -8742,6 +8746,7 @@ fn hermes_history_to_chat_events(value: &Value) -> Result<Vec<ChatEvent>, String
             continue;
         }
         events.push(ChatEvent::MessageAdded(ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             timestamp: unix_now_ms(),
@@ -9911,6 +9916,7 @@ fn user_message(
     origin: Option<protocol::MessageOrigin>,
 ) -> ChatMessage {
     ChatMessage {
+        inline_images: Vec::new(),
         origin,
         message_id: None,
         timestamp: unix_now_ms(),
@@ -9927,6 +9933,7 @@ fn user_message(
 
 fn system_message(content: impl Into<String>) -> ChatMessage {
     ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: unix_now_ms(),
@@ -9943,6 +9950,7 @@ fn system_message(content: impl Into<String>) -> ChatMessage {
 
 fn warning_message(content: impl Into<String>) -> ChatMessage {
     ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: unix_now_ms(),
@@ -9959,6 +9967,7 @@ fn warning_message(content: impl Into<String>) -> ChatMessage {
 
 fn error_message(content: impl Into<String>) -> ChatMessage {
     ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: unix_now_ms(),

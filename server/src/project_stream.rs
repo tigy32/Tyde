@@ -4606,7 +4606,7 @@ fn project_path_from_absolute(project: &Project, absolute_path: &str) -> Option<
     None
 }
 
-fn percent_decode_path(value: &str) -> Option<String> {
+pub(crate) fn percent_decode_path(value: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(value.len());
     let mut chars = value.as_bytes().iter().copied();
     while let Some(byte) = chars.next() {

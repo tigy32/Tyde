@@ -858,6 +858,7 @@ mod wasm_tests {
         let host = "host";
         let user_message = || {
             ChatEvent::MessageAdded(ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 0,

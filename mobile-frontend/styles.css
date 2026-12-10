@@ -1644,6 +1644,12 @@ input, textarea, select {
     overflow-wrap: break-word;
 }
 
+.message-content img[src^="data:image/"] {
+    max-width: 100%;
+    height: auto;
+    vertical-align: middle;
+}
+
 :is(.message-content, .tool-md) p {
     margin-bottom: var(--space-2);
 }

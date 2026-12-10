@@ -81,7 +81,7 @@ const SESSION_HISTORY_PAGE_LIMIT: u32 = 50;
 
 #[derive(Clone)]
 enum MobileTimelineRow {
-    Message(ChatMessageEntry),
+    Message(Box<ChatMessageEntry>),
     ContextCompaction(protocol::ContextCompactionTimelineEvent),
     RestartRecovery(protocol::RestartRecoveryPhase),
     AgentHandoff(protocol::AgentHandoff),
@@ -115,7 +115,7 @@ fn merge_timeline_rows(
                 .map(|marker| MobileTimelineRow::ContextCompaction(marker.event.clone())),
         );
         if let Some(message) = messages.get(message_index) {
-            rows.push(MobileTimelineRow::Message(message.clone()));
+            rows.push(MobileTimelineRow::Message(Box::new(message.clone())));
         }
     }
     rows
@@ -1265,7 +1265,7 @@ fn ConversationContent(owner: Signal<Option<ActiveAgentRef>>) -> impl IntoView {
                                     MobileTimelineRow::Message(entry) => {
                                         let owner_agent_ref = key.clone();
                                         view! {
-                                            <ChatMessageView owner_agent_ref=owner_agent_ref entry=entry />
+                                            <ChatMessageView owner_agent_ref=owner_agent_ref entry=*entry />
                                         }.into_any()
                                     }
                                     MobileTimelineRow::AgentHandoff(handoff) => view! { <AgentHandoffView owner_agent_ref=key.clone() handoff=handoff /> }.into_any(),
@@ -1586,6 +1586,7 @@ mod wasm_tests {
     fn make_message(sender: MessageSender, content: &str) -> ChatMessageEntry {
         ChatMessageEntry {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 0,
@@ -2629,6 +2630,7 @@ mod wasm_tests {
             )],
             vec![
                 protocol::ChatEvent::MessageAdded(protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: None,
                     timestamp: 0,

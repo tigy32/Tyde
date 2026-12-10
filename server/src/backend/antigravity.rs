@@ -1576,6 +1576,7 @@ pub(crate) async fn antigravity_wait_native_child_events(
         NativeAgyChildCompletion::Completed(events) => events,
         NativeAgyChildCompletion::Failed { mut events, reason } => {
             events.push(ChatEvent::MessageAdded(protocol::ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: crate::agent::now_ms(),
@@ -1750,6 +1751,7 @@ fn antigravity_native_child_history(
                     }));
                 }
                 let message = ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: Some(ChatMessageId(response.message_id)),
                     timestamp: metadata

@@ -40,6 +40,7 @@ indexmap = "2"
 regex = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 prost = "0.14"
+pulldown-cmark = { version = "0.12", default-features = false }
 same-file = "1"
 p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 portable-pty = "0.8"

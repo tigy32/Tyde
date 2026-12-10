@@ -36,6 +36,11 @@ Give independent tasks their own conversations. Keep agents working across
 projects, find the ones that need your attention, and return to earlier work
 through session history.
 
+To show a screenshot in a reply, ask the agent to write
+`![Description](tyde-image:path/to/image.png)` using a path relative to its
+primary workspace. Tyde sends the image with the reply on desktop and mobile.
+A reply can embed up to four distinct PNG, JPEG, GIF, or WebP images totaling 4 MiB.
+
 ## Close your laptop. Keep work running.
 
 Connect to your home server, work server, or both. Agents run on the selected

@@ -112,23 +112,27 @@ fn plain_tokens<'a>(text: CowStr<'a>, tokens: &[InlineToken]) -> CowStr<'a> {
 /// events, never on the rendered HTML, so a placeholder inside an attribute,
 /// code, or another link can only ever become escaped plain text.
 pub fn render_markdown_with_tokens(input: &str, tokens: &[InlineToken]) -> String {
-    render_markdown_with_images(input, tokens, MarkdownImages::Render)
+    render_markdown_with_images(input, tokens, MarkdownImages::Render(None))
 }
 
 pub fn render_markdown_without_images(input: &str) -> String {
     render_markdown_with_images(input, &[], MarkdownImages::TextOnly)
 }
 
+pub fn render_chat_markdown(input: &str, images: &[protocol::InlineChatImage]) -> String {
+    render_markdown_with_images(input, &[], MarkdownImages::Render(Some(images)))
+}
+
 #[derive(Clone, Copy)]
-enum MarkdownImages {
-    Render,
+enum MarkdownImages<'a> {
+    Render(Option<&'a [protocol::InlineChatImage]>),
     TextOnly,
 }
 
 fn render_markdown_with_images(
     input: &str,
     tokens: &[InlineToken],
-    images: MarkdownImages,
+    images: MarkdownImages<'_>,
 ) -> String {
     let _diagnostic = crate::perf::UiSpan::new(
         crate::perf::UiOperation::Markdown,
@@ -149,12 +153,16 @@ fn render_markdown_with_images(
 
     let parser = Parser::new_ext(&source, math_options);
 
+    let inline_images = match images {
+        MarkdownImages::Render(inline_images) => inline_images,
+        MarkdownImages::TextOnly => None,
+    };
     let mut in_code: Option<(String, String)> = None;
     // Stacks tracking whether the enclosing link / image was suppressed (unsafe
     // URL), so the matching `End` is dropped too. CommonMark allows an image
     // inside a link, so these must be depth stacks, not single flags.
     let mut link_suppressed: Vec<bool> = Vec::new();
-    let mut image_suppressed: Vec<bool> = Vec::new();
+    let mut image_rendering: Vec<Result<(), Option<String>>> = Vec::new();
     let events = parser.filter_map(|ev| match ev {
         Event::Start(Tag::CodeBlock(kind)) => {
             let lang = match kind {
@@ -213,28 +221,34 @@ fn render_markdown_with_images(
         }) => {
             let dest_url = plain_tokens(dest_url, tokens);
             let title = plain_tokens(title, tokens);
-            if matches!(images, MarkdownImages::Render) && is_safe_url(&dest_url) {
-                image_suppressed.push(false);
-                Some(Event::Start(Tag::Image {
-                    link_type,
-                    dest_url,
-                    title,
-                    id,
-                }))
+            let source = if dest_url.starts_with(protocol::INLINE_CHAT_IMAGE_SCHEME) {
+                protocol::InlineChatImage::resolve_source(inline_images, &dest_url)
+                    .map(CowStr::from)
+            } else if matches!(images, MarkdownImages::Render(_)) && is_safe_url(&dest_url) {
+                Ok(dest_url)
             } else {
-                // Drop the <img>; its alt text (inner events) renders as plain
-                // text once the Image wrapper is gone.
-                image_suppressed.push(true);
-                None
+                Err(None)
+            };
+            match source {
+                Ok(dest_url) => {
+                    image_rendering.push(Ok(()));
+                    Some(Event::Start(Tag::Image {
+                        link_type,
+                        dest_url,
+                        title,
+                        id,
+                    }))
+                }
+                Err(error) => {
+                    image_rendering.push(Err(error));
+                    None
+                }
             }
         }
-        Event::End(TagEnd::Image) => {
-            if image_suppressed.pop().unwrap_or(false) {
-                None
-            } else {
-                Some(Event::End(TagEnd::Image))
-            }
-        }
+        Event::End(TagEnd::Image) => match image_rendering.pop()? {
+            Ok(()) => Some(Event::End(TagEnd::Image)),
+            Err(error) => error.map(|error| Event::Text(error.into())),
+        },
         // MathML is laid out natively by every engine Tyde ships on (WKWebView
         // on desktop and mobile, Chromium under test), so a formula costs no
         // client-side pass and no math font — unlike a JS typesetter.

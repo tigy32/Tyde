@@ -8,7 +8,6 @@ use crate::appearance::ChatAppearance;
 use crate::components::image_lightbox::ImageLightbox;
 use crate::components::ink_transcript::InkRowLayout;
 use crate::components::tool_card::ToolCardListView;
-use crate::markdown::render_markdown;
 use crate::state::{ActiveAgentRef, AppState, ChatMessageEntry, ToolRequestEntry};
 
 /// Render a single chat row from its row-local signal.
@@ -506,8 +505,10 @@ pub fn ChatMessageView(
                                     .replace('<', "&lt;")
                                     .replace('>', "&gt;");
                                 format!("<span class=\"user-text\">{escaped}</span>")
+                            } else if matches!(entry.message.sender, MessageSender::Assistant { .. }) {
+                                crate::markdown::render_chat_markdown(&text, &entry.message.inline_images)
                             } else {
-                                render_markdown(&text)
+                                crate::markdown::render_markdown(&text)
                             };
                             if html.is_empty() {
                                 continue;
@@ -1064,7 +1065,7 @@ mod wasm_tests {
         let MessageSegment::Content(first) = &segments[0] else {
             panic!("expected content first");
         };
-        let html = render_markdown(first);
+        let html = crate::markdown::render_markdown(first);
         assert!(
             !html.contains("<a "),
             "a definition from another provider response must not resolve the \
@@ -1170,6 +1171,7 @@ mod wasm_tests {
     fn assistant_msg(token_usage: Option<MessageTokenUsage>) -> ChatMessageEntry {
         ChatMessageEntry {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 0,
@@ -1191,6 +1193,7 @@ mod wasm_tests {
     fn user_msg(text: &str) -> ChatMessageEntry {
         ChatMessageEntry {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 0,
@@ -1735,6 +1738,7 @@ mod wasm_tests {
         let copy = "Supervisor could not verify whether this task was complete after 2 attempts and has stopped retrying. Send a follow-up message if you want the agent to continue.";
         let container = mount_message(ChatMessageEntry {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 0,
@@ -1828,6 +1832,64 @@ mod wasm_tests {
                 .as_deref(),
             Some("Open image full size"),
             "the image keeps its accessible name in the legacy slot"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn assistant_embeds_render_between_paragraphs_without_loading_a_host_path() {
+        let mut entry = assistant_msg(None);
+        entry.message.content = concat!(
+            "Before\n\n",
+            "![Tech tree](tyde-image:tree.png)\n\n",
+            "After\n\n",
+            "![Missing screenshot](tyde-image:missing.png)\n\n",
+            "![Raw data](data:image/png;base64,AA)"
+        )
+        .to_owned();
+        entry.message.inline_images = vec![
+            protocol::InlineChatImage {
+                destination: "tyde-image:tree.png".to_owned(),
+                result: Ok(protocol::ImageData {
+                    media_type: "image/png".to_owned(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".to_owned(),
+                }),
+            },
+            protocol::InlineChatImage {
+                destination: "tyde-image:missing.png".to_owned(),
+                result: Err("File not found".to_owned()),
+            },
+        ];
+        let container = mount_message(entry);
+        next_tick().await;
+
+        assert_eq!(container.query_selector_all("img").unwrap().length(), 1);
+        let image = container
+            .query_selector("img[alt='Tech tree']")
+            .unwrap()
+            .unwrap();
+        decoded(&image).await;
+        let paragraph = image.parent_element().unwrap();
+        assert_eq!(
+            paragraph
+                .previous_element_sibling()
+                .unwrap()
+                .text_content()
+                .as_deref(),
+            Some("Before"),
+        );
+        assert_eq!(
+            paragraph
+                .next_element_sibling()
+                .unwrap()
+                .text_content()
+                .as_deref(),
+            Some("After"),
+        );
+        assert!(
+            container
+                .text_content()
+                .unwrap()
+                .contains("Missing screenshot (Image unavailable: File not found)")
         );
     }
 
@@ -2273,6 +2335,7 @@ mod wasm_tests {
             let state = AppState::new();
             let entry = ChatMessageEntry {
                 message: ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: Some(message_id_mount.clone()),
                     timestamp: 0,

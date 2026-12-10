@@ -22942,6 +22942,7 @@ pub(crate) fn resolve_session_settings(
 
 fn backend_error_message(content: String) -> ChatEvent {
     ChatEvent::MessageAdded(ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: unix_now_ms(),
@@ -22966,6 +22967,7 @@ fn emit_codex_resume_startup_error(
 
 fn backend_warning_message(content: String) -> ChatMessage {
     ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: unix_now_ms(),

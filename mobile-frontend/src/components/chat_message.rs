@@ -204,7 +204,14 @@ pub fn ChatMessageView(owner_agent_ref: AgentRef, entry: ChatMessageEntry) -> im
         protocol::MessageSender::Assistant { .. } => "Assistant message".to_owned(),
         _ => format!("Message from {sender_name}"),
     });
-    let content = entry.message.content.clone();
+    let content = if matches!(
+        entry.message.sender,
+        protocol::MessageSender::Assistant { .. }
+    ) {
+        crate::markdown::render_chat_markdown(&entry.message.content, &entry.message.inline_images)
+    } else {
+        crate::markdown::render_markdown(&entry.message.content)
+    };
     let images = entry.message.images.clone().unwrap_or_default();
     let has_reasoning = entry
         .message
@@ -253,7 +260,7 @@ pub fn ChatMessageView(owner_agent_ref: AgentRef, entry: ChatMessageEntry) -> im
                 </details>
             </Show>
 
-            <div class="message-content" data-mobile-test="chat-message-content" inner_html=crate::markdown::render_markdown(&content)></div>
+            <div class="message-content" data-mobile-test="chat-message-content" inner_html=content></div>
 
             {(!images.is_empty()).then(|| render_message_images(images))}
 
@@ -407,6 +414,7 @@ mod wasm_tests {
     fn assistant_entry(token_usage: Option<MessageTokenUsage>) -> ChatMessageEntry {
         ChatMessageEntry {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 0,
@@ -474,6 +482,49 @@ mod wasm_tests {
             let label = container.query_selector(".sender-name").unwrap().unwrap();
             assert_eq!(label.text_content().unwrap(), sender);
         }
+    }
+
+    #[wasm_bindgen_test]
+    async fn assistant_reply_displays_inline_image_and_explains_unavailable_image() {
+        let mut entry = assistant_entry(None);
+        entry.message.content = concat!(
+            "![Tech tree](tyde-image:tree.png)\n\n",
+            "![Missing screenshot](tyde-image:missing.png)"
+        )
+        .to_owned();
+        entry.message.inline_images = vec![
+            protocol::InlineChatImage {
+                destination: "tyde-image:tree.png".to_owned(),
+                result: Ok(protocol::ImageData {
+                    media_type: "image/png".to_owned(),
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".to_owned(),
+                }),
+            },
+            protocol::InlineChatImage {
+                destination: "tyde-image:missing.png".to_owned(),
+                result: Err("File not found".to_owned()),
+            },
+        ];
+        let container = mount(entry);
+        next_tick().await;
+
+        let image: web_sys::HtmlImageElement = container
+            .query_selector("img[alt='Tech tree']")
+            .unwrap()
+            .expect("the screenshot renders within the reply")
+            .dyn_into()
+            .unwrap();
+        wasm_bindgen_futures::JsFuture::from(image.decode())
+            .await
+            .unwrap();
+        assert_eq!(image.natural_width(), 1);
+        assert_eq!(container.query_selector_all("img").unwrap().length(), 1);
+        assert!(
+            container
+                .text_content()
+                .unwrap()
+                .contains("Missing screenshot (Image unavailable: File not found)")
+        );
     }
 
     #[wasm_bindgen_test]

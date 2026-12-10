@@ -10,6 +10,7 @@ const MOCK_OUTPUT_TOKENS: i64 = 340;
 async fn responses_and_turns_are_recorded_per_backend_and_settings() {
     let mut fixture = Fixture::new().await;
     let unstreamed = ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: 0,

@@ -450,6 +450,7 @@ fn fixture_messages() -> Vec<ChatMessageEntry> {
     vec![
         ChatMessageEntry {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: Some(ChatMessageId("fixture-user".to_owned())),
                 timestamp: 1_721_000_000_000,
@@ -466,6 +467,7 @@ fn fixture_messages() -> Vec<ChatMessageEntry> {
         },
         ChatMessageEntry {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: Some(ChatMessageId("fixture-assistant".to_owned())),
                 timestamp: 1_721_000_003_000,

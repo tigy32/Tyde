@@ -116,6 +116,13 @@ impl ResolvedSpawnConfig {
         matches!(self.policy, SpawnConfigPolicy::User)
     }
 
+    pub(crate) fn reply_image_guidance(&self) -> Option<&'static str> {
+        matches!(self.policy, SpawnConfigPolicy::User | SpawnConfigPolicy::Swarm).then_some(concat!(
+            "To show an image in a Tyde reply, write `![Description](tyde-image:path/to/image.png)` ",
+            "with a path relative to your primary workspace. Tyde sends the image in the reply; no scp needed."
+        ))
+    }
+
     pub(crate) fn assert_session_policy(&self, startup_failed: bool) {
         assert!(
             matches!(

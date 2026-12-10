@@ -9612,6 +9612,8 @@ pub enum MessageSender {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_images: Vec<InlineChatImage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<MessageOrigin>,
     /// Tyde-owned presentation identity. Provider response ids and tool-call
@@ -9824,6 +9826,40 @@ pub struct ContextBreakdown {
 pub struct ImageData {
     pub media_type: String,
     pub data: String,
+}
+
+pub const INLINE_CHAT_IMAGE_SCHEME: &str = "tyde-image:";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineChatImage {
+    pub destination: String,
+    pub result: Result<ImageData, String>,
+}
+
+impl InlineChatImage {
+    pub fn resolve_source(
+        images: Option<&[Self]>,
+        destination: &str,
+    ) -> Result<String, Option<String>> {
+        let images = images.ok_or(None)?;
+        images
+            .iter()
+            .find(|image| image.destination == destination)
+            .ok_or_else(|| Some(" (Image not embedded)".to_owned()))?
+            .data_url()
+            .map_err(|error| Some(format!(" (Image unavailable: {error})")))
+    }
+
+    fn data_url(&self) -> Result<String, &str> {
+        let image = self.result.as_ref().map_err(String::as_str)?;
+        if !matches!(
+            image.media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            return Err("Unsupported image format");
+        }
+        Ok(format!("data:{};base64,{}", image.media_type, image.data))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

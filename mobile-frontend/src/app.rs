@@ -2950,6 +2950,7 @@ mod wasm_tests {
                 for index in 0..12 {
                     state.push_chat_message_entry(&owner, crate::state::ChatMessageEntry {
                         message: protocol::ChatMessage {
+                            inline_images: Vec::new(),
                             origin: None, message_id: None, timestamp: index,
                             sender: protocol::MessageSender::User,
                             content: format!("Live parent destination {id} row {index}\nA second line\nA third line"),
@@ -3809,6 +3810,7 @@ mod wasm_tests {
             for index in 0..30 {
                 state.push_chat_message_entry(&agent_ref, crate::state::ChatMessageEntry {
                     message: protocol::ChatMessage {
+                        inline_images: Vec::new(),
                         origin: None, message_id: None, timestamp: index,
                         sender: protocol::MessageSender::User,
                         content: format!("Retained transcript row {index}\nA second line\nA third line"),
@@ -5593,6 +5595,7 @@ mod wasm_tests {
             &agent_ref,
             crate::state::ChatMessageEntry {
                 message: protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: None,
                     timestamp: 0,

@@ -17461,6 +17461,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
         if !request.description.trim().is_empty() {
             event_tx
                 .send(ChatEvent::MessageAdded(ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: None,
                     timestamp: crate::agent::now_ms(),

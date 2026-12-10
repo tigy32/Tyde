@@ -50,6 +50,7 @@ use crate::sub_agent::HostSubAgentSpawnTx;
 use tyde_process_env::launch::ExecutionScope;
 
 pub(crate) mod customization;
+mod inline_images;
 pub(crate) mod registry;
 pub(crate) mod supervisor;
 mod timing;
@@ -8406,6 +8407,7 @@ pub(crate) fn spawn_agent_actor(
                     let mut real_idle_transition = false;
                     let mut withhold_idle = backend_restart_in_flight
                         && matches!(event, ChatEvent::TypingStatusChanged(false));
+                    inline_images::snapshot(&mut event, &current_start.workspace_roots).await;
                     snapshot_viewed_image(
                         &mut event,
                         &open_tool_requests,
@@ -9429,6 +9431,7 @@ pub(crate) fn spawn_agent_actor(
                                             &mut subscribers,
                                             &mut replay_state,
                                             &ChatEvent::MessageAdded(ChatMessage {
+                                                inline_images: Vec::new(),
                                                 origin: payload.origin,
                                                 message_id: None,
                                                 timestamp: now_ms(),
@@ -10241,6 +10244,7 @@ pub(crate) fn spawn_agent_actor(
                                                     &mut subscribers,
                                                     &mut replay_state,
                                                     &ChatEvent::MessageAdded(ChatMessage {
+                                                        inline_images: Vec::new(),
                                                         origin: None,
                                                         message_id: None,
                                                         timestamp: now_ms(),
@@ -13227,6 +13231,7 @@ pub(crate) fn spawn_relay_agent_actor(
                     {
                         message.origin = Some(input_origin.clone());
                     }
+                    inline_images::snapshot(&mut event, &current_start.workspace_roots).await;
                     snapshot_viewed_image(
                         &mut event,
                         &open_tool_requests,
@@ -13888,6 +13893,7 @@ fn stall_timeout_label(seconds: u32) -> String {
 
 fn usage_limit_notice(content: String) -> ChatEvent {
     ChatEvent::MessageAdded(ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: now_ms(),
@@ -13988,6 +13994,7 @@ impl UsageLimitPause {
 
 fn supervisor_stall_interrupt_notice_event(stall_timeout_seconds: u32) -> ChatEvent {
     ChatEvent::MessageAdded(ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: now_ms(),
@@ -14013,6 +14020,7 @@ fn supervisor_failure_warning_event(attempts_started: u8) -> ChatEvent {
         "attempts"
     };
     ChatEvent::MessageAdded(ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: now_ms(),
@@ -14580,6 +14588,7 @@ fn stale_tool_response_rejected_event() -> ChatEvent {
 
 fn tool_response_rejected_event(message: &str) -> ChatEvent {
     ChatEvent::MessageAdded(ChatMessage {
+        inline_images: Vec::new(),
         origin: None,
         message_id: None,
         timestamp: now_ms(),

@@ -24,6 +24,17 @@
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 
 pub fn render_markdown(input: &str) -> String {
+    render_markdown_internal(input, None)
+}
+
+pub fn render_chat_markdown(input: &str, images: &[protocol::InlineChatImage]) -> String {
+    render_markdown_internal(input, Some(images))
+}
+
+fn render_markdown_internal(
+    input: &str,
+    inline_images: Option<&[protocol::InlineChatImage]>,
+) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
@@ -34,7 +45,7 @@ pub fn render_markdown(input: &str) -> String {
     // URL), so the matching `End` is dropped too. CommonMark allows an image
     // inside a link, so these must be depth stacks, not single flags.
     let mut link_suppressed: Vec<bool> = Vec::new();
-    let mut image_suppressed: Vec<bool> = Vec::new();
+    let mut image_rendering: Vec<Result<(), Option<String>>> = Vec::new();
 
     let events = parser.filter_map(|event| match event {
         Event::Start(Tag::Link {
@@ -71,28 +82,34 @@ pub fn render_markdown(input: &str) -> String {
             title,
             id,
         }) => {
-            if is_safe_url(&dest_url) {
-                image_suppressed.push(false);
-                Some(Event::Start(Tag::Image {
-                    link_type,
-                    dest_url,
-                    title,
-                    id,
-                }))
+            let source = if dest_url.starts_with(protocol::INLINE_CHAT_IMAGE_SCHEME) {
+                protocol::InlineChatImage::resolve_source(inline_images, &dest_url)
+                    .map(CowStr::from)
+            } else if is_safe_url(&dest_url) {
+                Ok(dest_url)
             } else {
-                // Drop the <img>; its alt text (inner events) renders as plain
-                // text once the Image wrapper is gone.
-                image_suppressed.push(true);
-                None
+                Err(None)
+            };
+            match source {
+                Ok(dest_url) => {
+                    image_rendering.push(Ok(()));
+                    Some(Event::Start(Tag::Image {
+                        link_type,
+                        dest_url,
+                        title,
+                        id,
+                    }))
+                }
+                Err(error) => {
+                    image_rendering.push(Err(error));
+                    None
+                }
             }
         }
-        Event::End(TagEnd::Image) => {
-            if image_suppressed.pop().unwrap_or(false) {
-                None
-            } else {
-                Some(Event::End(TagEnd::Image))
-            }
-        }
+        Event::End(TagEnd::Image) => match image_rendering.pop()? {
+            Ok(()) => Some(Event::End(TagEnd::Image)),
+            Err(error) => error.map(|error| Event::Text(error.into())),
+        },
         Event::Html(s) | Event::InlineHtml(s) => Some(Event::Html(CowStr::Boxed(
             escape_raw_html_text(&s).into_boxed_str(),
         ))),

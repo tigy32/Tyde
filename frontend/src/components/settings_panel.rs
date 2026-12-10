@@ -10792,6 +10792,7 @@ mod wasm_tests {
             crate::dispatch::apply_chat_event(&state, &active.host_id, &active.agent_id, event)
         };
         emit(ChatEvent::MessageAdded(ChatMessage {
+            inline_images: Vec::new(),
             origin: None,
             message_id: None,
             timestamp: 0,
@@ -11548,6 +11549,7 @@ mod wasm_tests {
         first_change_group.click();
         emit(ChatEvent::StreamEnd(protocol::StreamEndData {
             message: ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 0,

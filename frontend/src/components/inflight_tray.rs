@@ -3284,6 +3284,7 @@ mod wasm_tests {
             state,
             ChatEvent::StreamEnd(protocol::StreamEndData {
                 message: protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: None,
                     timestamp: 1,
@@ -3371,6 +3372,7 @@ mod wasm_tests {
             &state,
             ChatEvent::StreamEnd(protocol::StreamEndData {
                 message: protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: None,
                     timestamp: 1,
@@ -3531,6 +3533,7 @@ mod wasm_tests {
             vec![
                 ChatEvent::StreamEnd(protocol::StreamEndData {
                     message: protocol::ChatMessage {
+                        inline_images: Vec::new(),
                         origin: None,
                         message_id: None,
                         timestamp: 1,
@@ -5118,6 +5121,7 @@ mod wasm_tests {
             "host-1",
             &parent_id,
             ChatEvent::MessageAdded(protocol::ChatMessage {
+                inline_images: Vec::new(),
                 origin: None,
                 message_id: None,
                 timestamp: 1,
@@ -5155,6 +5159,7 @@ mod wasm_tests {
                 "host-1",
                 &parent_id,
                 ChatEvent::MessageAdded(protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: None,
                     timestamp: 10 + idx,
@@ -5664,6 +5669,7 @@ mod wasm_tests {
             &state,
             vec![
                 ChatEvent::MessageAdded(protocol::ChatMessage {
+                    inline_images: Vec::new(),
                     origin: None,
                     message_id: None,
                     timestamp: 0,
