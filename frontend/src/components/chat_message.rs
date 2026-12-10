@@ -8,6 +8,7 @@ use crate::appearance::ChatAppearance;
 use crate::components::image_lightbox::ImageLightbox;
 use crate::components::ink_transcript::InkRowLayout;
 use crate::components::tool_card::ToolCardListView;
+use crate::image_source::image_source;
 use crate::state::{ActiveAgentRef, AppState, ChatMessageEntry, ToolRequestEntry};
 
 /// Render a single chat row from its row-local signal.
@@ -167,27 +168,35 @@ pub(crate) fn interleave_message(
 
 /// Attached images, rendered in the slot [`interleave_message`] chose for them.
 pub(crate) fn render_message_images(images: Vec<protocol::ImageData>) -> impl IntoView {
-    let sources: Arc<[String]> = images
-        .iter()
-        .map(|img| format!("data:{};base64,{}", img.media_type, img.data))
-        .collect();
     let current = RwSignal::new(None::<usize>);
     let is_open = Memo::new(move |_| current.get().is_some());
-    let lightbox_sources = sources.clone();
+    let mut sources = Vec::new();
+    let thumbnails = images
+        .into_iter()
+        .map(|image| {
+            let src = match image_source(&image.data, &image.media_type) {
+                Ok(src) => src,
+                Err(error) => return view! { <span role="alert">{error}</span> }.into_any(),
+            };
+            let index = sources.len();
+            sources.push(src.clone());
+            view! {
+                <button
+                    type="button"
+                    class="chat-card-image-button"
+                    aria-label="Open image full size"
+                    on:click=move |_| current.set(Some(index))
+                >
+                    <img class="chat-card-image" src=src alt="Chat image" loading="lazy" />
+                </button>
+            }
+            .into_any()
+        })
+        .collect_view();
+    let lightbox_sources: Arc<[String]> = sources.into();
     view! {
         <div class="chat-card-images">
-            {sources.iter().cloned().enumerate().map(|(index, src)| {
-                view! {
-                    <button
-                        type="button"
-                        class="chat-card-image-button"
-                        aria-label="Open image full size"
-                        on:click=move |_| current.set(Some(index))
-                    >
-                        <img class="chat-card-image" src=src alt="Chat image" loading="lazy" />
-                    </button>
-                }
-            }).collect::<Vec<_>>()}
+            {thumbnails}
             <Show when=move || is_open.get()>
                 <ImageLightbox sources=lightbox_sources.clone() current=current />
             </Show>
@@ -1799,9 +1808,10 @@ mod wasm_tests {
         let mut entry = assistant_msg(None);
         entry.message.content = "some text".to_owned();
         entry.message.tool_calls = vec![tool_call("t1", None)];
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='2' height='1'><rect width='2' height='1' fill='red'/></svg>";
         entry.message.images = Some(vec![protocol::ImageData {
-            media_type: "image/png".to_owned(),
-            data: "iVBORw0KGgo=".to_owned(),
+            media_type: "image/svg+xml".to_owned(),
+            data: web_sys::window().unwrap().btoa(svg).unwrap(),
         }]);
         entry.tool_requests = vec![tool_entry("t1")];
         let container = mount_message(entry);
@@ -1832,6 +1842,50 @@ mod wasm_tests {
                 .as_deref(),
             Some("Open image full size"),
             "the image keeps its accessible name in the legacy slot"
+        );
+
+        let thumbnail = container
+            .query_selector("img[alt='Chat image']")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<web_sys::HtmlImageElement>()
+            .unwrap();
+        let src = thumbnail.src();
+        assert!(
+            src.starts_with("blob:"),
+            "WebKit hit-testing must not see the attachment bytes in the URL"
+        );
+        wasm_bindgen_futures::JsFuture::from(thumbnail.decode())
+            .await
+            .expect("attachment renders");
+        thumbnail
+            .parent_element()
+            .unwrap()
+            .dyn_into::<HtmlElement>()
+            .unwrap()
+            .click();
+        next_tick().await;
+        let window = web_sys::window().unwrap();
+        let full_size = window
+            .document()
+            .unwrap()
+            .query_selector("[aria-label='Image viewer'] img")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<web_sys::HtmlImageElement>()
+            .unwrap();
+        assert_eq!(full_size.src(), src);
+        wasm_bindgen_futures::JsFuture::from(full_size.decode())
+            .await
+            .expect("the same URL opens full size");
+        assert_eq!(full_size.natural_width(), 2);
+
+        drop(container);
+        assert!(
+            wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(&src))
+                .await
+                .is_err(),
+            "leaving a chat must release its browser-owned image bytes"
         );
     }
 

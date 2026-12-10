@@ -7,6 +7,7 @@ mod components;
 mod devtools;
 mod dispatch;
 mod highlight_worker;
+mod image_source;
 mod line_source;
 mod markdown;
 mod notices;

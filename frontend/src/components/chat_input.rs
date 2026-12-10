@@ -1941,10 +1941,14 @@ pub fn ChatInput(
                             .into_iter()
                             .enumerate()
                             .map(|(index, image)| {
-                                let src = format!("data:{};base64,{}", image.media_type, image.data);
+                                let thumbnail = match crate::image_source::image_source(&image.data, &image.media_type) {
+                                    Ok(src) => view! {
+                                        <img class="chat-attachment-thumb" src=src alt=image.name.clone() />
+                                    }.into_any(),
+                                    Err(error) => view! { <span role="alert">{error}</span> }.into_any(),
+                                };
                                 let remove_images = pending_images;
                                 let remove_error = attachment_error;
-                                let name = image.name.clone();
                                 view! {
                                     <div class="chat-attachment-card">
                                         <button
@@ -1961,12 +1965,8 @@ pub fn ChatInput(
                                         >
                                             "×"
                                         </button>
-                                        <img
-                                            class="chat-attachment-thumb"
-                                            src=src
-                                            alt=name.clone()
-                                        />
-                                        <div class="chat-attachment-name">{name}</div>
+                                        {thumbnail}
+                                        <div class="chat-attachment-name">{image.name}</div>
                                     </div>
                                 }
                             })
@@ -4676,6 +4676,12 @@ mod wasm_tests {
         assert_eq!(
             preview.get_attribute("alt").as_deref(),
             Some("Pasted image")
+        );
+        assert!(
+            preview
+                .get_attribute("src")
+                .is_some_and(|src| src.starts_with("blob:")),
+            "composer thumbnails must not expose the image bytes in their URLs"
         );
         primary(&container)
             .dyn_into::<HtmlElement>()

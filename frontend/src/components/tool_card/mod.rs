@@ -1130,32 +1130,41 @@ fn render_view_image(
 
 #[component]
 fn ViewedImagePreview(path: String, image: protocol::ImageData, compact: bool) -> impl IntoView {
-    let source = format!("data:{};base64,{}", image.media_type, image.data);
-    let sources: Arc<[String]> = vec![source.clone()].into();
+    let source = crate::image_source::image_source(&image.data, &image.media_type);
     let current = RwSignal::new(None::<usize>);
-    let failed = RwSignal::new(false);
+    let preview = match source {
+        Ok(source) => {
+            let sources: Arc<[String]> = vec![source.clone()].into();
+            let failed = RwSignal::new(false);
+            view! {
+                <Show when=move || !failed.get() fallback=|| view! {
+                    <div role="alert">"Preview could not be decoded"</div>
+                }>
+                    <button
+                        type="button"
+                        class="chat-card-image-button"
+                        aria-label="Open image full size"
+                        on:click=move |_| current.set(Some(0))
+                    >
+                        <img
+                            src=source.clone()
+                            alt=format!("Preview of {path}")
+                            loading="lazy"
+                            on:error=move |_| failed.set(true)
+                        />
+                    </button>
+                </Show>
+                <Show when=move || current.get().is_some()>
+                    <crate::components::image_lightbox::ImageLightbox sources=sources.clone() current=current />
+                </Show>
+            }
+            .into_any()
+        }
+        Err(error) => view! { <div role="alert">{error}</div> }.into_any(),
+    };
     view! {
         <div class="tool-view-image" class:tool-view-image-compact=compact>
-            <Show when=move || !failed.get() fallback=|| view! {
-                <div role="alert">"Preview could not be decoded"</div>
-            }>
-                <button
-                    type="button"
-                    class="chat-card-image-button"
-                    aria-label="Open image full size"
-                    on:click=move |_| current.set(Some(0))
-                >
-                    <img
-                        src=source.clone()
-                        alt=format!("Preview of {path}")
-                        loading="lazy"
-                        on:error=move |_| failed.set(true)
-                    />
-                </button>
-            </Show>
-            <Show when=move || current.get().is_some()>
-                <crate::components::image_lightbox::ImageLightbox sources=sources.clone() current=current />
-            </Show>
+            {preview}
         </div>
     }
 }
@@ -2027,6 +2036,10 @@ mod live_card_wasm_tests {
             .expect("Full mode must show the viewed image, not just its remote path")
             .dyn_into::<web_sys::HtmlImageElement>()
             .unwrap();
+        assert!(
+            image.src().starts_with("blob:"),
+            "tool previews must not give hover hit-testing the embedded bytes"
+        );
         wasm_bindgen_futures::JsFuture::from(image.decode())
             .await
             .expect("preview decodes");
