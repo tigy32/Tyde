@@ -452,6 +452,9 @@ pub fn ChatView(
     // the one case left to this code is content growing below a reader who has
     // scrolled up.
     let scroll_ref = NodeRef::<leptos::html::Div>::new();
+    provide_context(
+        crate::components::tool_card::ask_user_question::QuestionViewport::new(scroll_ref),
+    );
     let transcript_ref = NodeRef::<leptos::html::Div>::new();
     let rows_ref = NodeRef::<leptos::html::Div>::new();
     let show_scroll_btn = RwSignal::new(saved_position.is_some());
@@ -586,11 +589,16 @@ pub fn ChatView(
             // the reader scrolling.
             let range = f64::from(scroller.scroll_height() - scroller.client_height());
             let scrolled = if previous < -range - 1.0 {
-                Some(top + range).filter(|past| past.abs() >= 1.0)
+                // The two integer height readings can put the reported
+                // boundary a pixel away from the actual scroll offset.
+                let past = top + range;
+                log::debug!(
+                    "Chat scroll clamped: offset {previous} -> {top}, rounded range {range}"
+                );
+                if past > 1.0 { past } else { 0.0 }
             } else {
-                Some(top - previous)
-            }
-            .unwrap_or(0.0);
+                top - previous
+            };
             held = anchor.with_value(|anchor| {
                 anchor
                     .chain
@@ -5692,6 +5700,117 @@ mod wasm_tests {
         }
     }
 
+    #[wasm_bindgen_test]
+    async fn a_pending_question_moves_to_the_composer_only_when_scrolled_out_of_view() {
+        let transcript = mount_scrolled_transcript(TabId(10_201), "agent-question-dock", 40, |i| {
+            format!("Earlier message {i}")
+        });
+        let (container, scroller) = (&transcript.container, &transcript.scroller);
+        let host_id = format!("host-{}", transcript.agent_id.0);
+        let dispatch = |event| {
+            crate::dispatch::apply_chat_event(
+                &transcript.state,
+                &host_id,
+                &transcript.agent_id,
+                event,
+            );
+        };
+        dispatch(ChatEvent::StreamStart(protocol::StreamStartData {
+            agent: "claude".to_owned(),
+            model: None,
+        }));
+        dispatch(ChatEvent::ToolRequest(protocol::ToolRequest {
+            tool_call_id: "dock-question".to_owned(),
+            tool_name: "AskUserQuestion".to_owned(),
+            tool_type: protocol::ToolRequestType::AskUserQuestion {
+                mode: protocol::UserQuestionMode::Blocking,
+                questions: vec![protocol::AskUserQuestion {
+                    id: None,
+                    question: "Should I change terminal error handling?".to_owned(),
+                    header: Some("Error handling".to_owned()),
+                    options: vec![protocol::AskUserQuestionOption {
+                        label: "Stale catalog only".to_owned(),
+                        description: None,
+                    }],
+                    multi_select: false,
+                    answer_schema: None,
+                }],
+            },
+        }));
+        let get = |selector: &str| container.query_selector(selector).unwrap();
+        let dock_trigger = || get(".inflight-tray-header");
+        let dock_body = || get(".pinned-question-body");
+        let inline = || get(".chat-messages .ask-question-card").expect("inline answer form");
+        let choose = |form: &Element| {
+            form.query_selector(".ask-question-option")
+                .unwrap()
+                .expect("answer choice")
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+        };
+        settle_scroll(container, scroller).await;
+        assert!(
+            inline().get_bounding_client_rect().top()
+                < scroller.get_bounding_client_rect().bottom()
+        );
+        assert!(
+            dock_trigger().is_none() && dock_body().is_none(),
+            "a question in view needs no second answer surface"
+        );
+        choose(&inline()).click();
+
+        transcript.scroll_up(scroller.scroll_height()).await;
+        let trigger = dock_trigger().expect("offscreen question has an Answer button");
+        let label = trigger.text_content().unwrap_or_default();
+        assert!(label.contains("Error handling") && label.contains("Answer"));
+        assert!(
+            dock_body().is_none(),
+            "scrolling does not expand the composer"
+        );
+        trigger.dyn_ref::<HtmlElement>().unwrap().click();
+        settle_scroll(container, scroller).await;
+        let docked = dock_body().expect("Answer opens the form above the composer");
+        assert_eq!(
+            choose(&docked).get_attribute("aria-pressed").as_deref(),
+            Some("true")
+        );
+        assert!(
+            inline().get_bounding_client_rect().top()
+                >= scroller.get_bounding_client_rect().bottom(),
+            "answering from the dock does not jump back to the question"
+        );
+
+        scroller.set_scroll_top(0);
+        settle_scroll(container, scroller).await;
+        assert!(dock_trigger().is_none() && dock_body().is_none());
+        assert_eq!(
+            choose(&inline()).get_attribute("aria-pressed").as_deref(),
+            Some("true")
+        );
+
+        dispatch(ChatEvent::ToolExecutionCompleted(
+            protocol::ToolExecutionCompletedData {
+                tool_call_id: "dock-question".to_owned(),
+                outcome: protocol::ToolExecutionOutcome::Succeeded {
+                    result: protocol::ToolExecutionResult::AskUserQuestion {
+                        answers: Vec::new(),
+                    },
+                },
+            },
+        ));
+        transcript.scroll_up(scroller.scroll_height()).await;
+        assert!(
+            dock_trigger().is_none() && dock_body().is_none(),
+            "completed questions do not resurface"
+        );
+        assert!(
+            inline()
+                .text_content()
+                .unwrap_or_default()
+                .contains("Should I change terminal error handling?")
+        );
+    }
+
     fn first_visible_row(container: &HtmlElement, scroller: &HtmlElement) -> Element {
         let viewport_top = scroller.get_bounding_client_rect().top();
         message_rows(container)
@@ -6404,6 +6523,7 @@ mod wasm_tests {
             .remove();
         settle_scroll(&container, &scroller).await;
         let moved = visible.get_bounding_client_rect().top() - visible_top;
+        drop(transcript);
         assert!(
             moved.abs() < 1.0,
             "the transcript shrinking below moved the visible row by {moved}px"

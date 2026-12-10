@@ -455,6 +455,8 @@ fn compute_snapshot(state: &AppState, parent: &ActiveAgentRef) -> TraySnapshot {
 #[component]
 pub fn InflightTray(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoView {
     let state = expect_context::<AppState>();
+    let question_viewport =
+        use_context::<crate::components::tool_card::ask_user_question::QuestionViewport>();
 
     let expanded = RwSignal::new(load_expanded());
     let queued_edit = RwSignal::new(None::<QueuedEditDraft>);
@@ -666,9 +668,18 @@ pub fn InflightTray(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoView 
             if parent_is_fatal {
                 return Vec::new();
             }
-            state
-                .pending_user_questions
-                .with(|map| map.get(&parent.agent_id).cloned().unwrap_or_default())
+            state.pending_user_questions.with(|map| {
+                map.get(&parent.agent_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|request| {
+                        !question_viewport.is_some_and(|viewport| {
+                            viewport.contains(&parent, &request.tool_call_id)
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            })
         }
     })
     .into();
@@ -717,7 +728,7 @@ pub fn InflightTray(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoView 
         let (prev_owner, prev_ids) = seen_question_ids.get_untracked();
         let owner_changed = prev_owner != owner;
         let has_new = owner_changed || ids.iter().any(|id| !prev_ids.contains(id));
-        if has_new {
+        if has_new && question_viewport.is_none() {
             if !question_open.get_untracked() {
                 expanded.set(false);
             }
@@ -730,12 +741,39 @@ pub fn InflightTray(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoView 
         }
     });
 
+    let closed_question_label = move || {
+        if question_open.get() {
+            return None;
+        }
+        pending_questions.with(|requests| match requests.as_slice() {
+            [] => None,
+            [request] if question_viewport.is_some() => match &request.tool_type {
+                protocol::ToolRequestType::AskUserQuestion { questions, .. } => {
+                    match questions.as_slice() {
+                        [question] => Some(
+                            question
+                                .header
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|header| !header.is_empty())
+                                .unwrap_or(&question.question)
+                                .to_owned(),
+                        ),
+                        _ => Some(count_label(questions.len(), "question", "questions")),
+                    }
+                }
+                _ => Some(count_label(1, "question", "questions")),
+            },
+            requests => Some(count_label(requests.len(), "question", "questions")),
+        })
+    };
+    let show_answer_action =
+        move || question_viewport.is_some() && has_questions() && !question_open.get();
     let header_text = move || {
         let snapshot = snapshot.get();
         let mut parts = Vec::new();
-        let q_count = pending_questions.with(|questions| questions.len());
-        if q_count > 0 && !question_open.get() {
-            parts.push(count_label(q_count, "question", "questions"));
+        if let Some(label) = closed_question_label() {
+            parts.push(label);
         }
         if snapshot.counts.running > 0 {
             parts.push(format!("{} running", snapshot.counts.running));
@@ -792,9 +830,8 @@ pub fn InflightTray(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoView 
     let ink_tab_text = move || {
         let snapshot = snapshot.get();
         let mut parts = Vec::new();
-        let q_count = pending_questions.with(|questions| questions.len());
-        if q_count > 0 && !question_open.get() {
-            parts.push(count_label(q_count, "question", "questions"));
+        if let Some(label) = closed_question_label() {
+            parts.push(label);
         }
         let agents = snapshot.children.len() + snapshot.subagents.len();
         if agents > 0 {
@@ -870,6 +907,7 @@ pub fn InflightTray(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoView 
                         >
                             <span class="ink-activity-dot" aria-hidden="true"></span>
                             <span class="ink-activity-tab-text">{ink_tab_text}</span>
+                            <Show when=show_answer_action><span>"Answer"</span></Show>
                             <svg class="ink-activity-chevron" viewBox="0 0 16 16" aria-hidden="true">
                                 <path d="M4 10L8 6L12 10" />
                             </svg>
@@ -993,6 +1031,7 @@ pub fn InflightTray(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoView 
                             "\u{25b6}"
                         </span>
                         <span class="inflight-tray-summary">{header_text}</span>
+                        <Show when=show_answer_action><span>"Answer"</span></Show>
                     </button>
                 </Show>
                 <Show when=move || {

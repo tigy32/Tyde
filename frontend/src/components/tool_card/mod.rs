@@ -671,6 +671,14 @@ pub fn ToolCardView(
     };
 
     let is_ask_user_question = matches!(tool_type, ToolRequestType::AskUserQuestion { .. });
+    let card_ref = NodeRef::<leptos::html::Details>::new();
+    if is_ask_user_question && !has_result {
+        ask_user_question::observe_inline_question(ask_user_question::InlineQuestion {
+            card: card_ref,
+            agent_ref,
+            tool_call_id: ToolCallId(tool_call_id.clone()),
+        });
+    }
     let status_label = move || {
         if !has_result && is_ask_user_question {
             "Awaiting answer".to_owned()
@@ -830,6 +838,7 @@ pub fn ToolCardView(
     });
     view! {
         <details
+            node_ref=card_ref
             class=if normalization_failed { "tool-card tool-card-malformed" } else { "tool-card" }
             data-tool-kind=match tool_type {
                 ToolRequestType::RunCommand { .. } => "command",

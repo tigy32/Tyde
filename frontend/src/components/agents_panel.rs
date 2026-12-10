@@ -3902,7 +3902,9 @@ mod wasm_tests {
                 .expect("Visible row content must be hit-testable");
             assert!(
                 element.contains(Some(&hit)),
-                "Row content is occluded: {selector}"
+                "Row content is occluded: {selector}; hit {} with class {:?}",
+                hit.tag_name(),
+                hit.get_attribute("class"),
             );
             parts.push((selector, rect));
         }
@@ -13978,11 +13980,13 @@ mod wasm_tests {
 
         for width in [160, 220, 360] {
             let container = make_container();
+            // Keep the rail inside the viewport, as in the app: scrolling
+            // a row into view should move the panel, not the test document.
             container
                 .set_attribute(
                     "style",
                     &format!(
-                        "position: absolute; top: 0; left: 0; width: {width}px; height: 800px; overflow: hidden;"
+                        "position: fixed; top: 0; left: 0; width: {width}px; height: min(800px, 100dvh); overflow: hidden;"
                     ),
                 )
                 .unwrap();

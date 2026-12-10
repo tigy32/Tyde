@@ -1174,6 +1174,14 @@ pub fn ChatInput(
                     .with(|set| set.contains(&agent_ref.agent_id))
             })
     });
+    let pending_user_questions = state.pending_user_questions;
+    let needs_awaiting_notice = move || {
+        is_awaiting_user.get()
+            && agent_ref.get().is_some_and(|agent| {
+                pending_user_questions
+                    .with(|requests| requests.get(&agent.agent_id).is_none_or(Vec::is_empty))
+            })
+    };
 
     let submit_on_enter_state = state.clone();
     let submit_on_enter_composer = composer.clone();
@@ -1899,7 +1907,7 @@ pub fn ChatInput(
             <InflightTray agent_ref=agent_ref />
             <div class="chat-input-content">
             <crate::notices::ActionError error=action_error />
-            <Show when=move || is_awaiting_user.get()>
+            <Show when=needs_awaiting_notice>
                 <div class="chat-backend-notice" role="status" data-testid="chat-awaiting-user">
                     <span>"Needs your answer \u{2014} respond above, or Cancel to withdraw the request."</span>
                 </div>

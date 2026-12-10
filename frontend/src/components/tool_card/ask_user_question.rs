@@ -9,17 +9,123 @@
 //! and sends it through the normal `SendMessage` path. Structured provider
 //! answers retain question identity, option boundaries and notes.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use leptos::prelude::*;
 use protocol::{
     AskUserQuestion, FrameKind, SendMessagePayload, SendMessageToolResponse, StreamPath,
     ToolExecutionResult, ToolRequestType,
 };
+use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::send::{new_human_input, send_frame};
-use crate::state::{ActiveAgentRef, AppState, ToolOutputMode};
+use crate::state::{ActiveAgentRef, AppState, ToolCallId, ToolOutputMode};
+
+/// Pane-local layout information only. The server's pending requests decide
+/// what can be answered; the viewport decides where to offer the form.
+#[derive(Clone, Copy)]
+pub(crate) struct QuestionViewport {
+    root: NodeRef<leptos::html::Div>,
+    visible: RwSignal<HashMap<(ActiveAgentRef, ToolCallId), usize>>,
+}
+
+impl QuestionViewport {
+    pub(crate) fn new(root: NodeRef<leptos::html::Div>) -> Self {
+        Self {
+            root,
+            visible: RwSignal::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn contains(self, agent: &ActiveAgentRef, call_id: &str) -> bool {
+        self.visible
+            .with(|visible| visible.contains_key(&(agent.clone(), ToolCallId(call_id.to_owned()))))
+    }
+}
+
+pub(crate) struct InlineQuestion {
+    pub card: NodeRef<leptos::html::Details>,
+    pub agent_ref: Signal<Option<ActiveAgentRef>>,
+    pub tool_call_id: ToolCallId,
+}
+
+pub(crate) fn observe_inline_question(question: InlineQuestion) {
+    let Some(viewport) = use_context::<QuestionViewport>() else {
+        return;
+    };
+    let pending = expect_context::<AppState>().pending_user_questions;
+    let live_key = Memo::new(move |_| {
+        let agent = question.agent_ref.get()?;
+        let is_pending = pending.with(|requests| {
+            requests.get(&agent.agent_id).is_some_and(|requests| {
+                requests
+                    .iter()
+                    .any(|request| request.tool_call_id == question.tool_call_id.0)
+            })
+        });
+        is_pending.then(|| (agent, question.tool_call_id.clone()))
+    });
+    let card = question.card;
+    Effect::new(move |_| {
+        let (Some(key), Some(root), Some(card)) = (live_key.get(), viewport.root.get(), card.get())
+        else {
+            return;
+        };
+        let root: web_sys::Element = root.unchecked_into();
+        let card: web_sys::Element = card.unchecked_into();
+        if !root.contains(Some(&card)) {
+            return;
+        }
+
+        let visible = StoredValue::new(false);
+        let report = move |in_view| {
+            if visible.get_value() == in_view {
+                return;
+            }
+            visible.set_value(in_view);
+            let _ = viewport.visible.try_update(|questions| {
+                if in_view {
+                    *questions.entry(key.clone()).or_default() += 1;
+                } else if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    questions.entry(key.clone())
+                {
+                    *entry.get_mut() -= 1;
+                    if *entry.get() == 0 {
+                        entry.remove();
+                    }
+                }
+            });
+        };
+        let report_entry = report.clone();
+        let callback = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
+            if let Some(entry) = entries
+                .get(entries.length().saturating_sub(1))
+                .dyn_ref::<web_sys::IntersectionObserverEntry>()
+            {
+                report_entry(entry.is_intersecting());
+            }
+        });
+        let options = web_sys::IntersectionObserverInit::new();
+        options.set_root(Some(&root));
+        let Ok(observer) = web_sys::IntersectionObserver::new_with_options(
+            callback.as_ref().unchecked_ref(),
+            &options,
+        ) else {
+            log::error!("Cannot observe question visibility in chat");
+            return;
+        };
+        let bounds = root.get_bounding_client_rect();
+        let rect = card.get_bounding_client_rect();
+        report(rect.height() > 0.0 && rect.bottom() > bounds.top() && rect.top() < bounds.bottom());
+        observer.observe(&card);
+        let wiring = StoredValue::new_local((observer, callback));
+        on_cleanup(move || {
+            wiring.with_value(|(observer, _)| observer.disconnect());
+            report(false);
+        });
+    });
+}
 
 /// Compose the chosen answers into the message sent back to the agent. One line
 /// per answered question: `"{header}: {answers}"`, answers comma-joined.
