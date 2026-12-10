@@ -14,8 +14,9 @@ use crate::components;
 use crate::dispatch::{dispatch_envelope, reset_inbound_seq_for_host};
 use crate::send::{reset_seq_for_host, send_frame};
 use crate::state::{
-    AppMode, AppState, ConnectionStatus, LocalHostId, MobileServiceAuthState, MobileShellError,
-    MobileTab, PairedHostConnectionStatus, PairedHostSummary, PairingOffer, PairingScreen,
+    AppMode, AppState, ConnectionStatus, HeartbeatOutcome, LocalHostId, MobileServiceAuthState,
+    MobileShellError, MobileTab, PairedHostConnectionStatus, PairedHostSummary, PairingOffer,
+    PairingScreen,
 };
 use protocol::MobileAccessErrorCode;
 use protocol::{FrameKind, HeartbeatPayload};
@@ -209,16 +210,18 @@ pub(crate) fn page_background() {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn page_background() {}
 
-/// Revalidates `host`'s transport for a Shortcut that woke a backgrounded
-/// page, through the same probe/invalidate policy as foreground recovery.
+/// Proves a connected `host`'s transport live before a Shortcut sends on it,
+/// through the same probe/invalidate policy as foreground recovery. The
+/// Shortcut's target need not be the active host, so it probes on its own.
 /// Returns whether a fresh transport was requested; the request is applied
 /// by the connection actor, so current status may still describe the old one.
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn revalidate_suspended_host(state: &AppState, host: &LocalHostId) -> bool {
-    let Some(hidden_since) = PAGE_HIDDEN_SINCE_MS.with(|hidden_since| hidden_since.get()) else {
-        return false;
-    };
-    let background_ms = unix_time_ms().saturating_sub(hidden_since);
+pub(crate) async fn revalidate_shortcut_host(state: &AppState, host: &LocalHostId) -> bool {
+    let background_ms = PAGE_HIDDEN_SINCE_MS
+        .with(|hidden_since| hidden_since.get())
+        .map_or(0, |hidden_since| {
+            unix_time_ms().saturating_sub(hidden_since)
+        });
     revalidate_host_transport(
         state,
         host,
@@ -230,7 +233,7 @@ pub(crate) async fn revalidate_suspended_host(state: &AppState, host: &LocalHost
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn revalidate_suspended_host(_state: &AppState, _host: &LocalHostId) -> bool {
+pub(crate) async fn revalidate_shortcut_host(_state: &AppState, _host: &LocalHostId) -> bool {
     false
 }
 
@@ -279,7 +282,8 @@ enum RevalidationTrigger {
     /// The visible page resumed; it abandons the probe if it is hidden again
     /// or the user switches hosts meanwhile.
     PageForeground,
-    /// A Shortcut needs this host while the page stays in the background.
+    /// A Shortcut is about to send on this host, which must prove live
+    /// however briefly the page was suspended.
     Shortcut,
 }
 
@@ -292,27 +296,33 @@ async fn revalidate_host_transport<F: Future<Output = ()>>(
     trigger: RevalidationTrigger,
 ) -> bool {
     let host = host.clone();
-    if background_ms < BACKGROUND_RECONNECT_AFTER.as_millis() as u64 {
-        if trigger == RevalidationTrigger::PageForeground {
-            heartbeat_tick(state).await;
-        }
+    if trigger == RevalidationTrigger::PageForeground
+        && background_ms < BACKGROUND_RECONNECT_AFTER.as_millis() as u64
+    {
+        heartbeat_tick(state).await;
         return false;
     }
-    if state.host_connection_status(&host) == ConnectionStatus::Connected
-        && let Some(stream) = state.host_stream_untracked(&host)
-    {
+    let connected = state.host_connection_status(&host) == ConnectionStatus::Connected;
+    // An attempt in flight or in backoff is the Shortcut caller's to await.
+    if trigger == RevalidationTrigger::Shortcut && !connected {
+        return false;
+    }
+    if connected && let Some(stream) = state.host_stream_untracked(&host) {
         let now = unix_time_ms();
-        let expired = state
+        let in_flight = state
             .heartbeat_pending_since_by_host
-            .with_untracked(|pending| {
-                pending.get(&host).is_some_and(|sent| {
-                    now.saturating_sub(*sent) >= HEARTBEAT_TIMEOUT.as_millis() as u64
-                })
-            });
+            .with_untracked(|pending| pending.get(&host).copied());
+        let expired = in_flight
+            .is_some_and(|sent| now.saturating_sub(sent) >= HEARTBEAT_TIMEOUT.as_millis() as u64);
         if !expired {
-            state.heartbeat_pending_since_by_host.update(|pending| {
-                pending.insert(host.clone(), now);
-            });
+            // Joining an in-flight probe keeps its timestamp, so the ack that
+            // settles it is the one every prober is waiting for.
+            let probe_sent_at = in_flight.unwrap_or(now);
+            if in_flight.is_none() {
+                state.heartbeat_pending_since_by_host.update(|pending| {
+                    pending.insert(host.clone(), now);
+                });
+            }
             let probe_budget = state
                 .heartbeat_round_trip_ms_by_host
                 .with_untracked(|rtts| {
@@ -322,31 +332,57 @@ async fn revalidate_host_transport<F: Future<Output = ()>>(
                 });
             let deadline = probe_deadline(probe_budget);
             tokio::pin!(deadline);
-            let payload = HeartbeatPayload {
-                client_sent_at_ms: now,
+            let watched = (state.clone(), host.clone());
+            let settled = crate::quick_launch::until(move || {
+                let (state, host) = &watched;
+                state
+                    .heartbeat_pending_since_by_host
+                    .with(|pending| pending.get(host) != Some(&probe_sent_at))
+                    .then_some(())
+            });
+            let probe = async {
+                if in_flight.is_none() {
+                    let payload = HeartbeatPayload {
+                        client_sent_at_ms: now,
+                    };
+                    if send_frame(&host, stream.clone(), FrameKind::Heartbeat, &payload)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                settled.await;
             };
             tokio::select! {
                 _ = &mut deadline => {},
-                sent = send_frame(&host, stream.clone(), FrameKind::Heartbeat, &payload) => {
-                    if sent.is_ok() { deadline.await; }
-                }
+                () = probe => {},
             }
             let page_abandoned = trigger == RevalidationTrigger::PageForeground
                 && (PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.get().is_some())
                     || state.active_local_host_id.get_untracked().as_ref() != Some(&host));
-            if page_abandoned
-                || state.host_stream_untracked(&host).as_ref() != Some(&stream)
-                || !state
-                    .heartbeat_pending_since_by_host
-                    .with_untracked(|p| p.get(&host) == Some(&now))
-            {
+            if page_abandoned || state.host_stream_untracked(&host).as_ref() != Some(&stream) {
                 return false;
+            }
+            let outcome = state.heartbeat_settled_by_host.with_untracked(|settled| {
+                settled
+                    .get(&host)
+                    .filter(|(sent_at, _)| *sent_at == probe_sent_at)
+                    .map(|(_, outcome)| *outcome)
+            });
+            match outcome {
+                Some(HeartbeatOutcome::Acknowledged) => return false,
+                Some(HeartbeatOutcome::ReplacementRequested) => return true,
+                Some(HeartbeatOutcome::SendFailed) | None => {}
             }
         }
     }
-    state.heartbeat_pending_since_by_host.update(|pending| {
-        pending.remove(&host);
-    });
+    if let Some(pending_since) = state
+        .heartbeat_pending_since_by_host
+        .with_untracked(|pending| pending.get(&host).copied())
+    {
+        state.settle_heartbeat(&host, pending_since, HeartbeatOutcome::ReplacementRequested);
+    }
     state.heartbeat_round_trip_ms_by_host.update(|round_trips| {
         round_trips.remove(&host);
     });
@@ -386,9 +422,11 @@ async fn heartbeat_tick(state: &AppState) {
         if let Some(pending_since) = pending_since {
             let elapsed_ms = now.saturating_sub(pending_since);
             if elapsed_ms >= HEARTBEAT_TIMEOUT.as_millis() as u64 {
-                state.heartbeat_pending_since_by_host.update(|pending| {
-                    pending.remove(&host);
-                });
+                state.settle_heartbeat(
+                    &host,
+                    pending_since,
+                    HeartbeatOutcome::ReplacementRequested,
+                );
                 state.heartbeat_round_trip_ms_by_host.update(|round_trips| {
                     round_trips.remove(&host);
                 });
@@ -412,9 +450,7 @@ async fn heartbeat_tick(state: &AppState) {
             client_sent_at_ms: now,
         };
         if let Err(error) = send_frame(&host, stream, FrameKind::Heartbeat, &payload).await {
-            state.heartbeat_pending_since_by_host.update(|pending| {
-                pending.remove(&host);
-            });
+            state.settle_heartbeat(&host, now, HeartbeatOutcome::SendFailed);
             log::warn!("failed to send heartbeat to host {host}: {error}");
         }
     }
@@ -1235,11 +1271,11 @@ pub(crate) fn apply_connection_status(
                 )
                 .await
                 {
-                    state_for_hello_error
-                        .heartbeat_pending_since_by_host
-                        .update(|pending| {
-                            pending.remove(&host_for_hello);
-                        });
+                    state_for_hello_error.settle_heartbeat(
+                        &host_for_hello,
+                        now,
+                        HeartbeatOutcome::SendFailed,
+                    );
                     log::warn!("failed to send initial heartbeat to {host_for_hello}: {error}");
                 }
             });

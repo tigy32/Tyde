@@ -58,6 +58,14 @@ pub enum ToolOutputMode {
 
 // ── Connection status ──────────────────────────────────────────────────
 
+/// How a pending heartbeat stopped being pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeartbeatOutcome {
+    Acknowledged,
+    ReplacementRequested,
+    SendFailed,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConnectionStatus {
     Disconnected,
@@ -1030,6 +1038,8 @@ pub struct AppState {
     /// ready by stale state from an older connection.
     pub bootstrapped_host_streams: RwSignal<HashMap<LocalHostId, StreamPath>>,
     pub heartbeat_pending_since_by_host: RwSignal<HashMap<LocalHostId, u64>>,
+    /// Send time and outcome of the newest settled heartbeat.
+    pub heartbeat_settled_by_host: RwSignal<HashMap<LocalHostId, (u64, HeartbeatOutcome)>>,
     pub heartbeat_round_trip_ms_by_host: RwSignal<HashMap<LocalHostId, u64>>,
     pub host_settings_by_host: RwSignal<HashMap<LocalHostId, HostSettings>>,
     pub settings_writes: RwSignal<HashMap<LocalHostId, SettingsWrite>>,
@@ -1300,6 +1310,25 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// Settles the host's pending heartbeat if it is the one sent at
+    /// `sent_at_ms`, recording why so probers joined to it can act on it.
+    pub fn settle_heartbeat(&self, host: &LocalHostId, sent_at_ms: u64, outcome: HeartbeatOutcome) {
+        let pending = self
+            .heartbeat_pending_since_by_host
+            .with_untracked(|pending| pending.get(host) == Some(&sent_at_ms));
+        if !pending {
+            return;
+        }
+        batch(|| {
+            self.heartbeat_pending_since_by_host.update(|pending| {
+                pending.remove(host);
+            });
+            self.heartbeat_settled_by_host.update(|settled| {
+                settled.insert(host.clone(), (sent_at_ms, outcome));
+            });
+        });
+    }
+
     pub fn set_chat_input(&self, text: String) {
         batch(|| {
             self.chat_edit_id.set(uuid::Uuid::new_v4());
@@ -1481,6 +1510,7 @@ impl AppState {
             host_streams: RwSignal::new(HashMap::new()),
             bootstrapped_host_streams: RwSignal::new(HashMap::new()),
             heartbeat_pending_since_by_host: RwSignal::new(HashMap::new()),
+            heartbeat_settled_by_host: RwSignal::new(HashMap::new()),
             heartbeat_round_trip_ms_by_host: RwSignal::new(HashMap::new()),
             host_settings_by_host: RwSignal::new(HashMap::new()),
             settings_writes: RwSignal::new(HashMap::new()),

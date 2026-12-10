@@ -203,11 +203,11 @@ pub(crate) async fn bootstrapped_stream(
     host: &LocalHostId,
     label: &str,
 ) -> Result<protocol::StreamPath, String> {
-    // A Shortcut usually wakes a backgrounded page whose transport may have
-    // died while suspended; it is revalidated like a foreground resume. A
-    // replacement is applied by the connection actor, so wait until the host
-    // leaves the replaced Connected state before judging what to reuse.
-    if crate::app::revalidate_suspended_host(state, host).await {
+    // The transport may have died while the page was suspended, so a
+    // connected host proves itself live first. A replacement is applied by
+    // the connection actor, so wait until the host leaves the replaced
+    // Connected state before judging what to reuse.
+    if crate::app::revalidate_shortcut_host(state, host).await {
         let watched = (state.clone(), host.clone());
         until(move || {
             let (state, host) = &watched;
@@ -265,7 +265,7 @@ pub(crate) async fn bootstrapped_stream(
 
 /// Resolves with the first `Some` the reactive `check` yields; it re-runs
 /// whenever a signal it read changes, so the wait is driven by state events.
-async fn until<T: 'static>(check: impl Fn() -> Option<T> + 'static) -> T {
+pub(crate) async fn until<T: 'static>(check: impl Fn() -> Option<T> + 'static) -> T {
     let (sender, receiver) = oneshot::channel();
     let sender = RefCell::new(Some(sender));
     let owner = OwnedEffect(Owner::new());
@@ -337,12 +337,16 @@ mod wasm_tests {
         serde_json::from_value(serde_json::json!({"id": id, "name": id, "source": source})).unwrap()
     }
 
-    fn spawn_frames() -> Vec<protocol::Envelope> {
+    fn sent_frames(kind: protocol::FrameKind) -> Vec<protocol::Envelope> {
         crate::bridge::test_sent_lines()
             .iter()
             .map(|line| serde_json::from_str::<protocol::Envelope>(line).unwrap())
-            .filter(|envelope| envelope.kind == protocol::FrameKind::SpawnAgent)
+            .filter(|envelope| envelope.kind == kind)
             .collect()
+    }
+
+    fn spawn_frames() -> Vec<protocol::Envelope> {
+        sent_frames(protocol::FrameKind::SpawnAgent)
     }
 
     fn launch(request: serde_json::Value) -> wasm_bindgen_futures::JsFuture {
@@ -552,9 +556,55 @@ mod wasm_tests {
                 "The started agent is reported to Siri",
             )?;
 
+            // A connected host may hold a transport that died while Tyde was
+            // suspended: nothing is sent until it answers a liveness probe.
             let rejected = launch(serde_json::json!({"host_id": "quick-launch-host",
                 "project_id": "aerospace", "prompt": "fix the score", "image_jpeg_base64": null}));
             next_tick().await;
+            check(
+                spawn_frames().len() == 1,
+                "Nothing is spawned before the host answers the probe",
+            )?;
+            let probes = sent_frames(protocol::FrameKind::Heartbeat);
+            check(
+                probes.len() == 1 && probes[0].stream == host_stream,
+                "The Shortcut probes its own host",
+            )?;
+            let joined = std::rc::Rc::new(std::cell::Cell::new(None));
+            let joined_result = joined.clone();
+            let (joining_state, joining_host) = (state.clone(), host.clone());
+            leptos::task::spawn_local(async move {
+                joined_result.set(Some(
+                    crate::app::revalidate_shortcut_host(&joining_state, &joining_host).await,
+                ));
+            });
+            next_tick().await;
+            check(
+                sent_frames(protocol::FrameKind::Heartbeat).len() == 1 && spawn_frames().len() == 1,
+                "A concurrent probe joins the pending one instead of settling it",
+            )?;
+            let probe: protocol::HeartbeatPayload = probes[0].parse_payload().unwrap();
+            crate::dispatch::dispatch_envelope(
+                &state,
+                &host,
+                protocol::Envelope::from_payload(
+                    host_stream.clone(),
+                    protocol::FrameKind::HeartbeatAck,
+                    0,
+                    &probe,
+                )
+                .unwrap(),
+            );
+            while spawn_frames().len() == 1 {
+                next_tick().await;
+            }
+            while joined.get().is_none() {
+                next_tick().await;
+            }
+            check(
+                joined.get() == Some(false),
+                "The joined probe accepts the shared acknowledgement",
+            )?;
             let frames = spawn_frames();
             check(frames.len() == 2, "A second request spawns again")?;
             let error = protocol::CommandErrorPayload {
@@ -589,6 +639,44 @@ mod wasm_tests {
             check(
                 String::from(message.message()) == "backend claude is not enabled",
                 "Siri reports the server's reason",
+            )?;
+
+            // A probe whose owner requested a replacement hands the Shortcut
+            // to that replacement without a second recovery of its own.
+            let owner_sent_at = js_sys::Date::now() as u64;
+            state.heartbeat_pending_since_by_host.update(|pending| {
+                pending.insert(host.clone(), owner_sent_at);
+            });
+            let failed = std::rc::Rc::new(std::cell::Cell::new(None));
+            let failed_result = failed.clone();
+            let (failing_state, failing_host) = (state.clone(), host.clone());
+            leptos::task::spawn_local(async move {
+                failed_result.set(Some(
+                    crate::app::revalidate_shortcut_host(&failing_state, &failing_host).await,
+                ));
+            });
+            next_tick().await;
+            check(
+                failed.get().is_none(),
+                "The Shortcut waits on the in-flight probe",
+            )?;
+            state.settle_heartbeat(
+                &host,
+                owner_sent_at,
+                crate::state::HeartbeatOutcome::ReplacementRequested,
+            );
+            while failed.get().is_none() {
+                next_tick().await;
+            }
+            check(
+                failed.get() == Some(true),
+                "A replaced probe sends the Shortcut to the replacement",
+            )?;
+            check(
+                state
+                    .heartbeat_round_trip_ms_by_host
+                    .with_untracked(|rtts| rtts.contains_key(&host)),
+                "The joined Shortcut does not start a second recovery",
             )?;
             Ok(())
         }

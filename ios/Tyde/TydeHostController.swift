@@ -394,7 +394,7 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
     }
 
     /// Starts an agent through the retained client, waiting for the document
-    /// to load when a Shortcut launched Tyde in the background.
+    /// to load when a Shortcut launched Tyde.
     func quickLaunch(_ request: NativeQuickLaunchRequest) async throws -> NativeQuickLaunchResult {
         if documentState == .terminated || documentState == .failed { recoverDocument() }
         if documentState != .live {

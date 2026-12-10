@@ -34,8 +34,8 @@ use crate::state::MobileShellError;
 use crate::state::PendingSessionHistoryRequest;
 use crate::state::{
     ActiveAgentRef, AgentInfo, AgentRef, AppState, ChatMessageEntry, ConnectionStatus,
-    HostBrowseSession, LocalHostId, PositionedCompactionMarker, ProjectDiffRef, ProjectFileRef,
-    ProjectFileState, ProjectInfo, ReviewRef, SessionHistoryState, SessionInfo,
+    HeartbeatOutcome, HostBrowseSession, LocalHostId, PositionedCompactionMarker, ProjectDiffRef,
+    ProjectFileRef, ProjectFileState, ProjectInfo, ReviewRef, SessionHistoryState, SessionInfo,
     SessionListLoadState, StreamingState, ToolRequestEntry, TransientEvent,
     reduce_project_diff_response, sort_project_infos,
 };
@@ -360,9 +360,11 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                     .heartbeat_pending_since_by_host
                     .with_untracked(|pending| pending.get(host).copied());
                 if pending_since == Some(payload.client_sent_at_ms) {
-                    state.heartbeat_pending_since_by_host.update(|pending| {
-                        pending.remove(host);
-                    });
+                    state.settle_heartbeat(
+                        host,
+                        payload.client_sent_at_ms,
+                        HeartbeatOutcome::Acknowledged,
+                    );
                     let round_trip_ms = unix_time_ms().saturating_sub(payload.client_sent_at_ms);
                     state.heartbeat_round_trip_ms_by_host.update(|round_trips| {
                         round_trips.insert(host.clone(), round_trip_ms);

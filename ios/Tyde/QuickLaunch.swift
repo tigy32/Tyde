@@ -2,8 +2,8 @@ import AppIntents
 import Foundation
 import UIKit
 
-/// The single host controller for this process. A Shortcut may start Tyde in
-/// the background before any scene exists; the scene later adopts that host.
+/// The single host controller for this process. A Shortcut may start Tyde
+/// before any scene exists; the scene later adopts that host.
 @MainActor
 enum TydeHostRegistry {
     private static var current: TydeHostController?
@@ -102,7 +102,9 @@ struct TydeProjectQuery: EntityStringQuery {
 struct StartTydeAgentIntent: AppIntent {
     static let title: LocalizedStringResource = "Start Tyde Agent"
     static let description = IntentDescription("Starts a new agent in a Tyde project with your request and an optional screenshot.")
-    static let openAppWhenRun = false
+    // iOS stops a backgrounded web view's WebRTC traffic within seconds, so
+    // the agent can only be started while Tyde is in the foreground.
+    static let openAppWhenRun = true
 
     @Parameter(title: "Project")
     var project: TydeProjectEntity
