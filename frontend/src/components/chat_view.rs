@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use leptos::prelude::*;
+use leptos::tachys::reactive_graph::{OwnedView, OwnedViewState};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
@@ -132,10 +133,6 @@ pub fn ChatView(
 
     let has_agent = move || agent_ref.get().is_some();
 
-    // Reactive identifier of the chat the row list belongs to. Combined with
-    // `idx` it forms the keyed `<For>` row identity below: switching agents
-    // changes every key (clean remount), appending a message preserves rows
-    // 0..len() and only mounts the new tail row.
     let active_agent_id = move || agent_ref.get().map(|a| a.agent_id);
 
     let messages_len: Memo<usize> = Memo::new(move |_| match active_agent_id() {
@@ -876,7 +873,15 @@ pub fn ChatView(
 
     let has_messages = move || messages_len.get() > 0;
 
-    // (ToolOutputModeToggle is defined below.)
+    let mount_rows = move |parent| {
+        mount_transcript_rows(
+            parent,
+            move || row_handles().into_iter().skip(first_mounted.get()),
+            move |row| {
+                view! { <TranscriptRow agent_ref=agent_ref row=row ink_layouts=ink_layouts /> }
+            },
+        );
+    };
 
     view! {
         <crate::components::chat_presentation::ChatPresentation>
@@ -1007,23 +1012,7 @@ pub fn ChatView(
                             </div>
                         </Show>
 
-                        <div class="chat-rows" node_ref=rows_ref>
-                            <For
-                                each=move || {
-                                    let rows = row_handles();
-                                    let start = first_mounted.get().min(rows.len());
-                                    rows[start..].to_vec()
-                                }
-                                key=|row| row.id
-                                let:row
-                            >
-                                <TranscriptRow
-                                    agent_ref=agent_ref
-                                    row=row
-                                    ink_layouts=ink_layouts
-                                />
-                            </For>
-                        </div>
+                        <div class="chat-rows" node_ref=rows_ref use:mount_rows></div>
 
                         // Live compaction state. Outside the row list, so
                         // it stays visible wherever the user has scrolled and
@@ -1067,6 +1056,54 @@ pub fn ChatView(
           </div>
         </crate::components::chat_presentation::ChatPresentation>
     }
+}
+
+// A batch prepend through <For> moves even the retained nodes, resetting
+// nested scroll offsets in WebKit and losing keyboard focus. Transcript
+// edits never reorder surviving IDs, so insert only new rows, working back
+// from the next mounted sibling.
+fn mount_transcript_rows<V, I>(
+    parent: web_sys::Element,
+    window: impl Fn() -> I + 'static,
+    render: impl Fn(ChatRowHandle) -> V + 'static,
+) where
+    V: Render + 'static,
+    I: DoubleEndedIterator<Item = ChatRowHandle> + ExactSizeIterator,
+{
+    type Mounted<S> = HashMap<ChatRowId, OwnedViewState<S>>;
+    let owner = Owner::new();
+    let effect = RenderEffect::new(move |previous: Option<Mounted<V::State>>| {
+        let rows = window();
+        let mut previous = previous.unwrap_or_default();
+        let mut mounted = Mounted::<V::State>::with_capacity(rows.len());
+        let mut before = None;
+        for row in rows.rev() {
+            let id = row.id;
+            let state = if let Some(kept) = previous.remove(&id) {
+                kept
+            } else {
+                let scope = owner.child();
+                let mut state = untrack(|| scope.with(|| OwnedView::new(render(row)).build()));
+                if let Some(next) = before {
+                    if !mounted[&next].insert_before_this(&mut state) {
+                        log::error!("cannot insert chat history before a detached row");
+                        mounted.extend(previous);
+                        return mounted;
+                    }
+                } else {
+                    state.mount(&parent, None);
+                }
+                state
+            };
+            mounted.insert(id, state);
+            before = Some(id);
+        }
+        for mut removed in previous.into_values() {
+            removed.unmount();
+        }
+        mounted
+    });
+    StoredValue::new_local(effect);
 }
 
 /// First mounted transcript row. Rows above it stay unrendered until the
@@ -1159,8 +1196,13 @@ fn reading_chain(
 /// between two. A grid does not lay its children out in document order, so
 /// those are compared one by one.
 fn topmost_child_ending_below(element: &web_sys::Element, y: f64) -> Option<web_sys::Element> {
+    // The box moves with the transcript, but its contents scroll independently.
+    let overflow = computed_style(element, "overflow-y")?;
+    if matches!(overflow.as_str(), "auto" | "scroll") {
+        return None;
+    }
     let children = element.children();
-    if !computed_style(element, "display").is_some_and(|display| display.contains("grid")) {
+    if !computed_style(element, "display")?.contains("grid") {
         return first_row_ending_below(&children, y)
             .and_then(|index| children.item(index))
             .filter(moves_with_content);
@@ -1222,9 +1264,14 @@ fn moves_with_content(element: &web_sys::Element) -> bool {
 }
 
 fn computed_style(element: &web_sys::Element, property: &str) -> Option<String> {
-    web_sys::window()
+    let value = web_sys::window()
         .and_then(|window| window.get_computed_style(element).ok().flatten())
         .and_then(|style| style.get_property_value(property).ok())
+        .filter(|value| !value.is_empty());
+    if value.is_none() {
+        log::error!("chat reading anchor could not measure {property}");
+    }
+    value
 }
 
 fn count_down_gesture(frames: StoredValue<u8>, ended: impl Fn() + Copy + 'static) {
@@ -2115,16 +2162,6 @@ fn ReviewChangesButton(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoVi
     }
 }
 
-/// Render-layer tests for `ChatView`'s keyed message list.
-///
-/// Asserts on what the user perceives — DOM identity across an append. The
-/// keyed `<For>` over `(agent_id, idx)` should preserve existing rows when a
-/// new message is appended (only the new tail row mounts), and the in-place
-/// reactive lookup inside `ChatMessageView` should project tool-request
-/// mutations onto an existing row without re-mounting it.
-///
-/// Run with: `tools/run-wasm-tests.sh wasm_tests::` (the script handles
-/// chromedriver and `wasm-bindgen-cli` setup automatically — see CLAUDE.md).
 #[cfg(all(test, target_arch = "wasm32"))]
 mod wasm_tests {
     use super::*;
@@ -5184,8 +5221,6 @@ mod wasm_tests {
         let row0_before: Element = rows_before[0].clone();
         let row2_before: Element = rows_before[2].clone();
 
-        // Append a 4th message — the keyed `<For>` should add a single row at
-        // the tail and leave rows 0..3 in place.
         let state = state_handle
             .borrow()
             .as_ref()
@@ -6228,6 +6263,70 @@ mod wasm_tests {
             message_rows(&container).len() < total,
             "rows far above the reader are dropped again"
         );
+    }
+
+    #[wasm_bindgen_test]
+    async fn revealing_history_and_scrolling_code_keep_both_reading_positions() {
+        let transcript = mount_scrolled_transcript(TabId(10_023), "agent-code", 8, |i| {
+            format!("later message {i}")
+        });
+        let (container, scroller) = (&transcript.container, &transcript.scroller);
+        let mut reply = mk_user_msg(&format!("```\n{}```", "example line\n".repeat(120)));
+        reply.message.sender = MessageSender::Assistant {
+            agent: "Agent".to_owned(),
+        };
+        transcript
+            .state
+            .prepend_chat_rows(&transcript.agent_id, vec![ChatRowHandle::new(reply)]);
+        settle_scroll(container, scroller).await;
+        let code = scroller.query_selector("pre").unwrap().unwrap();
+        let copy = scroller
+            .query_selector(".md-copy-code")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<HtmlElement>()
+            .unwrap();
+        code.set_scroll_top(900);
+        copy.focus().unwrap();
+        let offset =
+            || code.get_bounding_client_rect().top() - scroller.get_bounding_client_rect().top();
+        scroller.set_scroll_top(scroller.scroll_top() + offset().round() as i32 + 50);
+        settle_scroll(container, scroller).await;
+        let top = scroller.scroll_top();
+        assert!(top < 0 && (offset() + 50.0).abs() <= 1.0);
+        assert!(copy.matches(":focus").unwrap());
+
+        // Moving even the same DOM nodes through the list loses focus in
+        // Chrome and resets the code block's scroll offset in WebKit.
+        let retained = message_rows(container);
+        transcript.state.prepend_chat_rows(
+            &transcript.agent_id,
+            (0..12)
+                .map(|i| ChatRowHandle::new(mk_user_msg(&format!("earlier message {i}"))))
+                .collect(),
+        );
+        settle_scroll(container, scroller).await;
+        let rows = message_rows(container);
+        assert!(rows.len() > retained.len() && rows.ends_with(&retained));
+        assert!(copy.matches(":focus").unwrap(), "Copy lost keyboard focus");
+        assert_eq!(code.scroll_top(), 900, "revealing history moved the code");
+        assert_eq!(
+            scroller.scroll_top(),
+            top,
+            "revealing history moved the chat"
+        );
+
+        let wheel = web_sys::EventInit::new();
+        wheel.set_bubbles(true);
+        code.dispatch_event(&web_sys::Event::new_with_event_init_dict("wheel", &wheel).unwrap())
+            .unwrap();
+        code.set_scroll_top(0);
+        for _ in 0..GESTURE_QUIET_FRAMES {
+            next_animation_frame().await;
+        }
+        settle_scroll(container, scroller).await;
+        assert_eq!(scroller.scroll_top(), top, "scrolling code moved the chat");
+        assert!((offset() + 50.0).abs() <= 1.0);
     }
 
     /// WebKit has no CSS scroll anchoring. Content changing height anywhere

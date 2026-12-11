@@ -178,7 +178,13 @@ try {
     });upstream.on('error',()=>socket.destroy());socket.on('error',()=>upstream.destroy());socket.on('close',()=>upstream.destroy());
   });
   publisher.listen(0,'127.0.0.1');await once(publisher,'listening');
-  proxy=httpServer();proxy.on('connect',(_req,socket,head)=>{
+  proxy=httpServer();proxy.on('connect',(req,socket,head)=>{
+    // Chromium also opens background tunnels before the first navigation.
+    // Only fixture connections belong on the publisher's TLS event stream.
+    if(req.url!=='tycode.dev:443'&&![...targets.keys()].some(host=>req.url===`${host}:443`)){
+      console.error('Native test proxy rejected a non-fixture tunnel');
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');return;
+    }
     const upstream=connect({host:'127.0.0.1',port:publisher.address().port},()=>{
       socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');if(head.length)upstream.write(head);socket.pipe(upstream);upstream.pipe(socket);
     });upstream.on('error',()=>socket.destroy());socket.on('error',()=>upstream.destroy());socket.on('close',()=>upstream.destroy());
