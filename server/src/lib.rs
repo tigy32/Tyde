@@ -12,6 +12,7 @@ pub(crate) mod dots;
 mod dots_mcp;
 pub(crate) mod error;
 pub(crate) mod host;
+pub mod host_diagnostics;
 pub mod mcp_bridge;
 pub(crate) mod mobile_access;
 pub(crate) mod mobile_http;

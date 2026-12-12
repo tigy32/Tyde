@@ -1338,11 +1338,29 @@ async fn delete_project_emits_delete_and_removes_it_from_replay() {
                 && matches!(frame.parse_payload::<ProjectNotifyPayload>(), Ok(ProjectNotifyPayload::Delete { project: deleted }) if deleted.id == project.id))
         }) => panic!("project deletion overtook held close settlement: {}", event.kind),
     }
-    let (_, held) = fixture.connect_with_bootstrap().await;
+    let (mut viewer, held) = fixture.connect_with_bootstrap().await;
     assert!(
         held.projects.iter().any(|entry| entry.id == project.id),
         "project context survives owned close"
     );
+    viewer
+        .board_command(protocol::BoardCommandPayload::Read(
+            protocol::BoardReadPayload {
+                project_id: project.id.clone(),
+            },
+        ))
+        .await
+        .expect("request board during deletion");
+    let rejected: protocol::BoardErrorPayload = next_frame_matching_on(
+        &mut viewer,
+        "deletion excludes new board requests",
+        |frame| matches!(frame.kind, FrameKind::BoardState | FrameKind::BoardError),
+    )
+    .await
+    .parse_payload()
+    .expect("typed board rejection");
+    assert_eq!(rejected.project_id, project.id);
+    assert_eq!(rejected.code, protocol::BoardErrorCode::InvalidInput);
     assert!(
         !held
             .agents

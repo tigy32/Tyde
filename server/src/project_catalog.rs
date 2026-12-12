@@ -58,8 +58,14 @@ enum FamilyUse {
 
 enum Resource {
     Family(ProjectId, FamilyUse),
+    Lifetime(ProjectId),
     Root(ProjectRootPath),
     TopLevelOrder,
+}
+
+enum BindingScope {
+    Workspace,
+    Lifetime,
 }
 
 struct Prepared {
@@ -97,6 +103,7 @@ enum Command {
     },
     Bind {
         projects: Vec<ProjectId>,
+        scope: BindingScope,
         reply: oneshot::Sender<Result<ProjectBindingReservation, String>>,
     },
     Release(StreamPath),
@@ -345,9 +352,28 @@ impl ProjectCatalogHandle {
         &self,
         projects: Vec<ProjectId>,
     ) -> Result<ProjectBindingReservation, String> {
+        self.bind(projects, BindingScope::Workspace).await
+    }
+
+    pub(super) async fn reserve_lifetime(
+        &self,
+        project: ProjectId,
+    ) -> Result<ProjectBindingReservation, String> {
+        self.bind(vec![project], BindingScope::Lifetime).await
+    }
+
+    async fn bind(
+        &self,
+        projects: Vec<ProjectId>,
+        scope: BindingScope,
+    ) -> Result<ProjectBindingReservation, String> {
         let (reply, response) = oneshot::channel();
         self.tx
-            .send(Command::Bind { projects, reply })
+            .send(Command::Bind {
+                projects,
+                scope,
+                reply,
+            })
             .map_err(|_| "project catalog stopped".to_owned())?;
         response
             .await
@@ -631,12 +657,17 @@ impl ProjectCatalogActor {
                             worker_streams.insert(abort.id(), stream);
                             let _ = reply.send(Ok(response));
                         }
-                        Command::Bind { projects, reply } => {
+                        Command::Bind { projects, scope, reply } => {
                             let Some(handle) = self.handle.upgrade() else { let _ = reply.send(Err("project catalog stopped".into())); continue; };
                             let result = (|| {
                                 if stopping { return Err("project catalog is stopping".into()); }
                                 let resources = projects.iter()
-                                    .map(|id| family(&handle, id, FamilyUse::Binding(id.clone())))
+                                    .map(|id| match scope {
+                                        BindingScope::Workspace => family(&handle, id, FamilyUse::Binding(id.clone())),
+                                        BindingScope::Lifetime => handle.get(id)
+                                            .map(|_| Resource::Lifetime(id.clone()))
+                                            .ok_or_else(|| AppError::not_found("project_admission", "project not found")),
+                                    })
                                     .collect::<AppResult<Vec<_>>>()
                                     .map_err(|error| error.message)?;
                                 if let Some(blocker) = active_conflict(&handle, &resources, &active) {
@@ -775,6 +806,7 @@ fn resources(
                 ));
             }
             held.push(family(catalog, &payload.id, FamilyUse::Mutation)?);
+            held.push(Resource::Lifetime(payload.id.clone()));
             held.extend(project.root_paths().into_iter().map(Resource::Root));
         }
         ProjectMutation::AddRoot(payload) => {
@@ -807,6 +839,7 @@ fn resources(
                 parent_project_id,
                 FamilyUse::Removal(payload.id.clone()),
             ));
+            held.push(Resource::Lifetime(payload.id.clone()));
             held.extend(
                 roots
                     .into_iter()
@@ -900,8 +933,9 @@ fn conflicts(resources: &[Resource], held: &[Resource]) -> bool {
                             | (FamilyUse::Binding(_), FamilyUse::Binding(_)) => false,
                         }
                 }
-                Resource::Root(_) | Resource::TopLevelOrder => false,
+                Resource::Root(_) | Resource::TopLevelOrder | Resource::Lifetime(_) => false,
             },
+            Resource::Lifetime(id) => matches!(held, Resource::Lifetime(other) if id == other),
             Resource::Root(root) => matches!(held, Resource::Root(held_root) if root == held_root),
             Resource::TopLevelOrder => matches!(held, Resource::TopLevelOrder),
         })

@@ -42,7 +42,8 @@ use crate::host::{
 use crate::review::ReviewRegistryHandle;
 use crate::store::session::{
     CommitCompactedBinding, CompactionOperationRecord, FinishCompactionOperation,
-    SessionRestoreState, SessionStore, SessionStoreHandle, StoredCompactionState,
+    SessionCheckpoint, SessionRestoreState, SessionStore, SessionStoreHandle,
+    StoredCompactionState,
 };
 use crate::store::transcript::{SessionJournal, TranscriptStore};
 use crate::stream::Stream;
@@ -309,6 +310,7 @@ pub(crate) struct SwarmStartupTestGates {
 }
 
 pub(crate) struct AgentActorRuntimeContext {
+    pub(crate) resume_checkpoint: Option<Box<SessionCheckpoint>>,
     pub(crate) tychat: crate::tychat::TychatService,
     #[cfg(feature = "test-support")]
     pub swarm_startup_test_gates: SwarmStartupTestGates,
@@ -332,6 +334,7 @@ pub(crate) struct AgentActorRuntimeContext {
 }
 
 pub(crate) struct AgentActorRuntimeResources {
+    pub(crate) resume_checkpoint: Option<Box<SessionCheckpoint>>,
     pub(crate) tychat: crate::tychat::TychatService,
     #[cfg(feature = "test-support")]
     pub swarm_startup_test_gates: SwarmStartupTestGates,
@@ -361,6 +364,7 @@ impl AgentActorRuntimeResources {
         status_handle: registry::AgentStatusHandle,
     ) -> AgentActorRuntimeContext {
         AgentActorRuntimeContext {
+            resume_checkpoint: self.resume_checkpoint,
             tychat: self.tychat,
             #[cfg(feature = "test-support")]
             swarm_startup_test_gates: self.swarm_startup_test_gates,
@@ -4359,6 +4363,7 @@ pub(crate) fn spawn_agent_actor(
 ) -> (AgentHandle, oneshot::Receiver<Result<SessionId, String>>) {
     let start = start_tx.borrow().clone();
     let AgentActorRuntimeContext {
+        resume_checkpoint,
         tychat,
         #[cfg(feature = "test-support")]
         swarm_startup_test_gates,
@@ -4654,152 +4659,71 @@ pub(crate) fn spawn_agent_actor(
 
         let mut startup_input_rejections: Vec<AgentErrorPayload> = Vec::new();
         let mut early_accounting_error = None;
-        let resume_message_accounting_seeded = is_resume
+        let resume_message_accounting_seeded = resume_checkpoint.is_some()
             && activity_stats.token_usage_tracking_mode == TokenUsageTrackingMode::Messages;
-        if let Some(session) = resume_session_id
-            .as_ref()
-            .filter(|_| resume_message_accounting_seeded)
-        {
-            let id = session.clone();
-            match session_store
-                .read(move |store| {
-                    store
-                        .get_result(&id)?
-                        .map(|record| {
-                            (
-                                record.accounting_history_incomplete,
-                                record.task_accounting_source,
-                                record.accounting_session_shared,
-                                record.task_usage_accounting,
-                            )
-                        })
-                        .ok_or_else(|| "Task accounting session is missing".to_owned())
-                })
+        if let Some(saved) = resume_checkpoint {
+            let session = &saved.record.id;
+            activity_stats.accounting_session_shared |= saved.record.accounting_session_shared;
+            activity_stats.accounting_restore_incomplete |=
+                saved.record.accounting_history_incomplete;
+            if resume_message_accounting_seeded {
+                if let Some(accounting) = &saved.accounting {
+                    activity_stats
+                        .message_generations
+                        .extend(accounting.messages.iter().map(
+                            |(source, generation, position)| {
+                                (source.clone(), (*generation, *position))
+                            },
+                        ));
+                }
+                resume_uses_authoritative_transcript |= saved.record.task_accounting_source
+                    == Some(crate::store::session::TaskAccountingSource::CanonicalMessages);
+                if let Err(error) = seed_existing_transcript_history(
+                    &transcript_store,
+                    session,
+                    &canonical_stream,
+                    &mut event_log,
+                    Some((&mut activity_stats, &mut activity_event_seq)),
+                    false,
+                )
                 .await
-            {
-                Ok((incomplete, source, shared, accounting)) => {
-                    if let Some(accounting) = accounting {
-                        activity_stats.message_generations.extend(
-                            accounting.messages.into_iter().map(
-                                |(source, generation, position)| (source, (generation, position)),
-                            ),
-                        );
-                    }
-                    activity_stats.accounting_session_shared |= shared;
-                    activity_stats.accounting_restore_incomplete |= incomplete;
-                    resume_uses_authoritative_transcript |= source
-                        == Some(crate::store::session::TaskAccountingSource::CanonicalMessages);
-                }
-                Err(error) => {
-                    activity_stats.accounting_restore_incomplete = true;
-                    early_accounting_error = Some(error);
-                }
-            }
-            if let Err(error) = seed_existing_transcript_history(
-                &transcript_store,
-                session,
-                &canonical_stream,
-                &mut event_log,
-                Some((&mut activity_stats, &mut activity_event_seq)),
-                false,
-            )
-            .await
-            {
-                tracing::error!(
-                    error_bytes = error.len(),
-                    "canonical task accounting was unavailable before backend startup"
-                );
-                activity_stats.accounting_restore_incomplete = true;
-                if let Err(error) = session_store
-                    .update(session, |record| {
-                        record.accounting_history_incomplete = true
-                    })
-                    .await
                 {
-                    early_accounting_error = Some(error);
-                }
-                startup_input_rejections.push(AgentErrorPayload { agent_id: current_start.agent_id.clone(), code: AgentErrorCode::Internal, fatal: false, message: "Saved task accounting is incomplete or unreadable; historical coverage cannot be certified complete.".to_owned() });
-            }
-            event_log.own_usage = Some(activity_stats.usage_snapshot());
-        }
-        if is_resume
-            && activity_stats.token_usage_tracking_mode == TokenUsageTrackingMode::ModelRequests
-        {
-            let session = resume_session_id
-                .clone()
-                .expect("resume accounting session");
-            match session_store
-                .read(move |store| {
-                    store
-                        .get_result(&session)?
-                        .map(|record| {
-                            (
-                                record.model_request_usage,
-                                record.accounting_history_incomplete,
-                                record.accounting_session_shared,
-                            )
-                        })
-                        .ok_or_else(|| "Native task accounting session is missing".to_owned())
-                })
-                .await
-            {
-                Ok((Some(mut usage), incomplete, shared)) => {
-                    activity_stats.accounting_session_shared |= shared;
-                    activity_stats.accounting_restore_incomplete |= incomplete;
-                    usage.current_context_usage = None;
-                    usage.estimated_context_breakdown = None;
-                    event_log.native_usage = Some(usage.clone());
-                    activity_stats.observe_model_request_token_usage(usage, activity_event_seq);
-                    activity_event_seq = activity_event_seq.saturating_add(1);
-                }
-                Ok((None, incomplete, shared)) => {
-                    activity_stats.accounting_session_shared |= shared;
-                    activity_stats.accounting_restore_incomplete |= incomplete;
-                }
-                Err(error) => {
-                    early_accounting_error = Some(error.clone());
                     tracing::error!(
                         error_bytes = error.len(),
-                        "model-request accounting restore failed"
+                        "canonical task accounting was unavailable before backend startup"
                     );
-                    startup_input_rejections.push(AgentErrorPayload {
-                        agent_id: current_start.agent_id.clone(), code: AgentErrorCode::Internal, fatal: false,
-                        message: "Stored task accounting could not be loaded; usage coverage is unavailable.".to_owned(),
-                    });
-                }
-            }
-        }
-        if let Some(session) = resume_session_id.as_ref() {
-            let id = session.clone();
-            match session_store.read(move |store| store.get_result(&id)).await {
-                Ok(Some(record)) => {
-                    activity_stats.generation = activity_stats
-                        .generation
-                        .max(record.task_usage_generation_floor);
-                    if let Some(accounting) = record.task_usage_accounting {
-                        activity_stats.restore_accounting(accounting);
-                    } else if activity_stats.token_usage_tracking_mode
-                        == TokenUsageTrackingMode::ModelRequests
+                    activity_stats.accounting_restore_incomplete = true;
+                    if let Err(error) = session_store
+                        .update(session, |record| {
+                            record.accounting_history_incomplete = true
+                        })
+                        .await
                     {
-                        activity_stats.historical_native_ownership_incomplete = true;
+                        early_accounting_error = Some(error);
                     }
-                    event_log.accounting = activity_stats.accounting_snapshot();
+                    startup_input_rejections.push(AgentErrorPayload { agent_id: current_start.agent_id.clone(), code: AgentErrorCode::Internal, fatal: false, message: "Saved task accounting is incomplete or unreadable; historical coverage cannot be certified complete.".to_owned() });
                 }
-                Ok(None) => {
-                    early_accounting_error =
-                        Some("Saved request accounting session is missing".to_owned());
-                    event_log.accounting_storage_failed = true;
-                }
-                Err(error) => {
-                    early_accounting_error = Some(error);
-                    event_log.accounting_storage_failed = true;
-                }
+            } else if let Some(mut usage) = saved.native_usage {
+                usage.current_context_usage = None;
+                usage.estimated_context_breakdown = None;
+                event_log.native_usage = Some(usage.clone());
+                activity_stats.observe_model_request_token_usage(usage, activity_event_seq);
+                activity_event_seq = activity_event_seq.saturating_add(1);
             }
-        }
-        if let Some(session) = resume_session_id.as_ref() {
+            activity_stats.generation = activity_stats
+                .generation
+                .max(saved.record.task_usage_generation_floor);
+            if let Some(accounting) = saved.accounting {
+                activity_stats.restore_accounting(accounting);
+            } else if activity_stats.token_usage_tracking_mode
+                == TokenUsageTrackingMode::ModelRequests
+            {
+                activity_stats.historical_native_ownership_incomplete = true;
+            }
+            event_log.accounting = activity_stats.accounting_snapshot();
             event_log
                 .timing
-                .restore(&session_store, session, &status_handle)
+                .restore(saved.timing, &session_store, session, &status_handle)
                 .await;
             event_log.own_usage = Some(activity_stats.usage_snapshot());
         }
@@ -5499,6 +5423,11 @@ pub(crate) fn spawn_agent_actor(
                 &mut pending_alias,
             )
             .await?;
+            let timing = if is_resume {
+                None
+            } else {
+                Some(session_store.initial_timing(&actor_session_id).await?)
+            };
             status_handle
                 .promote_reservation(
                     Arc::clone(&session_store),
@@ -5506,11 +5435,12 @@ pub(crate) fn spawn_agent_actor(
                     restore_state,
                     current_start.parent_agent_id.clone(),
                 )
-                .await
+                .await?;
+            Ok::<_, String>(timing)
         }
         .await;
-        match persistence {
-            Ok(()) => (),
+        let initial_timing = match persistence {
+            Ok(timing) => timing,
             Err(err) => {
                 if let Some(backend) = backend.take() {
                     backend.shutdown().await;
@@ -5609,10 +5539,10 @@ pub(crate) fn spawn_agent_actor(
                 () = crate::host::wait_for_spawn_operation_test_gate_inner(gate) => {},
             }
         }
-        if !is_resume {
+        if let Some(timing) = initial_timing {
             event_log
                 .timing
-                .restore(&session_store, &actor_session_id, &status_handle)
+                .restore(timing, &session_store, &actor_session_id, &status_handle)
                 .await;
         }
         event_log.timing_context = Some((Arc::clone(&session_store), actor_session_id.clone()));
@@ -12841,6 +12771,7 @@ pub(crate) struct RelayEventReceivers {
 }
 
 pub(crate) struct RelayAgentRuntimeResources {
+    pub timing: protocol::AgentTimingTrace,
     pub native_registration: NativeRegistrationState,
     pub parent_session_id: SessionId,
     pub session_store: Arc<SessionStoreHandle>,
@@ -12865,6 +12796,7 @@ pub(crate) fn spawn_relay_agent_actor(
         mut total_usage,
     } = receivers;
     let RelayAgentRuntimeResources {
+        timing,
         native_registration,
         parent_session_id,
         session_store,
@@ -12942,6 +12874,10 @@ pub(crate) fn spawn_relay_agent_actor(
         let mut lifecycle = ActorLifecycle::Running;
         let mut close_reply: Option<oneshot::Sender<()>> = None;
         let mut close_deadline: Option<tokio::time::Instant> = None;
+        event_log
+            .timing
+            .restore(timing, &session_store, &session_id, &status_handle)
+            .await;
         if let Err(error) = recovery {
             startup_tx.send_replace(Some(Err(StartupFailure::SessionPersistenceFailed)));
             let message = format!("Cannot bind durable native recovery: {error}");
@@ -12992,10 +12928,6 @@ pub(crate) fn spawn_relay_agent_actor(
             return;
         }
         startup_tx.send_replace(Some(Ok(session_id.clone())));
-        event_log
-            .timing
-            .restore(&session_store, &session_id, &status_handle)
-            .await;
         let mut model_usage_open = true;
         let mut total_usage_open = true;
 
@@ -17211,11 +17143,9 @@ async fn persist_model_request_checkpoint(
 ) {
     event_log.native_usage = Some(usage.clone());
     let accounting = event_log.accounting.clone();
+    let id = session.clone();
     if let Err(error) = store
-        .update(session, move |record| {
-            record.model_request_usage = Some(usage);
-            record.task_usage_accounting = Some(accounting);
-        })
+        .call(move |store| store.save_model_request_checkpoint(&id, &usage, &accounting))
         .await
     {
         event_log.accounting_history_incomplete = true;

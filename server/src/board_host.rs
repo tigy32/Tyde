@@ -1,8 +1,27 @@
 use super::*;
+use crate::board::BoardCaller;
 use protocol::{
-    BoardActor, BoardCommandPayload, BoardErrorCode, BoardErrorPayload, BoardReadPayload,
-    BoardStatePayload,
+    BoardCommandPayload, BoardErrorCode, BoardErrorPayload, BoardReadPayload, BoardStatePayload,
 };
+
+pub(super) struct BoardRequest {
+    command: BoardCommandPayload,
+    caller: BoardCaller,
+    reply: BoardReply,
+}
+
+enum BoardReply {
+    Client(Stream),
+    Caller(oneshot::Sender<Result<BoardStatePayload, BoardErrorPayload>>),
+}
+
+fn board_stopped(project_id: ProjectId) -> BoardErrorPayload {
+    BoardErrorPayload {
+        project_id,
+        code: BoardErrorCode::Storage,
+        message: "Board publication stopped".into(),
+    }
+}
 
 impl HostHandle {
     pub(crate) async fn subscribe_board_membership_changes(&self) -> watch::Receiver<()> {
@@ -21,7 +40,12 @@ impl HostHandle {
             return Err("board await caller changed project or is no longer active".into());
         }
         let board = self
-            .board_snapshot(project.clone())
+            .board_command(
+                BoardCommandPayload::Read(BoardReadPayload {
+                    project_id: project.clone(),
+                }),
+                BoardCaller::Agent(caller.clone()),
+            )
             .await
             .map_err(|error| error.message)?;
         if !board.customized {
@@ -137,21 +161,96 @@ impl HostHandle {
         let Some(id) = self.board_caller_project(caller).await? else {
             return Ok(false);
         };
-        let role = self.tyde_permissions_for_caller(Some(caller)).await?;
-        let board = self
-            .board_snapshot(id)
-            .await
-            .map_err(|error| error.message)?;
-        Ok(match tool {
-            "tyde_board_lanes" => role != protocol::AgentTydePermissions::Agent,
-            "tyde_board_read" | "tyde_board_move" | "tyde_await_board" => board.customized,
-            _ => true,
-        })
+        match tool {
+            "tyde_board_lanes" => Ok(self.tyde_permissions_for_caller(Some(caller)).await?
+                != protocol::AgentTydePermissions::Agent),
+            "tyde_board_read" | "tyde_board_move" | "tyde_await_board" => {
+                let board = self.state.with(|state| state.board.clone()).await;
+                board.customized(id).await
+            }
+            _ => Ok(true),
+        }
     }
+
     pub(crate) async fn board_command(
         &self,
+        command: BoardCommandPayload,
+        caller: BoardCaller,
+    ) -> Result<BoardStatePayload, BoardErrorPayload> {
+        let project_id = crate::board::command_project(&command).clone();
+        let (reply, result) = oneshot::channel();
+        let queue = self.state.with(|state| state.board_requests.clone()).await;
+        queue
+            .send(BoardRequest {
+                command,
+                caller,
+                reply: BoardReply::Caller(reply),
+            })
+            .await
+            .map_err(|_| board_stopped(project_id.clone()))?;
+        result.await.map_err(|_| board_stopped(project_id))?
+    }
+
+    pub(crate) async fn admit_client_board_command(
+        &self,
+        command: BoardCommandPayload,
+        output: Stream,
+    ) -> Result<(), BoardErrorPayload> {
+        self.state
+            .with(move |state| {
+                let request = BoardRequest {
+                    command,
+                    caller: BoardCaller::Client,
+                    reply: BoardReply::Client(output),
+                };
+                match state.board_requests.try_send(request) {
+                    Ok(()) => Ok(()),
+                    Err(mpsc::error::TrySendError::Closed(request)) => Err(board_stopped(
+                        crate::board::command_project(&request.command).clone(),
+                    )),
+                    Err(mpsc::error::TrySendError::Full(request)) => Err(BoardErrorPayload {
+                        project_id: crate::board::command_project(&request.command).clone(),
+                        code: BoardErrorCode::Storage,
+                        message: "Board command queue is full".into(),
+                    }),
+                }
+            })
+            .await
+    }
+
+    async fn handle_board_request(&self, request: BoardRequest) {
+        let subscriber = match &request.reply {
+            BoardReply::Client(output) => Some(output.path().clone()),
+            BoardReply::Caller(reply) if reply.is_closed() => return,
+            BoardReply::Caller(_) => None,
+        };
+        let result = self
+            .apply_board_command(request.command, request.caller, subscriber)
+            .await;
+        match request.reply {
+            BoardReply::Caller(reply) => {
+                let _ = reply.send(result);
+            }
+            BoardReply::Client(output) => {
+                if let Err(error) = result {
+                    match serde_json::to_value(error) {
+                        Ok(payload) => {
+                            let _ = output.send_value(FrameKind::BoardError, payload);
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "Cannot encode board command failure")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn apply_board_command(
+        &self,
         mut command: BoardCommandPayload,
-        caller: Option<&AgentId>,
+        caller: BoardCaller,
+        subscriber: Option<StreamPath>,
     ) -> Result<BoardStatePayload, BoardErrorPayload> {
         let requested = crate::board::command_project(&command).clone();
         let error_project = requested.clone();
@@ -164,6 +263,19 @@ impl HostHandle {
             .project_catalog
             .get(&requested)
             .ok_or_else(|| fail(BoardErrorCode::NotFound, "project not found".into()))?;
+        let mutation = !matches!(command, BoardCommandPayload::Read(_));
+        // An internal refresh can be part of the delete operation itself
+        // (settling a closing agent). Explicit commands must exclude removal.
+        let _binding = if !matches!(caller, BoardCaller::Refresh) {
+            Some(
+                self.project_catalog
+                    .reserve_lifetime(requested)
+                    .await
+                    .map_err(|message| fail(BoardErrorCode::InvalidInput, message))?,
+            )
+        } else {
+            None
+        };
         let canonical = project.parent_project_id().cloned().unwrap_or(project.id);
         match &mut command {
             BoardCommandPayload::Read(p) => p.project_id = canonical.clone(),
@@ -171,171 +283,73 @@ impl HostHandle {
             BoardCommandPayload::Lanes(p) => p.project_id = canonical.clone(),
             BoardCommandPayload::Remove { project_id, .. } => *project_id = canonical.clone(),
         }
-        let (board, live) = self
+        let board = self
             .state
             .with(move |state| {
-                let live = live_cards(state);
-                (state.board.clone(), live)
+                if let Some(stream) = subscriber
+                    && state.host_streams.contains_key(&stream)
+                {
+                    // Re-arm even an unchanged response in command order.
+                    state
+                        .board_subscriptions
+                        .entry(stream)
+                        .or_default()
+                        .insert(canonical, None);
+                }
+                state.board.clone()
             })
             .await;
-        let live = live.map_err(|message| fail(BoardErrorCode::NotFound, message))?;
-        let actor = if let Some(caller) = caller {
-            let own_project = self
-                .board_caller_project(caller)
-                .await
-                .map_err(|message| fail(BoardErrorCode::Forbidden, message))?
-                .ok_or_else(|| {
-                    fail(
-                        BoardErrorCode::Forbidden,
-                        "caller has no top-level project card".into(),
-                    )
-                })?;
-            if &own_project != crate::board::command_project(&command) {
-                return Err(fail(
-                    BoardErrorCode::Forbidden,
-                    "caller belongs to another board".into(),
-                ));
-            }
-            let current = board
-                .apply(
-                    BoardCommandPayload::Read(BoardReadPayload {
-                        project_id: own_project,
-                    }),
-                    live.clone(),
-                    BoardActor::User,
-                )
-                .await?;
-            let role = self
-                .tyde_permissions_for_caller(Some(caller))
-                .await
-                .map_err(|message| fail(BoardErrorCode::Forbidden, message))?;
-            if !current.customized && !matches!(command, BoardCommandPayload::Lanes(_)) {
-                return Err(fail(
-                    BoardErrorCode::Forbidden,
-                    "board tools are not enabled until lanes are edited".into(),
-                ));
-            }
-            if role == protocol::AgentTydePermissions::Agent {
-                match &command {
-                    BoardCommandPayload::Read(_) => {}
-                    BoardCommandPayload::Move(p)
-                        if current
-                            .cards
-                            .iter()
-                            .any(|card| card.id == p.card_id && &card.agent_id == caller) => {}
-                    _ => {
-                        return Err(fail(
-                            BoardErrorCode::Forbidden,
-                            "only Orchestrator and Root may edit lanes or other cards".into(),
-                        ));
-                    }
-                }
-            }
-            BoardActor::Agent {
-                agent_id: caller.clone(),
-            }
-        } else {
-            BoardActor::User
-        };
-        self.state
-            .with_async(move |state| {
-                Box::pin(async move {
-                    let live = live_cards(state)
-                        .map_err(|message| fail(BoardErrorCode::NotFound, message))?;
-                    let mutation = !matches!(command, BoardCommandPayload::Read(_));
-                    let result = board.apply(command, live, actor).await?;
-                    let keep_working = keep_working_agents(&result);
-                    state.lane_keep_working.send_if_modified(|projects| {
-                        if projects
-                            .get(&result.project_id)
-                            .map_or(keep_working.is_empty(), |agents| agents == &keep_working)
-                        {
-                            return false;
-                        }
-                        if keep_working.is_empty() {
-                            projects.remove(&result.project_id);
-                        } else {
-                            projects.insert(result.project_id.clone(), keep_working);
-                        }
-                        true
-                    });
-                    if mutation {
-                        state.board_membership_changes.send_replace(());
-                    }
-                    let payload = serde_json::to_value(&result)
-                        .map_err(|error| fail(BoardErrorCode::Storage, error.to_string()))?;
-                    state.host_streams.retain(|path, subscriber| {
-                        let Some(published) = state
-                            .board_subscriptions
-                            .get_mut(path)
-                            .and_then(|projects| projects.get_mut(&result.project_id))
-                        else {
-                            return true;
-                        };
-                        if published.as_ref() == Some(&payload) {
-                            return true;
-                        }
-                        *published = Some(payload.clone());
-                        emit_or_queue_host_frame(subscriber, FrameKind::BoardState, payload.clone())
-                            .is_ok()
-                    });
-                    Ok(result)
-                })
-            })
-            .await
-    }
-    pub(crate) async fn board_snapshot(
-        &self,
-        project_id: ProjectId,
-    ) -> Result<BoardStatePayload, BoardErrorPayload> {
-        self.state
-            .with_async(move |state| {
-                Box::pin(async move {
-                    let live = live_cards(state).map_err(|message| BoardErrorPayload {
-                        project_id: project_id.clone(),
-                        code: BoardErrorCode::NotFound,
-                        message,
-                    })?;
-                    state
-                        .board
-                        .apply(
-                            BoardCommandPayload::Read(BoardReadPayload { project_id }),
-                            live,
-                            BoardActor::User,
-                        )
-                        .await
-                })
-            })
-            .await
-    }
-    pub(crate) async fn subscribe_board(
-        &self,
-        stream: StreamPath,
-        project_id: ProjectId,
-    ) -> Result<(), String> {
-        let project = self
-            .project_catalog
-            .get(&project_id)
-            .ok_or("project not found")?;
-        let id = project.parent_project_id().cloned().unwrap_or(project.id);
+        let result = board.apply(command, caller).await?;
+        let payload = serde_json::to_value(&result)
+            .map_err(|error| fail(BoardErrorCode::Storage, error.to_string()))?;
+        let catalog = self.project_catalog.clone();
         self.state
             .with(move |state| {
-                // An explicit client command re-arms delivery so it always
-                // receives the resulting state, even when unchanged.
-                state
-                    .board_subscriptions
-                    .entry(stream)
-                    .or_default()
-                    .insert(id, None);
+                if catalog.get(&result.project_id).is_none() {
+                    return Err(fail(BoardErrorCode::NotFound, "project removed".into()));
+                }
+                let keep_working = keep_working_agents(&result);
+                state.lane_keep_working.send_if_modified(|projects| {
+                    if projects
+                        .get(&result.project_id)
+                        .map_or(keep_working.is_empty(), |agents| agents == &keep_working)
+                    {
+                        return false;
+                    }
+                    if keep_working.is_empty() {
+                        projects.remove(&result.project_id);
+                    } else {
+                        projects.insert(result.project_id.clone(), keep_working);
+                    }
+                    true
+                });
+                if mutation {
+                    state.board_membership_changes.send_replace(());
+                }
+                state.host_streams.retain(|path, subscriber| {
+                    let Some(published) = state
+                        .board_subscriptions
+                        .get_mut(path)
+                        .and_then(|projects| projects.get_mut(&result.project_id))
+                    else {
+                        return true;
+                    };
+                    if published.as_ref() == Some(&payload) {
+                        return true;
+                    }
+                    *published = Some(payload.clone());
+                    emit_or_queue_host_frame(subscriber, FrameKind::BoardState, payload.clone())
+                        .is_ok()
+                });
+                Ok(result)
             })
-            .await;
-        Ok(())
+            .await
     }
 }
 
 pub(super) fn start_live_updates(
     host: WeakHostHandle,
-    mut changes: watch::Receiver<u64>,
+    mut requests: mpsc::Receiver<BoardRequest>,
     mut agents: watch::Receiver<crate::agent_control_mcp::AgentControlDiscoveryCatalog>,
 ) -> Result<(), String> {
     use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
@@ -351,43 +365,38 @@ pub(super) fn start_live_updates(
     }
     let worker = async move {
         let mut starts = FuturesUnordered::new();
-        for entry in agents.borrow_and_update().values() {
-            starts.push(changed(entry.start.clone()));
-        }
-        let mut placement_changed = true;
         loop {
+            // Only this worker orders board commits and publication. Waiting on
+            // session storage must not suspend the host-state owner.
             tokio::select! {
-                result = changes.changed() => { if result.is_err() { break; } }
+                request = requests.recv() => {
+                    let Some(request) = request else { break };
+                    let Some(host) = host.upgrade() else { break };
+                    host.handle_board_request(request).await;
+                    continue;
+                }
                 result = agents.changed() => {
                     if result.is_err() { break; }
-                    placement_changed = true;
                     starts = FuturesUnordered::new();
-                    for entry in agents.borrow_and_update().values() { starts.push(changed(entry.start.clone())); }
+                    for entry in agents.borrow_and_update().values() {
+                        let mut start = entry.start.clone();
+                        start.borrow_and_update();
+                        starts.push(changed(start));
+                    }
                 }
                 result = starts.next(), if !starts.is_empty() => {
-                    placement_changed = true;
                     if let Some(Some(start)) = result { starts.push(changed(start)); }
                 }
             }
-            let read_placement = std::mem::take(&mut placement_changed);
             let Some(host) = host.upgrade() else {
                 break;
             };
             // When agents start, stop or change project, boards with a
             // keep-working lane are read so lane placement reaches agents
             // nobody is watching. Status-only changes cannot move a card.
-            let keep_working_projects = if read_placement {
-                let board = host.state.with(|state| state.board.clone()).await;
-                match board.keep_working_projects().await {
-                    Ok(projects) => projects,
-                    Err(error) => {
-                        tracing::error!(%error, "Cannot list keep-working boards");
-                        HashSet::new()
-                    }
-                }
-            } else {
-                HashSet::new()
-            };
+            let board = host.state.with(|state| state.board.clone()).await;
+            let keep_working_projects = board.keep_working_projects().await;
+
             let projects = host
                 .state
                 .with(move |state| {
@@ -398,17 +407,19 @@ pub(super) fn start_live_updates(
                         .flat_map(|projects| projects.keys())
                         .cloned()
                         .collect::<HashSet<_>>();
-                    if read_placement {
-                        projects.extend(keep_working_projects);
-                        projects.extend(state.lane_keep_working.borrow().keys().cloned());
+                    match keep_working_projects {
+                        Ok(ids) => projects.extend(ids),
+                        Err(error) => tracing::error!(%error, "Cannot list keep-working boards"),
                     }
+                    projects.extend(state.lane_keep_working.borrow().keys().cloned());
                     projects
                 })
                 .await;
             for project_id in projects {
                 if let Err(error) = host
-                    .board_command(
+                    .apply_board_command(
                         BoardCommandPayload::Read(BoardReadPayload { project_id }),
+                        BoardCaller::Refresh,
                         None,
                     )
                     .await
@@ -457,32 +468,6 @@ pub(super) fn start_live_updates(
         .spawn(move || runtime.block_on(worker))
         .map_err(|error| format!("cannot start board publication actor: {error}"))?;
     Ok(())
-}
-
-fn live_cards(state: &HostState) -> Result<Vec<(ProjectId, AgentStartPayload)>, String> {
-    let mut cards = Vec::new();
-    for start in state
-        .registry
-        .agent_ids()
-        .into_iter()
-        .filter_map(|id| state.registry.agent_handle(&id))
-        .map(|handle| handle.snapshot())
-        .filter(|start| start.parent_agent_id.is_none())
-        .filter(|start| start.origin != protocol::AgentOrigin::SwarmMember)
-    {
-        let Some(id) = start.project_id.as_ref() else {
-            continue;
-        };
-        let project = state
-            .project_store
-            .get(id)
-            .ok_or("live board card references a missing project")?;
-        cards.push((
-            project.parent_project_id().cloned().unwrap_or(project.id),
-            start,
-        ));
-    }
-    Ok(cards)
 }
 
 fn keep_working_agents(board: &BoardStatePayload) -> HashMap<AgentId, String> {

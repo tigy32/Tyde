@@ -177,13 +177,10 @@ pub(crate) async fn route_client_envelope(
             FrameKind::BoardCommand => {
                 let payload: protocol::BoardCommandPayload =
                     parse_payload(&envelope, "board_command")?;
-                host.subscribe_board(
-                    host_output_stream.path().clone(),
-                    crate::board::command_project(&payload).clone(),
-                )
-                .await
-                .map_err(|error| crate::error::AppError::invalid("board_command", error))?;
-                if let Err(error) = host.board_command(payload, None).await {
+                if let Err(error) = host
+                    .admit_client_board_command(payload, host_output_stream.clone())
+                    .await
+                {
                     host_output_stream
                         .send_value(
                             FrameKind::BoardError,

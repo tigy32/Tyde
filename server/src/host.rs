@@ -930,6 +930,7 @@ pub(crate) struct HostState {
     tychat: crate::tychat::TychatService,
     dots: crate::dots::DotsHandle,
     board: crate::board::BoardHandle,
+    board_requests: mpsc::Sender<board_host::BoardRequest>,
     /// Board projects each host stream follows, with the last state payload
     /// published to it. Fan-out skips a subscriber whose board did not change.
     board_subscriptions: HashMap<StreamPath, HashMap<ProjectId, Option<serde_json::Value>>>,
@@ -7534,20 +7535,7 @@ let custom_agents = &state.custom_agent_store;
         // restoration marker before the host registers the binding a close
         // reads, so a close in between would find no owner and withdraw a
         // marker the resumed card still needs.
-        let inflight_resume = match request.resume_session_id.as_ref() {
-            Some(session_id) => Some(
-                self.claim_inflight_resume(
-                    session_id,
-                    request.restoration.is_some(),
-                    request
-                        .restoration
-                        .as_ref()
-                        .and_then(|admission| admission.agent_id.clone()),
-                )
-                .await?,
-            ),
-            None => None,
-        };
+        let (inflight_resume, resume_checkpoint) = self.claim_inflight_resume(&request).await?;
 
         let (
             start,
@@ -7763,6 +7751,7 @@ self.state.with_async_gated_reply(move |state| Box::pin(async move {
                     resumed_identity,
                     &agent_control_mcp,
                     crate::agent::AgentActorRuntimeResources {
+                        resume_checkpoint,
                         tychat,
                         #[cfg(feature = "test-support")]
                         swarm_startup_test_gates,
@@ -8365,20 +8354,7 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((spawned_result, swarm_startup
         // restoration marker before the host registers the binding a close
         // reads, so a close in between would find no owner and withdraw a
         // marker the resumed card still needs.
-        let inflight_resume = match request.resume_session_id.as_ref() {
-            Some(session_id) => Some(
-                self.claim_inflight_resume(
-                    session_id,
-                    request.restoration.is_some(),
-                    request
-                        .restoration
-                        .as_ref()
-                        .and_then(|admission| admission.agent_id.clone()),
-                )
-                .await?,
-            ),
-            None => None,
-        };
+        let (inflight_resume, resume_checkpoint) = self.claim_inflight_resume(&request).await?;
 
         let session_store = {
             {
@@ -8457,6 +8433,7 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((spawned_result, swarm_startup
                                         None,
                                         &agent_control_mcp,
                                         crate::agent::AgentActorRuntimeResources {
+                                            resume_checkpoint,
                                             tychat,
                                             #[cfg(feature = "test-support")]
                                             swarm_startup_test_gates: Default::default(),
@@ -9843,6 +9820,7 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((spawned_result, swarm_startup
             for change in changes {
                 if let ProjectNotifyPayload::Delete { project } = &change {
                     for projects in state.board_subscriptions.values_mut() { projects.remove(&project.id); }
+                    state.lane_keep_working.send_if_modified(|projects| projects.remove(&project.id).is_some());
                 }
                 fan_out_project_notify(state, change);
             }
@@ -14730,7 +14708,7 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((
             if let Some(project_id) = published_owner {
                 self.board_command(
                     protocol::BoardCommandPayload::Read(protocol::BoardReadPayload { project_id }),
-                    None,
+                    crate::board::BoardCaller::Refresh,
                 )
                 .await
                 .map_err(|error| AppError::internal("close_agent", anyhow!(error.message)))?;
@@ -15213,10 +15191,14 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((
 
     async fn claim_inflight_resume(
         &self,
-        session_id: &SessionId,
-        require_restore_intent: bool,
-        restoring_agent: Option<AgentId>,
-    ) -> AppResult<InflightResumeClaim> {
+        request: &ResolvedSpawnRequest,
+    ) -> AppResult<(
+        Option<InflightResumeClaim>,
+        Option<Box<crate::store::session::SessionCheckpoint>>,
+    )> {
+        let Some(session_id) = request.resume_session_id.as_ref() else {
+            return Ok((None, None));
+        };
         let (ownership, store) = loop {
             let session_id = session_id.clone();
             let outcome =
@@ -15273,8 +15255,9 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((
                 std::ops::ControlFlow::Break(active) => active.cancelled().await,
             }
         };
-        if require_restore_intent {
+        if let Some(restoration) = &request.restoration {
             let id = session_id.clone();
+            let restoring_agent = restoration.agent_id.clone();
             let wanted = store
                 .read(move |store| store.agent_restoration_wanted(&id, restoring_agent.as_ref()))
                 .await
@@ -15286,7 +15269,21 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((
                 ));
             }
         }
-        Ok(ownership)
+        // An actor owns its final archive even when startup fails. Never give
+        // that ownership to an actor seeded from an unreadable checkpoint.
+        let checkpoint = store.checkpoint(session_id).await.map_err(|error| {
+            AppError::internal(
+                "spawn_agent",
+                anyhow!("Cannot restore session checkpoint: {error}"),
+            )
+        })?;
+        if checkpoint.is_none() && request.startup_failure.is_none() {
+            return Err(AppError::not_found(
+                "spawn_agent",
+                "Resumed session is missing",
+            ));
+        }
+        Ok((Some(ownership), checkpoint))
     }
 
     pub(crate) async fn subscribe_agent_status_changes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -17518,6 +17515,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
             .map_err(|error| {
                 format!("Cannot persist native-child session before activation: {error}")
             })?;
+        let timing = session_store.initial_timing(&session_id).await?;
 
         let (start, agent_handle, visibility, mut visibility_guard, mut creation_guard) = {
             {
@@ -17563,6 +17561,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                                     total_usage: total_usage_rx,
                                 },
                                 RelayAgentRuntimeResources {
+                                    timing,
                                     native_registration,
                                     parent_session_id,
                                     session_store: Arc::clone(&activation_session_store),
@@ -21300,7 +21299,6 @@ fn spawn_host_inner(
         .map(|snapshot| (snapshot.start.agent_id.clone(), snapshot))
         .collect();
     let session_store = Arc::new(SessionStoreHandle::new(session_store));
-    let board = crate::board::BoardHandle::new(Arc::clone(&session_store));
     let review_store = ReviewStore::new(Arc::clone(&session_store));
     let review_registry = ReviewRegistry::spawn(
         review_store,
@@ -21394,19 +21392,25 @@ fn spawn_host_inner(
     )?;
     let (settings_apply_tx, settings_apply_rx) = mpsc::unbounded_channel();
     let registry = AgentRegistry::new();
+    let board_agents = registry.subscribe_agent_control_discovery();
+    let board = crate::board::BoardHandle::new(
+        Arc::clone(&session_store),
+        project_store.clone(),
+        board_agents.clone(),
+    );
+    let (board_requests, board_request_rx) = mpsc::channel(32);
     let agent_control_discovery = crate::agent_control_mcp::AgentControlDiscovery::new(
         board.clone(),
         project_store.clone(),
         registry.subscribe_agent_control_discovery(),
         settings_store.subscribe_committed(),
     );
-    let board_changes = registry.subscribe_status_changes();
-    let board_agents = registry.subscribe_agent_control_discovery();
     let agent_status_transitions = registry.subscribe_status_transitions();
     let agent_turn_state_transitions = registry.subscribe_status_transitions();
     let (state, state_actor) = StateOwner::new(HostState {
         workbench_support,
         board,
+        board_requests,
         board_subscriptions: HashMap::new(),
         board_membership_changes: watch::channel(()).0,
         lane_keep_working: watch::channel(LaneKeepWorking::default()).0,
@@ -21608,7 +21612,7 @@ fn spawn_host_inner(
     state_actor.start()?;
     board_host::start_live_updates(
         WeakHostHandle::downgrade(&host),
-        board_changes,
+        board_request_rx,
         board_agents,
     )?;
     debug_host_binding.bind_host(&host)?;

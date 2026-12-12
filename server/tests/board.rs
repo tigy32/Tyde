@@ -320,20 +320,6 @@ async fn board_lanes_cards_tools_steering_and_restart() {
     else {
         panic!("project upsert")
     };
-    f.client
-        .workbench_create(WorkbenchCreatePayload {
-            parent_project_id: project.id.clone(),
-            branch: GitBranchName("board-flow".into()),
-            name: "Board workbench".into(),
-        })
-        .await
-        .expect("create workbench");
-    let frame = next_frame_matching_on(&mut f.client,"workbench",|frame| frame.kind == FrameKind::ProjectNotify && frame.parse_payload::<ProjectNotifyPayload>().is_ok_and(|p| matches!(p,ProjectNotifyPayload::Upsert { project: p } if p.parent_project_id() == Some(&project.id)))).await;
-    let ProjectNotifyPayload::Upsert { project: workbench } =
-        frame.parse_payload().expect("workbench notify")
-    else {
-        panic!("workbench upsert")
-    };
     let mut deleting = f.connect().await;
     let (entered, writing) = tokio::sync::oneshot::channel();
     let (release, settle) = std::sync::mpsc::channel();
@@ -386,6 +372,63 @@ async fn board_lanes_cards_tools_steering_and_restart() {
             panic!("board returned {:?} instead of queueing behind session storage", frame.kind);
         }
     }
+    // The viewer can still browse committed sessions on the very same
+    // connection, but cannot delete the project under the pending command.
+    f.client
+        .list_sessions(ListSessionsPayload::default())
+        .await
+        .expect("browse during queued board read");
+    let before: SessionListPayload =
+        next_frame_matching_on(&mut f.client, "unblocked session list", |frame| {
+            frame.kind == FrameKind::SessionList
+        })
+        .await
+        .parse_payload()
+        .expect("session list before commit");
+    assert!(
+        before
+            .sessions
+            .iter()
+            .any(|session| session.id.0 == "saved")
+    );
+    f.client
+        .project_delete(ProjectDeletePayload {
+            id: project.id.clone(),
+        })
+        .await
+        .expect("request deletion during board read");
+    let refused: CommandErrorPayload =
+        next_frame_matching_on(
+            &mut f.client,
+            "project in use by pending board command",
+            |frame| {
+                (frame.kind == FrameKind::CommandError
+                    && frame
+                        .parse_payload::<CommandErrorPayload>()
+                        .is_ok_and(|error| error.request_kind == FrameKind::ProjectDelete))
+                    || (frame.kind == FrameKind::ProjectOperation
+                        && frame.parse_payload::<ProjectOperationPayload>().is_ok_and(
+                            |operation| matches!(operation.mutation, ProjectMutation::Delete(_)),
+                        ))
+            },
+        )
+        .await
+        .parse_payload()
+        .expect("project deletion must conflict with board read");
+    assert_eq!(refused.code, CommandErrorCode::Conflict);
+    f.client
+        .project_rename(ProjectRenamePayload {
+            id: project.id.clone(),
+            name: "Renamed board".into(),
+        })
+        .await
+        .expect("rename with a parked board reader");
+    let renamed = next_frame_matching_on(&mut f.client, "rename does not need exclusive board access", |frame| {
+        frame.kind == FrameKind::CommandError ||
+            (frame.kind == FrameKind::ProjectNotify && matches!(frame.parse_payload::<ProjectNotifyPayload>(),
+                Ok(ProjectNotifyPayload::Upsert { project: entry }) if entry.id == project.id && entry.name == "Renamed board"))
+    }).await;
+    assert_eq!(renamed.kind, FrameKind::ProjectNotify);
     release.send(()).expect("release session commit");
     drop(commit);
     let frame =
@@ -417,6 +460,20 @@ async fn board_lanes_cards_tools_steering_and_restart() {
         ["Active", "Done"]
     );
     assert!(!board.customized);
+    f.client
+        .workbench_create(WorkbenchCreatePayload {
+            parent_project_id: project.id.clone(),
+            branch: GitBranchName("board-flow".into()),
+            name: "Board workbench".into(),
+        })
+        .await
+        .expect("create workbench");
+    let frame = next_frame_matching_on(&mut f.client,"workbench",|frame| frame.kind == FrameKind::ProjectNotify && frame.parse_payload::<ProjectNotifyPayload>().is_ok_and(|p| matches!(p,ProjectNotifyPayload::Upsert { project: p } if p.parent_project_id() == Some(&project.id)))).await;
+    let ProjectNotifyPayload::Upsert { project: workbench } =
+        frame.parse_payload().expect("workbench notify")
+    else {
+        panic!("workbench upsert")
+    };
     let (mut a, before) = spawn(&mut f, &project.id, "Card A").await;
     assert!(!before.contains("Lanes. Call tyde_board_read"));
     let caller = f.agent_control_caller(&a.new_agent.agent_id).await;

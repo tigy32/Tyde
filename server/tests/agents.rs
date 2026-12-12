@@ -4627,20 +4627,67 @@ async fn task_native_accounting_updates_after_idle_and_restores_known_zero() {
         pending.total.status,
         TaskTokenUsageStatus::Unavailable { .. }
     ));
+    let database =
+        server::store::session::SessionStore::database_path(&fixture.session_store_path());
+    let faults = rusqlite::Connection::open(&database).expect("open native session store");
+    faults
+        .execute_batch(
+            "CREATE TRIGGER reject_metadata BEFORE UPDATE OF record ON sessions
+         BEGIN SELECT RAISE(ABORT, 'unexpected session metadata write'); END;",
+        )
+        .expect("make session metadata read-only for the delayed sample");
     gate.release_one();
-    let reported = expect_task_token_usage_matching(
+    let reported: TaskTokenUsagePayload = fixture::next_logical_frame_matching_on(
+        &mut fixture.client,
+        "late native zero despite read-only metadata",
+        |env| {
+            (env.kind == FrameKind::AgentError && env.stream == agent.instance_stream)
+                || (env.kind == FrameKind::TaskTokenUsage
+                    && env
+                        .parse_payload::<TaskTokenUsagePayload>()
+                        .is_ok_and(|payload| {
+                            payload.root_agent_id == agent.agent_id
+                                && matches!(payload.total.status, TaskTokenUsageStatus::Known)
+                        }))
+        },
+    )
+    .await
+    .parse_payload()
+    .expect("late native sample must not stop the agent");
+    faults
+        .execute_batch("DROP TRIGGER reject_metadata;")
+        .expect("remove injected fault");
+    drop(faults);
+    assert_known_task_scope(&reported.self_usage, 0);
+    let observed = expect_task_token_usage_matching(
         &mut observer,
         &agent.agent_id,
-        "late native zero",
+        "late native zero on a second connection",
         |payload| matches!(payload.total.status, TaskTokenUsageStatus::Known),
     )
     .await;
-    assert_known_task_scope(&reported.self_usage, 0);
+    assert_known_task_scope(&observed.self_usage, 0);
     let session = reported.root_session_id.expect("native session");
     drop(reservation);
     let first_restart_discovery = discovery.clone();
     let bootstrap = fixture
         .restart_host_with_runtime_config(move |config| {
+            // Reproduce the previous on-disk layout with a real settled
+            // checkpoint between the old host's shutdown and the new open.
+            rusqlite::Connection::open(&database)
+                .expect("open retired session store")
+                .execute_batch(
+                    "UPDATE sessions SET record=json_set(sessions.record,
+                        '$.task_usage_accounting',json(a.accounting),
+                        '$.model_request_usage',json(a.native_usage),
+                        '$.task_timing',json(t.record))
+                     FROM session_accounting a JOIN session_timing t USING(id)
+                     WHERE a.id=sessions.id;
+                     DROP TABLE session_accounting;
+                     DROP TABLE session_timing;
+                     PRAGMA user_version=2;",
+                )
+                .expect("seed v2 inline checkpoints");
             config
                 .mock_backend_discovery
                 .insert(BackendKind::Codex, first_restart_discovery);
@@ -14842,12 +14889,90 @@ async fn held_resume_does_not_block_later_connection_request() {
         "resume source AgentClosed",
     )
     .await;
-    expect_no_event(
+    fixture
+        .host_for_test()
+        .await_agent_close_settlement_for_test(&original.agent_id)
+        .await
+        .expect("close and usage archive settled");
+    fixture
+        .client
+        .list_sessions(ListSessionsPayload {
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("request post-close session list");
+    let barrier = fixture::next_logical_frame_matching_on(
         &mut fixture.client,
-        Duration::from_millis(50),
-        "resume source close drain",
+        "post-close session list without duplicate close or error",
+        |frame| {
+            matches!(
+                frame.kind,
+                FrameKind::AgentClosed | FrameKind::AgentError | FrameKind::CommandError
+            ) || (frame.kind == FrameKind::SessionList
+                && frame
+                    .parse_payload::<SessionListPayload>()
+                    .is_ok_and(|page| page.page.limit == Some(1)))
+        },
     )
     .await;
+    assert_eq!(barrier.kind, FrameKind::SessionList);
+    let database =
+        server::store::session::SessionStore::database_path(&fixture.session_store_path());
+    fixture
+        .restart_host_with_runtime_config(|_| {
+            rusqlite::Connection::open(&database)
+                .expect("open retired session store")
+                .execute_batch(
+                    "UPDATE session_timing SET record='!' || record;
+             UPDATE session_accounting SET accounting='!' || accounting;",
+                )
+                .expect("corrupt the closed session checkpoints");
+        })
+        .await;
+    for (kind, repair) in [
+        (
+            "timing checkpoint",
+            "UPDATE session_timing SET record=substr(record,2)",
+        ),
+        (
+            "accounting checkpoint",
+            "UPDATE session_accounting SET accounting=substr(accounting,2)",
+        ),
+    ] {
+        fixture
+            .client
+            .spawn_agent(SpawnAgentPayload {
+                launch_context: protocol::AgentLaunchContext::Standard,
+                name: None,
+                custom_agent_id: None,
+                parent_agent_id: None,
+                project_id: None,
+                params: SpawnAgentParams::Resume {
+                    session_id: session_id.clone(),
+                    prompt: None,
+                },
+            })
+            .await
+            .expect("request resume with damaged checkpoint");
+        let error: CommandErrorPayload = fixture::next_logical_frame_matching_on(
+            &mut fixture.client,
+            "reject unreadable session before assigning archive ownership",
+            |frame| matches!(frame.kind, FrameKind::CommandError | FrameKind::NewAgent),
+        )
+        .await
+        .parse_payload()
+        .expect("corrupt checkpoint must reject resume");
+        assert_eq!(error.code, CommandErrorCode::Internal);
+        assert!(
+            error.message.contains(kind),
+            "identify the unavailable checkpoint"
+        );
+        rusqlite::Connection::open(&database)
+            .expect("open isolated session store")
+            .execute_batch(repair)
+            .expect("repair only the injected damage");
+    }
 
     let startup_gate = fixture
         .host_for_test()

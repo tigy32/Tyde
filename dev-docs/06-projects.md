@@ -528,9 +528,13 @@ provides the typed client send path):
 - `Remove` removes a closed, retained card and releases its children into its
   lane. Close a live agent with the existing close-agent command first.
 
-Every successful command and subsequent live-agent change emits a complete
-`BoardStatePayload` to board subscribers. Mutations commit and publish in the
-host actor's order. `BoardErrorPayload` (`FrameKind::BoardError`) reports typed
+Explicit commands return a complete `BoardStatePayload`. The connection keeps
+dispatching requests after enqueue; a full queue rejects new client commands
+with a typed error. The board actor excludes removal of the target project
+through publication, waits on storage outside the host-state owner and publishes
+snapshots in commit order. It refreshes subscriptions when agents join, leave
+or change metadata, not on ordinary activity.
+`BoardErrorPayload` (`FrameKind::BoardError`) reports typed
 `StaleVersion`, `InvalidInput`, `NotFound`, `Forbidden`, or `Storage` failures;
 rejected commands do not mutate state. A stale move is not silently retried. A live subscription storage failure emits
 `BoardError` and terminates that project's subscription; stale state is not
@@ -540,11 +544,13 @@ Boards belong to standalone parent projects. Workbench IDs canonicalize to the
 parent board. Only top-level agents are cards; swarm members are not. The server supplies default
 locations and complete card projections; clients must not reconstruct them.
 `live_agents` carries current agent metadata, never persisted board state.
-`navigation` explicitly distinguishes live chats, saved sessions and unavailable
-chats, including cards whose workbench and session were removed.
+`navigation` is built for visible live cards only. Closed cards retain their
+placement without loading their saved sessions for a board refresh.
 
-`server/src/board.rs` is a single leaf actor with an owned SQLite connection to
+`server/src/board.rs` uses the session writer for reconciliation and edits in
 `sessions.sqlite3`: `board_lanes`, `board_versions`, `board_cards`, `board_moves`.
+It reads live identities and permissions from registry publications after writer
+admission. Tool discovery reads just the board version on a reader connection.
 Default lanes (Active, Done) are synthesized only when none have been stored.
 Ordinary chats and reads create no board rows. A first move or nesting retains
 the involved cards; rows contain identity, placement, title and history, never

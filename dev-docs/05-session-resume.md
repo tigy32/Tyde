@@ -252,7 +252,13 @@ The existing `TYDE_SESSION_STORE_PATH` setting still identifies the legacy JSON
 location (default `~/.tyde/sessions.json`). The database is the adjacent path with
 the extension replaced by `.sqlite3` (default `~/.tyde/sessions.sqlite3`).
 
-- `sessions`: one JSON record per session, keyed by session ID.
+- `sessions`: one metadata record per session, keyed by session ID. Listing
+  reads only metadata, releasing its SQLite snapshot before backend checks.
+- `session_timing`: the latest timing trace. Tool boundaries update only
+  this row, independent of the size of the request ledger.
+- `session_accounting`: the usage ledger and native usage checkpoint, saved
+  together. Archiving saves both checkpoints and the archive atomically.
+  Session deletion cascades to both checkpoint tables, not the usage archive.
 - `session_tasks`: one task-list JSON document per session.
 - `agent_recovery_states`: durable turn/queue custody per agent; the session
   record projects the selected restoration owner's state. Other open cards
@@ -276,6 +282,13 @@ writer mutex, so an uncommitted transaction cannot expose partial state or make
 session reads wait for its flush. The writer connection stays open to avoid a
 last-connection checkpoint after every operation. Transaction timings and row
 counts are logged without session identifiers or conversation content.
+Commit time is reported separately from total transaction time.
+The standalone server batches tracing on a separate worker: a stalled stderr
+file must not stall requests. If the bounded diagnostics queue fills it drops
+log lines, reporting the cumulative loss when output resumes. Output errors
+are returned to the host owner at shutdown. This queue never carries session
+data or protocol frames. On Unix, a shutdown signal can also interrupt the
+stdio reader without waiting for a connected client to close input.
 
 This does not make saturated storage fast. Commits still await durable storage,
 reads can still experience disk latency, and broader host critical sections in
@@ -316,6 +329,13 @@ archived in SQLite as well as retained in the original file. Unknown top-level
 record fields survive import and later session updates. Once imported, SQLite
 is authoritative: later starts do not merge or overwrite it with stale JSON.
 An unsupported newer database schema fails closed.
+
+Schema 3 extracts inline timing and accounting checkpoints from older records
+and validates them before removing the inline fields, all in the same upgrade
+transaction. Older SQLite-based hosts cannot open the upgraded database.
+Resume reads both checkpoints together before admitting an actor. Unreadable
+state rejects the request, so a failed startup cannot archive empty counters
+or timing over the original data.
 
 Stop all older Tyde processes sharing this directory before upgrading. Older
 binaries only understand JSON and must not run alongside SQLite writers. The

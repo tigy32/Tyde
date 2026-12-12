@@ -171,6 +171,13 @@ pub(crate) enum TaskAccountingSource {
     NativeAbsolute,
 }
 
+pub(crate) struct SessionCheckpoint {
+    pub timing: protocol::AgentTimingTrace,
+    pub record: SessionRecord,
+    pub accounting: Option<protocol::TaskUsageAccounting>,
+    pub native_usage: Option<protocol::ModelRequestTokenUsage>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum StoredReplacement {
     Held(protocol::SendMessagePayload),
@@ -185,17 +192,11 @@ pub struct SessionRecord {
     #[serde(default)]
     pub task_usage_generation_floor: u64,
     #[serde(default)]
-    pub task_usage_accounting: Option<protocol::TaskUsageAccounting>,
-    #[serde(default)]
     pub(crate) task_accounting_source: Option<TaskAccountingSource>,
-    #[serde(default)]
-    pub task_timing: protocol::AgentTimingTrace,
     #[serde(default)]
     pub accounting_history_incomplete: bool,
     #[serde(default)]
     pub accounting_session_shared: bool,
-    #[serde(default)]
-    pub model_request_usage: Option<protocol::ModelRequestTokenUsage>,
     #[serde(default)]
     pub tyde_permissions: protocol::AgentTydePermissions,
     #[serde(default)]
@@ -282,6 +283,14 @@ pub struct SessionStore {
     pub(super) writer: Mutex<Connection>,
 }
 
+#[derive(Debug)]
+enum SessionWrite {
+    Ownership,
+    Timing,
+    Accounting,
+    UsageArchive,
+}
+
 impl SessionStore {
     pub fn load(path: PathBuf) -> Result<Self, String> {
         Self::load_with_migration(path).map(|(store, _)| store)
@@ -322,6 +331,9 @@ impl SessionStore {
         connection
             .pragma_update(None, "synchronous", "FULL")
             .map_err(sql_error)?;
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(sql_error)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
@@ -340,7 +352,7 @@ impl SessionStore {
                     .pragma_update(None, "user_version", 1)
                     .map_err(sql_error)?;
             }
-            1 | 2 => {}
+            1..=3 => {}
             _ => return Err("session database schema is newer than this server".to_owned()),
         }
         transaction
@@ -352,10 +364,13 @@ impl SessionStore {
                  CREATE TABLE IF NOT EXISTS task_usage_archive (agent_id TEXT PRIMARY KEY NOT NULL, session_id TEXT UNIQUE, record TEXT NOT NULL);",
             )
             .map_err(sql_error)?;
-        if version < 2 {
-            migrate_agent_recovery_ownership(&transaction)?;
+        if version < 3 {
+            migrate_session_checkpoints(&transaction)?;
+            if version < 2 {
+                migrate_agent_recovery_ownership(&transaction)?;
+            }
             transaction
-                .pragma_update(None, "user_version", 2)
+                .pragma_update(None, "user_version", 3)
                 .map_err(sql_error)?;
         }
         let purged = {
@@ -403,6 +418,70 @@ impl SessionStore {
 
     pub fn get(&self, id: &SessionId) -> Option<SessionRecord> {
         self.get_result(id).ok().flatten()
+    }
+
+    fn checkpoint(&self, id: &SessionId) -> Result<Option<Box<SessionCheckpoint>>, String> {
+        let row = self
+            .reader()?
+            .query_row(
+                "SELECT s.record, a.id IS NOT NULL, a.accounting, a.native_usage, t.record
+             FROM sessions s LEFT JOIN session_accounting a USING(id)
+             LEFT JOIN session_timing t USING(id) WHERE s.id=?1",
+                [&id.0],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some((json, has_accounting, accounting, native, timing)) = row else {
+            return Ok(None);
+        };
+        let record: SessionRecord = decode_document(&json, "session metadata")?;
+        if record.id != *id {
+            return Err("session record ID differs from its key".to_owned());
+        }
+        if !has_accounting {
+            return Err("Session accounting checkpoint is missing".to_owned());
+        }
+        Ok(Some(Box::new(SessionCheckpoint {
+            record,
+            timing: decode_document(
+                &timing.ok_or("Session timing checkpoint is missing")?,
+                "timing checkpoint",
+            )?,
+            accounting: decode_optional_checkpoint(accounting)?,
+            native_usage: decode_optional_checkpoint(native)?,
+        })))
+    }
+
+    pub(crate) fn save_task_timing(
+        &self,
+        id: &SessionId,
+        trace: &protocol::AgentTimingTrace,
+    ) -> Result<(), String> {
+        self.write_transaction(SessionWrite::Timing, |transaction| {
+            write_timing(transaction, id, trace)?;
+            Ok(((), true))
+        })
+    }
+
+    pub(crate) fn save_model_request_checkpoint(
+        &self,
+        id: &SessionId,
+        usage: &protocol::ModelRequestTokenUsage,
+        accounting: &protocol::TaskUsageAccounting,
+    ) -> Result<(), String> {
+        self.write_transaction(SessionWrite::Accounting, |transaction| {
+            write_accounting(transaction, id, accounting, Some(usage))?;
+            Ok(((), true))
+        })
     }
 
     pub fn get_task_list(&self, id: &SessionId) -> Option<TaskList> {
@@ -459,12 +538,9 @@ impl SessionStore {
                 .or_insert_with(|| SessionRecord {
                     board_card_id: None,
                     task_usage_generation_floor: 0,
-                    task_usage_accounting: None,
                     task_accounting_source: None,
-                    task_timing: Default::default(),
                     accounting_history_incomplete: false,
                     accounting_session_shared: false,
-                    model_request_usage: None,
                     tyde_permissions: Default::default(),
                     origin: None,
                     swarm_membership: swarm_membership.clone(),
@@ -689,7 +765,7 @@ impl SessionStore {
         restoration: Option<SessionRestoreState>,
         parent_agent_id: Option<protocol::AgentId>,
     ) -> Result<AgentRecoveryState, String> {
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             if agent_close_recorded(transaction, agent)? {
                 return Err("Agent recovery binding was closed".to_owned());
             }
@@ -847,7 +923,7 @@ impl SessionStore {
         restore_state: SessionRestoreState,
         parent_agent_id: Option<protocol::AgentId>,
     ) -> Result<(), String> {
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             let original = read_raw_records(transaction, &[session_id])?;
             let mut records = decode_records(&original)?;
             let record = records
@@ -883,7 +959,7 @@ impl SessionStore {
         sessions: &HashSet<SessionId>,
         survivors: &HashMap<SessionId, Vec<SessionRestoreState>>,
     ) -> Result<(), String> {
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             for agent in agents {
                 transaction
                     .execute(
@@ -986,7 +1062,7 @@ impl SessionStore {
     where
         F: FnOnce(&mut SessionRecord),
     {
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             if agent_close_recorded(transaction, agent)? {
                 return Ok(((), false));
             }
@@ -1039,7 +1115,7 @@ impl SessionStore {
         if session_ids.is_empty() {
             return Ok(());
         }
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             let original = read_raw_records(transaction, &session_ids.iter().collect::<Vec<_>>())?;
             let mut records = decode_records(&original)?;
             let mut changed = false;
@@ -1084,7 +1160,7 @@ impl SessionStore {
     }
 
     pub fn detach_project(&self, project_id: &ProjectId) -> Result<Vec<SessionId>, String> {
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             let original = read_raw_records(transaction, &[])?;
             let mut records = decode_records(&original)?;
             let mut detached = Vec::new();
@@ -1167,7 +1243,7 @@ impl SessionStore {
         &self,
         mut reset: protocol::TaskUsageReset,
     ) -> Result<protocol::TaskUsageReset, String> {
-        self.reservation_transaction(move |transaction| {
+        self.write_transaction(SessionWrite::Ownership, move |transaction| {
             // Actor snapshots can arrive out of order; committed exclusions never move backwards.
             let mut query = transaction
                 .prepare("SELECT record FROM task_usage_resets ORDER BY id DESC")
@@ -1317,7 +1393,7 @@ impl SessionStore {
         &self,
         mut snapshot: protocol::TaskAgentUsageSnapshot,
     ) -> Result<(), String> {
-        self.reservation_transaction(move |transaction| {
+        self.write_transaction(SessionWrite::UsageArchive, move |transaction| {
             #[cfg(feature = "test-support")]
             commit_hooks::archive(&self.path)?;
 
@@ -1349,9 +1425,8 @@ impl SessionStore {
                         snapshot.timing = Default::default();
                     }
                     record.task_usage_generation_floor = record.task_usage_generation_floor.max(generation_floor);
-                    record.task_usage_accounting = Some(snapshot.accounting.clone());
-                    record.task_timing = snapshot.timing.clone();
-                    if let Some(usage) = snapshot.native_usage.as_ref() { record.model_request_usage = Some(usage.clone()); }
+                    write_accounting(transaction, session, &snapshot.accounting, snapshot.native_usage.as_ref())?;
+                    write_timing(transaction, session, &snapshot.timing)?;
                     record.accounting_history_incomplete |= match &snapshot.usage {
                         protocol::TaskTokenUsageScope::Partial { reasons, .. } => reasons.contains(&protocol::TaskTokenUsageUnavailableReason::AccountingHistoryIncomplete),
                         protocol::TaskTokenUsageScope::Unavailable { reason } => *reason == protocol::TaskTokenUsageUnavailableReason::AccountingHistoryIncomplete,
@@ -1646,33 +1721,54 @@ impl SessionStore {
         scope: SessionListScope,
         backend_storage: &crate::backend::BackendStorage,
     ) -> Result<Vec<SessionSummary>, String> {
-        let records = read_records(&self.reader()?, &[])?;
-        let mut summaries: Vec<SessionSummary> = records
-            .values()
-            .filter(|record| session_record_matches_scope(record, scope))
-            .map(|record| {
-                let resumable = session_record_is_resumable(record, backend_storage);
-                SessionSummary {
-                    id: record.id.clone(),
+        let mut summaries = Vec::new();
+        {
+            let connection = self.reader()?;
+            let mut query = connection
+                .prepare("SELECT id, record FROM sessions")
+                .map_err(sql_error)?;
+            let mut rows = query.query([]).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                let json: String = row.get(1).map_err(sql_error)?;
+                let record: SessionRecord = decode_document(&json, "session metadata")?;
+                if record.id.0 != row.get::<_, String>(0).map_err(sql_error)? {
+                    return Err("session record ID differs from its key".to_owned());
+                }
+                let summary = SessionSummary {
+                    id: record.id,
                     backend_kind: record.backend_kind,
-                    launch_profile_id: record.launch_profile_id.clone(),
-                    workspace_roots: record.workspace_roots.clone(),
-                    project_id: record.project_id.clone(),
-                    alias: record.alias.clone(),
-                    user_alias: record.user_alias.clone(),
-                    parent_id: record.parent_id.clone(),
+                    launch_profile_id: record.launch_profile_id,
+                    workspace_roots: record.workspace_roots,
+                    project_id: record.project_id,
+                    alias: record.alias,
+                    user_alias: record.user_alias,
+                    parent_id: record.parent_id,
                     created_at_ms: record.created_at_ms,
                     updated_at_ms: record.updated_at_ms,
                     message_count: record.message_count,
                     token_count: record.token_count,
-                    resumable,
-                    compacted_from_session_id: record.compacted_from_session_id.clone(),
-                    compacted_to_session_id: record.compacted_to_session_id.clone(),
+                    resumable: record.resumable,
+                    compacted_from_session_id: record.compacted_from_session_id,
+                    compacted_to_session_id: record.compacted_to_session_id,
                     compacted_at_ms: record.compacted_at_ms,
-                    compaction_summary_preview: record.compaction_summary_preview.clone(),
+                    compaction_summary_preview: record.compaction_summary_preview,
+                };
+                if session_summary_matches_scope(&summary, scope) {
+                    summaries.push(summary);
                 }
-            })
-            .collect();
+            }
+        }
+        // Backend storage can touch the filesystem; release the WAL snapshot first.
+        for summary in &mut summaries {
+            summary.resumable = crate::backend::stored_session_is_resumable(
+                summary.backend_kind,
+                &summary.id,
+                summary.resumable,
+                summary.parent_id.is_some(),
+                summary.compacted_to_session_id.is_some(),
+                backend_storage,
+            );
+        }
         summaries.sort_by_key(|summary| Reverse(summary.updated_at_ms));
         Ok(summaries)
     }
@@ -1683,7 +1779,7 @@ impl SessionStore {
         &self,
         mut reservation: StartupReservation,
     ) -> Result<Vec<protocol::QueuedMessageEntry>, String> {
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             if agent_close_recorded(transaction, &reservation.agent_id)? {
                 return Err("Agent startup was closed".to_owned());
             }
@@ -1700,7 +1796,7 @@ impl SessionStore {
         agent_id: &protocol::AgentId,
         update: impl FnOnce(&mut StartupReservation),
     ) -> Result<(), String> {
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             if agent_close_recorded(transaction, agent_id)? {
                 return Ok(((), false));
             }
@@ -1716,7 +1812,7 @@ impl SessionStore {
         &self,
         agent_id: &protocol::AgentId,
     ) -> Result<(), String> {
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             let removed = transaction
                 .execute(
                     "DELETE FROM startup_reservations WHERE id=?1",
@@ -1753,7 +1849,7 @@ impl SessionStore {
         restore_state: Option<SessionRestoreState>,
         parent_agent_id: Option<protocol::AgentId>,
     ) -> Result<(), String> {
-        self.reservation_transaction(|transaction| {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
             if agent_close_recorded(transaction, agent_id)? {
                 return Ok(((), false));
             }
@@ -1795,8 +1891,9 @@ impl SessionStore {
         })
     }
 
-    fn reservation_transaction<T>(
+    fn write_transaction<T>(
         &self,
+        kind: SessionWrite,
         body: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, bool), String>,
     ) -> Result<T, String> {
         let queued_at = Instant::now();
@@ -1811,8 +1908,18 @@ impl SessionStore {
         if wrote {
             commit_hooks::run(&self.path, &[])?;
         }
+        let committing = Instant::now();
         transaction.commit().map_err(sql_error)?;
-        tracing::info!(target: "server::session_transaction", wrote, mutex_wait_ms = locked_at.duration_since(queued_at).as_millis(), begin_wait_ms = entered_at.duration_since(locked_at).as_millis(), transaction_ms = entered_at.elapsed().as_millis(), "committed ownership transaction");
+        let committed = Instant::now();
+        drop(connection);
+        tracing::info!(target: "server::session_transaction",
+            ?kind, wrote,
+            mutex_wait_ms = locked_at.duration_since(queued_at).as_millis(),
+            begin_wait_ms = entered_at.duration_since(locked_at).as_millis(),
+            commit_ms = committed.duration_since(committing).as_millis(),
+            transaction_ms = committed.duration_since(entered_at).as_millis(),
+            "committed session write"
+        );
         Ok(result)
     }
 
@@ -1878,12 +1985,16 @@ impl SessionStore {
         if writes > 0 {
             commit_hooks::run(&self.path, &withdrawn)?;
         }
+        let committing = Instant::now();
         transaction.commit().map_err(sql_error)?;
+        let committed = Instant::now();
+        drop(connection);
         tracing::info!(target: "server::session_transaction",
+            commit_ms = committed.duration_since(committing).as_millis(),
             read_ms = read.duration_since(acquired).as_millis(),
             decode_ms = decoded.duration_since(read).as_millis(),
             wait_ms = acquired.duration_since(started).as_millis(),
-            transaction_ms = acquired.elapsed().as_millis(),
+            transaction_ms = committed.duration_since(acquired).as_millis(),
             records_written = writes,
             "committed session transaction"
         );
@@ -1999,8 +2110,9 @@ impl SessionStoreHandle {
                 let worker_ms = queued_at.elapsed().as_millis();
                 let operation_at = Instant::now();
                 let result = operation(&store);
-                tracing::info!(target: "server::session_transaction", kind = kind.as_str(), admission_ms, worker_ms, operation_ms = operation_at.elapsed().as_millis(), success = result.is_ok(), "session storage operation settled");
+                let operation_ms = operation_at.elapsed().as_millis();
                 drop(permit);
+                tracing::info!(target: "server::session_transaction", kind = kind.as_str(), admission_ms, worker_ms, operation_ms, success = result.is_ok(), "session storage operation settled");
                 result
             })
             .await
@@ -2016,6 +2128,25 @@ impl SessionStoreHandle {
         let session_id = session_id.clone();
         self.call(move |store| store.update(&session_id, update))
             .await
+    }
+
+    pub(crate) async fn checkpoint(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<Box<SessionCheckpoint>>, String> {
+        let id = id.clone();
+        self.read(move |store| store.checkpoint(&id)).await
+    }
+
+    pub(crate) async fn initial_timing(
+        &self,
+        id: &SessionId,
+    ) -> Result<protocol::AgentTimingTrace, String> {
+        Ok(self
+            .checkpoint(id)
+            .await?
+            .ok_or("Missing session for timing")?
+            .timing)
     }
 
     pub async fn list(&self) -> Result<Vec<SessionRecord>, String> {
@@ -2355,7 +2486,7 @@ fn read_raw_records(
 fn decode_records(raw: &HashMap<String, Value>) -> Result<HashMap<String, SessionRecord>, String> {
     raw.iter()
         .map(|(id, value)| {
-            let mut record: SessionRecord = serde_json::from_value(value.clone())
+            let mut record = SessionRecord::deserialize(value)
                 .map_err(|error| format!("decode session record: {error}"))?;
             if record.id.0 != *id {
                 return Err("session record ID differs from its key".to_owned());
@@ -2414,9 +2545,129 @@ fn write_records(
             continue;
         }
         transaction.execute("INSERT INTO sessions (id, record) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET record=excluded.record", params![id, value.to_string()]).map_err(sql_error)?;
+        if !original.contains_key(&id) {
+            transaction
+                .execute("INSERT INTO session_accounting(id) VALUES (?1)", [&id])
+                .map_err(sql_error)?;
+            transaction
+                .execute(
+                    "INSERT INTO session_timing(id,record) VALUES (?1,?2)",
+                    params![id, initial_timing()?],
+                )
+                .map_err(sql_error)?;
+        }
         writes += 1;
     }
     Ok(writes)
+}
+
+fn decode_document<T: serde::de::DeserializeOwned>(json: &str, kind: &str) -> Result<T, String> {
+    serde_json::from_str(json).map_err(|error| {
+        format!(
+            "Cannot decode {kind}: {:?} at {}:{}",
+            error.classify(),
+            error.line(),
+            error.column()
+        )
+    })
+}
+
+fn decode_optional_checkpoint<T: serde::de::DeserializeOwned>(
+    json: Option<String>,
+) -> Result<Option<T>, String> {
+    json.as_deref()
+        .map(|value| decode_document(value, "accounting checkpoint"))
+        .transpose()
+}
+
+fn initial_timing() -> Result<String, String> {
+    serde_json::to_string(&protocol::AgentTimingTrace::default())
+        .map_err(|error| format!("encode initial session timing: {error}"))
+}
+
+fn migrate_session_checkpoints(transaction: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    transaction
+        .execute_batch(
+            "CREATE TABLE session_accounting (
+             id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             accounting TEXT, native_usage TEXT
+         );
+         CREATE TABLE session_timing (
+             id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             record TEXT NOT NULL
+         );
+         INSERT INTO session_accounting
+             SELECT id, NULLIF(record -> '$.task_usage_accounting','null'),
+                    NULLIF(record -> '$.model_request_usage','null') FROM sessions;",
+        )
+        .map_err(sql_error)?;
+    transaction.execute(
+        "INSERT INTO session_timing SELECT id, COALESCE(record -> '$.task_timing', ?1) FROM sessions",
+        [initial_timing()?],
+    ).map_err(sql_error)?;
+    // Validate the extracted documents before retiring the inline fields.
+    let mut query = transaction.prepare(
+        "SELECT a.accounting, a.native_usage, t.record FROM session_accounting a JOIN session_timing t USING(id)"
+    ).map_err(sql_error)?;
+    let mut rows = query.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        decode_optional_checkpoint::<protocol::TaskUsageAccounting>(
+            row.get(0).map_err(sql_error)?,
+        )?;
+        decode_optional_checkpoint::<protocol::ModelRequestTokenUsage>(
+            row.get(1).map_err(sql_error)?,
+        )?;
+        decode_document::<protocol::AgentTimingTrace>(
+            &row.get::<_, String>(2).map_err(sql_error)?,
+            "timing checkpoint",
+        )?;
+    }
+    transaction.execute(
+        "UPDATE sessions SET record=json_remove(record,'$.task_usage_accounting','$.model_request_usage','$.task_timing')",
+        [],
+    ).map_err(sql_error)?;
+    Ok(())
+}
+
+fn write_timing(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &SessionId,
+    timing: &protocol::AgentTimingTrace,
+) -> Result<(), String> {
+    let json =
+        serde_json::to_string(timing).map_err(|error| format!("encode task timing: {error}"))?;
+    let rows = transaction
+        .execute(
+            "UPDATE session_timing SET record=?2 WHERE id=?1",
+            params![id.0, json],
+        )
+        .map_err(sql_error)?;
+    if rows != 1 {
+        return Err("Session timing checkpoint is missing".into());
+    }
+    Ok(())
+}
+
+fn write_accounting(
+    transaction: &rusqlite::Transaction<'_>,
+    id: &SessionId,
+    accounting: &protocol::TaskUsageAccounting,
+    native_usage: Option<&protocol::ModelRequestTokenUsage>,
+) -> Result<(), String> {
+    let accounting = serde_json::to_string(accounting)
+        .map_err(|error| format!("encode task accounting: {error}"))?;
+    let native = native_usage
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| format!("encode native usage: {error}"))?;
+    let rows = transaction.execute(
+        "UPDATE session_accounting SET accounting=?2, native_usage=COALESCE(?3,native_usage) WHERE id=?1",
+        params![id.0, accounting, native],
+    ).map_err(sql_error)?;
+    if rows != 1 {
+        return Err("Session accounting checkpoint is missing".into());
+    }
+    Ok(())
 }
 
 fn read_agent_recovery(
@@ -2614,17 +2865,15 @@ fn write_reservation(
 }
 
 fn merge_record(value: &mut Value, record: &SessionRecord) -> Result<(), String> {
-    let encoded =
-        serde_json::to_value(record).map_err(|error| format!("encode session: {error}"))?;
+    let Value::Object(encoded) =
+        serde_json::to_value(record).map_err(|error| format!("encode session: {error}"))?
+    else {
+        return Err("encoded session must be an object".to_owned());
+    };
     let object = value
         .as_object_mut()
         .ok_or("session record must be an object")?;
-    object.extend(
-        encoded
-            .as_object()
-            .ok_or("encoded session must be an object")?
-            .clone(),
-    );
+    object.extend(encoded);
     Ok(())
 }
 
@@ -2756,13 +3005,6 @@ pub(crate) fn session_summary_matches_scope(
 ) -> bool {
     match scope {
         SessionListScope::RootSessions => summary.parent_id.is_none(),
-        SessionListScope::AllSessions => true,
-    }
-}
-
-fn session_record_matches_scope(record: &SessionRecord, scope: SessionListScope) -> bool {
-    match scope {
-        SessionListScope::RootSessions => record.parent_id.is_none(),
         SessionListScope::AllSessions => true,
     }
 }

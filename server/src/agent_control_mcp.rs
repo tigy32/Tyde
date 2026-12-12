@@ -475,17 +475,8 @@ impl AgentControlDiscovery {
             .get(&project_id)
             .ok_or("board project not found")?;
         let project_id = project.parent_project_id().cloned().unwrap_or(project.id);
-        let board = self
-            .board
-            .apply(
-                protocol::BoardCommandPayload::Read(protocol::BoardReadPayload { project_id }),
-                vec![],
-                protocol::BoardActor::User,
-            )
-            .await
-            .map_err(|error| error.message)?;
         let mut names = vec![];
-        if board.customized {
+        if self.board.customized(project_id).await? {
             names.extend(["tyde_board_read", "tyde_board_move", "tyde_await_board"]);
         }
         if start.tyde_permissions != protocol::AgentTydePermissions::Agent {
@@ -2052,7 +2043,7 @@ impl TydeAgentControlMcpServer {
                 .host
                 .board_command(
                     protocol::BoardCommandPayload::Read(protocol::BoardReadPayload { project_id }),
-                    Some(&caller),
+                    crate::board::BoardCaller::Agent(caller.clone()),
                 )
                 .await
                 .map_err(|error| error.message)?;
@@ -2099,10 +2090,15 @@ impl TydeAgentControlMcpServer {
                     protocol::BoardCommandPayload::Read(protocol::BoardReadPayload {
                         project_id: project_id.clone(),
                     }),
-                    Some(&caller),
+                    crate::board::BoardCaller::Agent(caller.clone()),
                 )
                 .await
                 .map_err(|error| error.message)?;
+            let authority = if input.card_id.is_some() {
+                crate::board::BoardCaller::Editor(caller.clone())
+            } else {
+                crate::board::BoardCaller::Agent(caller.clone())
+            };
             let card = match input.card_id {
                 Some(id) => board.cards.iter().find(|card| card.id == id),
                 None => board.cards.iter().find(|card| card.agent_id == caller),
@@ -2118,7 +2114,7 @@ impl TydeAgentControlMcpServer {
                         position: None,
                         expected_version: card.version,
                     }),
-                    Some(&caller),
+                    authority,
                 )
                 .await
                 .map_err(|error| error.message)
@@ -2156,7 +2152,7 @@ impl TydeAgentControlMcpServer {
                     protocol::BoardCommandPayload::Read(protocol::BoardReadPayload {
                         project_id: project_id.clone(),
                     }),
-                    None,
+                    crate::board::BoardCaller::Editor(caller.clone()),
                 )
                 .await
                 .map_err(|error| error.message)?;
@@ -2170,7 +2166,7 @@ impl TydeAgentControlMcpServer {
                             lanes,
                             expected_version: board.version,
                         }),
-                        Some(&caller),
+                        crate::board::BoardCaller::Editor(caller),
                     )
                     .await
                     .map_err(|error| error.message),

@@ -5,10 +5,23 @@ use std::{
     sync::Arc,
 };
 
+use crate::agent_control_mcp::AgentControlDiscoveryCatalog;
+use crate::host::ProjectCatalogHandle;
 use crate::store::session::{SessionStore, SessionStoreHandle};
 
+pub(crate) enum BoardCaller {
+    Refresh,
+    Client,
+    Agent(AgentId),
+    Editor(AgentId),
+}
+
 #[derive(Clone)]
-pub(crate) struct BoardHandle(Arc<SessionStoreHandle>);
+pub(crate) struct BoardHandle {
+    store: Arc<SessionStoreHandle>,
+    projects: Arc<ProjectCatalogHandle>,
+    agents: tokio::sync::watch::Receiver<AgentControlDiscoveryCatalog>,
+}
 
 fn storage(error: impl std::fmt::Display) -> String {
     format!("board storage: {error}")
@@ -47,19 +60,59 @@ pub(crate) fn initialize(store: &SessionStore) -> Result<(), String> {
 }
 
 impl BoardHandle {
-    pub(crate) fn new(store: Arc<SessionStoreHandle>) -> Self {
-        Self(store)
+    pub(crate) fn new(
+        store: Arc<SessionStoreHandle>,
+        projects: Arc<ProjectCatalogHandle>,
+        agents: tokio::sync::watch::Receiver<AgentControlDiscoveryCatalog>,
+    ) -> Self {
+        Self {
+            store,
+            projects,
+            agents,
+        }
+    }
+
+    pub(crate) async fn customized(&self, id: ProjectId) -> Result<bool, String> {
+        self.store
+            .read(move |store| Ok(version(&store.reader()?, &id)? > 0))
+            .await
+    }
+
+    fn live_cards(&self) -> Result<Vec<(ProjectId, AgentStartPayload)>, String> {
+        let mut cards = Vec::new();
+        for entry in self.agents.borrow().values() {
+            let start = entry.start.borrow().clone();
+            if start.parent_agent_id.is_some() || start.origin == AgentOrigin::SwarmMember {
+                continue;
+            }
+            let Some(id) = start.project_id.as_ref() else {
+                continue;
+            };
+            let project = self
+                .projects
+                .get(id)
+                .ok_or("live board card references a missing project")?;
+            cards.push((
+                project.parent_project_id().cloned().unwrap_or(project.id),
+                start,
+            ));
+        }
+        Ok(cards)
     }
 
     pub(crate) async fn apply(
         &self,
         command: BoardCommandPayload,
-        live: Vec<(ProjectId, AgentStartPayload)>,
-        actor: BoardActor,
+        caller: BoardCaller,
     ) -> Result<BoardStatePayload, BoardErrorPayload> {
         let id = command_project(&command).clone();
-        self.0
-            .apply_board(move |db| apply(db, command, live, actor))
+        let board = self.clone();
+        self.store
+            .apply_board(move |db| {
+                // A flush may have held the writer while agents moved or closed.
+                let live = board.live_cards()?;
+                apply(db, command, live, caller)
+            })
             .await
             .map_err(|error| failure(&id, BoardErrorCode::Storage, error))?
     }
@@ -69,19 +122,19 @@ impl BoardHandle {
         start: AgentStartPayload,
         owner: Option<ProjectId>,
     ) -> Result<(), String> {
-        self.0
+        self.store
             .call(move |store| store.with_writer(|db| settle_card(db, start, owner)))
             .await
     }
 
     pub(crate) async fn keep_working_projects(&self) -> Result<HashSet<ProjectId>, String> {
-        self.0
+        self.store
             .read(|store| keep_working_projects(&store.reader()?))
             .await
     }
 
     pub(crate) async fn sections(&self) -> Result<HashMap<ProjectId, String>, String> {
-        self.0.read(|store| sections(&store.reader()?)).await
+        self.store.read(|store| sections(&store.reader()?)).await
     }
 
     pub(crate) async fn rotate(
@@ -92,7 +145,7 @@ impl BoardHandle {
         session: SessionId,
         summary: String,
     ) -> Result<(), String> {
-        self.0
+        self.store
             .call(move |store| {
                 store.with_writer(|db| rotate(db, old, new, old_session, session, summary))
             })
@@ -166,11 +219,7 @@ fn records<T: serde::de::DeserializeOwned>(
         .map(|row| serde_json::from_str(&row.map_err(storage)?).map_err(storage))
         .collect()
 }
-fn read(
-    db: &Connection,
-    id: &ProjectId,
-    live: Vec<AgentStartPayload>,
-) -> Result<BoardStatePayload, String> {
+fn version(db: &Connection, id: &ProjectId) -> Result<u64, String> {
     let version = db
         .query_row(
             "SELECT version FROM board_versions WHERE project_id=?",
@@ -180,7 +229,14 @@ fn read(
         .optional()
         .map_err(storage)?
         .unwrap_or(0);
-    let version = u64::try_from(version).map_err(storage)?;
+    u64::try_from(version).map_err(storage)
+}
+fn read(
+    db: &Connection,
+    id: &ProjectId,
+    live: Vec<AgentStartPayload>,
+) -> Result<BoardStatePayload, String> {
+    let version = version(db, id)?;
     let mut lanes: Vec<BoardLane> = records(
         db,
         "SELECT record FROM board_lanes WHERE project_id=?",
@@ -197,28 +253,28 @@ fn read(
         &id.0,
     )?;
     for card in &mut cards {
-        card.history = records(
-            db,
-            "SELECT record FROM board_moves WHERE card_id=? ORDER BY seq",
-            &card.id.0,
-        )?;
         if let Some(start) = live.iter().find(|start| start.agent_id == card.agent_id) {
+            card.history = records(
+                db,
+                "SELECT record FROM board_moves WHERE card_id=? ORDER BY seq",
+                &card.id.0,
+            )?;
             card.title = start.name.clone();
             card.session_id = start.session_id.clone();
         }
     }
-    for start in live.clone() {
-        let card_id = identity(db, &start)?;
-        if !cards
-            .iter()
-            .any(|card| card.agent_id == start.agent_id || card.id == card_id)
-        {
+    for start in &live {
+        if cards.iter().any(|card| card.agent_id == start.agent_id) {
+            continue;
+        }
+        let card_id = identity(db, start)?;
+        if !cards.iter().any(|card| card.id == card_id) {
             cards.push(BoardCard {
                 retained: false,
                 id: card_id,
-                agent_id: start.agent_id,
-                session_id: start.session_id,
-                title: start.name,
+                agent_id: start.agent_id.clone(),
+                session_id: start.session_id.clone(),
+                title: start.name.clone(),
                 location: BoardLocation::Lane {
                     project_id: id.clone(),
                     lane_id: lanes[0].id.clone(),
@@ -230,9 +286,8 @@ fn read(
         }
     }
     cards.sort_by(|a, b| a.position.cmp(&b.position).then(a.id.0.cmp(&b.id.0)));
-    let navigation = navigation(db, &cards, &live)?;
     Ok(BoardStatePayload {
-        navigation,
+        navigation: Vec::new(),
         live_agents: live,
         project_id: id.clone(),
         version,
@@ -240,49 +295,6 @@ fn read(
         lanes,
         cards,
     })
-}
-fn navigation(
-    db: &Connection,
-    cards: &[BoardCard],
-    live: &[AgentStartPayload],
-) -> Result<Vec<BoardCardNavigation>, String> {
-    cards
-        .iter()
-        .map(|card| {
-            let target = if live.iter().any(|agent| agent.agent_id == card.agent_id) {
-                BoardNavigationTarget::Live {
-                    agent_id: card.agent_id.clone(),
-                }
-            } else if let Some(session) = &card.session_id {
-                let record: Option<String> = db
-                    .query_row(
-                        "SELECT record FROM sessions WHERE id=?",
-                        [&session.0],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(storage)?;
-                match record {
-                    Some(record) => {
-                        let record: crate::store::session::SessionRecord =
-                            serde_json::from_str(&record).map_err(storage)?;
-                        BoardNavigationTarget::Saved {
-                            session_id: session.clone(),
-                            backend_kind: record.backend_kind,
-                            project_id: record.project_id,
-                        }
-                    }
-                    None => BoardNavigationTarget::Unavailable,
-                }
-            } else {
-                BoardNavigationTarget::Unavailable
-            };
-            Ok(BoardCardNavigation {
-                card_id: card.id.clone(),
-                target,
-            })
-        })
-        .collect()
 }
 fn lane_of(card: &BoardCard, cards: &[BoardCard]) -> Result<BoardLaneId, String> {
     match &card.location {
@@ -357,7 +369,7 @@ fn apply(
     db: &mut Connection,
     command: BoardCommandPayload,
     live: Vec<(ProjectId, AgentStartPayload)>,
-    actor: BoardActor,
+    caller: BoardCaller,
 ) -> Result<Result<BoardStatePayload, BoardErrorPayload>, String> {
     let id = command_project(&command).clone();
     let tx = db
@@ -369,6 +381,43 @@ fn apply(
         .filter_map(|(project, start)| (project == id).then_some(start))
         .collect();
     let mut board = read(&tx, &id, live)?;
+    let editor = matches!(caller, BoardCaller::Editor(_));
+    let actor = match caller {
+        BoardCaller::Client | BoardCaller::Refresh => BoardActor::User,
+        BoardCaller::Agent(agent_id) | BoardCaller::Editor(agent_id) => {
+            let forbidden =
+                |message: &str| Ok(Err(failure(&id, BoardErrorCode::Forbidden, message)));
+            let Some(caller) = board
+                .live_agents
+                .iter()
+                .find(|agent| agent.agent_id == agent_id)
+            else {
+                return forbidden("caller has no top-level card on this board");
+            };
+            if caller.tyde_permissions == AgentTydePermissions::Agent {
+                let own_card = match &command {
+                    BoardCommandPayload::Read(_) => true,
+                    BoardCommandPayload::Move(p) => board
+                        .cards
+                        .iter()
+                        .any(|card| card.id == p.card_id && card.agent_id == agent_id),
+                    _ => false,
+                };
+                if editor || !own_card {
+                    return forbidden("only Orchestrator and Root may edit lanes or other cards");
+                }
+            }
+            let lane_management = editor
+                && matches!(
+                    command,
+                    BoardCommandPayload::Read(_) | BoardCommandPayload::Lanes(_)
+                );
+            if !board.customized && !lane_management {
+                return forbidden("board tools are not enabled until lanes are edited");
+            }
+            BoardActor::Agent { agent_id }
+        }
+    };
     let invalid = |message: &str| Ok(Err(failure(&id, BoardErrorCode::InvalidInput, message)));
     match command {
         BoardCommandPayload::Read(_) => {
@@ -620,7 +669,6 @@ fn apply(
                 .map_err(storage)?;
         }
     }
-    board.navigation = navigation(&tx, &board.cards, &board.live_agents)?;
     tx.commit().map_err(storage)?;
     Ok(Ok(visible(board)))
 }
@@ -648,9 +696,16 @@ fn visible(mut board: BoardStatePayload) -> BoardStatePayload {
             card.location = location.clone();
         }
     }
-    board
-        .navigation
-        .retain(|entry| !hidden.contains_key(&entry.card_id));
+    board.navigation = board
+        .cards
+        .iter()
+        .map(|card| BoardCardNavigation {
+            card_id: card.id.clone(),
+            target: BoardNavigationTarget::Live {
+                agent_id: card.agent_id.clone(),
+            },
+        })
+        .collect();
     board
 }
 fn keep_working_projects(db: &Connection) -> Result<HashSet<ProjectId>, String> {

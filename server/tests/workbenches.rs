@@ -2556,6 +2556,15 @@ async fn agent_control_workbenches_enforce_auth_access_and_scope() {
         BackendAccessMode::Unrestricted,
     )
     .await;
+    // NewAgent precedes startup. Forced removal must move this resident
+    // back to the parent, which the actor rejects until it is ready.
+    fixture::next_chat_event_matching_on(
+        &mut fixture.client,
+        &self_caller.instance_stream,
+        "workbench resident idle before removal",
+        |event| matches!(event, protocol::ChatEvent::TypingStatusChanged(false)),
+    )
+    .await;
     let (is_error, body) = call_agent_control(
         &fixture,
         &self_caller.agent_id,
@@ -2584,7 +2593,7 @@ async fn agent_control_workbenches_enforce_auth_access_and_scope() {
         json!({"project_id": removable.id.0, "force": true}),
     )
     .await;
-    assert!(!is_error, "scoped remove failed: {body}");
+    assert!(!is_error, "scoped removal must move the idle resident");
     let removed: Value = serde_json::from_str(&body).expect("remove JSON");
     assert_eq!(removed["project_id"], removable.id.0);
     assert_eq!(removed["removed"], true);

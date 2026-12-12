@@ -57,6 +57,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true
 opus = "0.3"
 aws-config = "1"
@@ -98,7 +99,6 @@ rmcp = { version = "0.15.0", default-features = false, features = ["client", "se
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

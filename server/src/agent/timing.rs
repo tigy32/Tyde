@@ -114,67 +114,53 @@ impl TimingTracker {
 
     pub async fn restore(
         &mut self,
+        mut trace: AgentTimingTrace,
         store: &SessionStoreHandle,
         session_id: &SessionId,
         status: &AgentStatusHandle,
     ) {
-        let id = session_id.clone();
-        match store
-            .read(move |store| {
-                store
-                    .get_result(&id)?
-                    .map(|record| record.task_timing)
-                    .ok_or_else(|| "timing session record is missing".to_owned())
-            })
-            .await
-        {
-            Ok(mut trace) => {
-                if trace.spans.len() > SPAN_LIMIT {
-                    let excess = trace.spans.len() - SPAN_LIMIT;
-                    trace.spans.drain(..excess);
-                    trace.dropped_span_count =
-                        trace.dropped_span_count.saturating_add(excess as u64);
-                }
-                for span in &mut trace.spans {
-                    if span.state == TaskTimingState::Open {
-                        // The last durable observation is the only safe endpoint.
-                        span.state = TaskTimingState::Interrupted;
-                    }
-                }
-                let launched = self.at_ms(self.launched_at);
-                let account = match trace.account.take() {
-                    Some(mut account) => {
-                        let gap = match account.phases.last_mut() {
-                            Some(last) if last.end == TaskTimePhaseEnd::Open => {
-                                last.end = TaskTimePhaseEnd::Interrupted;
-                                TaskTimePhase::Unobserved
-                            }
-                            _ => TaskTimePhase::NotRunning,
-                        };
-                        let previous = account.observed_through_ms;
-                        self.offset_ms = previous.saturating_sub(launched);
-                        self.trace.account = Some(account);
-                        self.close(gap, previous, self.at_ms(self.launched_at));
-                        self.trace.account.take().expect("restored account")
-                    }
-                    None => AgentTimeAccount {
-                        started_at_ms: launched,
-                        observed_through_ms: launched,
-                        totals: Default::default(),
-                        phases: Vec::new(),
-                        compacted_phase_count: 0,
-                    },
-                };
-                self.current = Some((TaskTimePhase::Starting, account.observed_through_ms));
-                trace.account = Some(account);
-                self.trace = trace;
-                let (edges, receiver) = mpsc::unbounded_channel();
-                self.edges = Some(receiver);
-                status.attach_timing(edges);
-                self.persist(store, session_id).await;
-            }
-            Err(error) => self.fail(&error),
+        if trace.spans.len() > SPAN_LIMIT {
+            let excess = trace.spans.len() - SPAN_LIMIT;
+            trace.spans.drain(..excess);
+            trace.dropped_span_count = trace.dropped_span_count.saturating_add(excess as u64);
         }
+        for span in &mut trace.spans {
+            if span.state == TaskTimingState::Open {
+                // The last durable observation is the only safe endpoint.
+                span.state = TaskTimingState::Interrupted;
+            }
+        }
+        let launched = self.at_ms(self.launched_at);
+        let account = match trace.account.take() {
+            Some(mut account) => {
+                let gap = match account.phases.last_mut() {
+                    Some(last) if last.end == TaskTimePhaseEnd::Open => {
+                        last.end = TaskTimePhaseEnd::Interrupted;
+                        TaskTimePhase::Unobserved
+                    }
+                    _ => TaskTimePhase::NotRunning,
+                };
+                let previous = account.observed_through_ms;
+                self.offset_ms = previous.saturating_sub(launched);
+                self.trace.account = Some(account);
+                self.close(gap, previous, self.at_ms(self.launched_at));
+                self.trace.account.take().expect("restored account")
+            }
+            None => AgentTimeAccount {
+                started_at_ms: launched,
+                observed_through_ms: launched,
+                totals: Default::default(),
+                phases: Vec::new(),
+                compacted_phase_count: 0,
+            },
+        };
+        self.current = Some((TaskTimePhase::Starting, account.observed_through_ms));
+        trace.account = Some(account);
+        self.trace = trace;
+        let (edges, receiver) = mpsc::unbounded_channel();
+        self.edges = Some(receiver);
+        status.attach_timing(edges);
+        self.persist(store, session_id).await;
     }
 
     /// Closes `[start, end)` as `phase`, merging into an equal neighbour.
@@ -509,8 +495,9 @@ impl TimingTracker {
     pub(super) async fn persist(&mut self, store: &SessionStoreHandle, session: &SessionId) {
         self.persist_due = false;
         let trace = self.snapshot();
+        let id = session.clone();
         if let Err(error) = store
-            .update(session, move |record| record.task_timing = trace)
+            .call(move |store| store.save_task_timing(&id, &trace))
             .await
         {
             self.fail(&error);

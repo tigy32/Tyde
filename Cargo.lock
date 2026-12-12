@@ -9512,6 +9512,7 @@ dependencies = [
  "protocol",
  "rlimit",
  "rmcp",
+ "rustix",
  "serde_json",
  "server",
  "tempfile",

@@ -4,7 +4,6 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::prelude::*;
 
 const HOST_SOCKET_PATH_ENV: &str = "TYDE_SOCKET_PATH";
 
@@ -35,12 +34,12 @@ fn main() {
     server::install_default_crypto_provider();
     raise_fd_limit();
     match parse_cli_mode(std::env::args().skip(1)) {
-        CliMode::HostStdio => exit_on_error(run_host_stdio()),
+        CliMode::HostStdio => exit_on_error(with_logging(run_host_stdio)),
         CliMode::HostUds { managed } => exit_on_error(run_host_uds(managed)),
         CliMode::HostStatusUds => exit_on_error(run_host_status_uds()),
         CliMode::HostLaunchLock => exit_on_error(run_host_launch_lock()),
         CliMode::HostLaunchUds { managed } => exit_on_error(run_host_launch_uds(managed)),
-        CliMode::HostBridgeUds => exit_on_error(run_host_bridge_uds()),
+        CliMode::HostBridgeUds => exit_on_error(with_logging(run_host_bridge_uds)),
         CliMode::McpBridge => exit_on_error(run_mcp_bridge()),
         CliMode::DotsSchema => {
             exit_on_error(server::dots_connection_schema().map(|schema| println!("{schema}")))
@@ -85,7 +84,8 @@ fn raise_fd_limit() {}
 
 fn exit_on_error(result: Result<(), String>) {
     if let Err(err) = result {
-        eprintln!("ERROR: {err}");
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "ERROR: {err}");
         std::process::exit(1);
     }
 }
@@ -190,23 +190,15 @@ fn run_mcp_bridge() -> Result<(), String> {
         .block_on(server::mcp_bridge::run())
 }
 
-fn init_logging() -> Result<(), String> {
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let console_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_target(true)
-        .with_thread_ids(true)
-        .with_thread_names(true)
-        .with_line_number(true);
-    tracing_subscriber::registry()
-        .with(env_filter)
-        .with(console_layer)
-        .try_init()
-        .map_err(|err| format!("failed to initialize tracing subscriber: {err}"))
+fn with_logging(host: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let filter = EnvFilter::builder()
+        .with_default_directive(tracing::level_filters::LevelFilter::INFO.into())
+        .from_env()
+        .map_err(|error| format!("invalid host log filter: {error}"))?;
+    server::host_diagnostics::run(std::io::stderr(), 4096, filter, host)
 }
 
 fn run_host_stdio() -> Result<(), String> {
-    init_logging()?;
     server::init_process_env()?;
     tracing::info!("starting tyde-server stdio mode");
 
@@ -218,7 +210,7 @@ fn run_host_stdio() -> Result<(), String> {
     runtime.block_on(async {
         let host = spawn_host()?;
         let connection = async {
-            let transport = StdioTransport::new();
+            let transport = StdioTransport::new()?;
             let connection = server::accept(&server::ServerConfig::current(), transport)
                 .await
                 .map_err(|err| format!("host stdio handshake failed: {err:?}"))?;
@@ -264,42 +256,46 @@ fn run_host_uds(managed: bool) -> Result<(), String> {
     {
         let notification = server::host_launch::take_notification();
         let debug_mcp_attachment = server::host_launch::take_debug_mcp_attachment()?;
-        init_logging()?;
-        server::init_process_env()?;
-        let socket_path = resolve_socket_path()?;
-        tracing::info!("starting tyde-server UDS mode at {}", socket_path.display());
+        with_logging(move || {
+            server::init_process_env()?;
+            let socket_path = resolve_socket_path()?;
+            tracing::info!("starting tyde-server UDS mode at {}", socket_path.display());
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("failed to create tokio runtime for host UDS mode: {err}"))?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    format!("failed to create tokio runtime for host UDS mode: {err}")
+                })?;
 
-        runtime.block_on(async move {
-            let (listener, host) = bind_host_socket_before_start(&socket_path, spawn_host).await?;
-            // Installed before anything is announced, so a signal sent after an
-            // announcement always takes the graceful path that retracts it.
-            let shutdown = server::host_shutdown_signal().map_err(|error| error.to_string())?;
-            let attachment = match debug_mcp_attachment {
-                Some(path) => {
-                    Some(server::host_launch::publish_debug_mcp_attachment(&host, path).await?)
+            runtime.block_on(async move {
+                let (listener, host) =
+                    bind_host_socket_before_start(&socket_path, spawn_host).await?;
+                // Installed before anything is announced, so a signal sent after an
+                // announcement always takes the graceful path that retracts it.
+                let shutdown = server::host_shutdown_signal().map_err(|error| error.to_string())?;
+                let attachment = match debug_mcp_attachment {
+                    Some(path) => {
+                        Some(server::host_launch::publish_debug_mcp_attachment(&host, path).await?)
+                    }
+                    None => None,
+                };
+                if managed {
+                    record_managed_host_process()?;
                 }
-                None => None,
-            };
-            if managed {
-                record_managed_host_process()?;
-            }
-            server::host_launch::notify_ready(notification)?;
-            let served =
-                server::serve_uds(listener, server::ServerConfig::current(), host, shutdown)
-                    .await
-                    .map_err(|err| {
-                        format!(
-                            "host UDS listener failed at {}: {err}",
-                            socket_path.display()
-                        )
-                    });
-            drop(attachment);
-            served
+                server::host_launch::notify_ready(notification)?;
+                let served =
+                    server::serve_uds(listener, server::ServerConfig::current(), host, shutdown)
+                        .await
+                        .map_err(|err| {
+                            format!(
+                                "host UDS listener failed at {}: {err}",
+                                socket_path.display()
+                            )
+                        });
+                drop(attachment);
+                served
+            })
         })
     }
 }
@@ -408,7 +404,6 @@ fn run_host_bridge_uds() -> Result<(), String> {
 
     #[cfg(unix)]
     {
-        init_logging()?;
         let socket_path = resolve_socket_path()?;
         tracing::info!(
             "starting tyde-server UDS bridge mode for {}",
@@ -431,7 +426,7 @@ fn run_host_bridge_uds() -> Result<(), String> {
                         socket_path.display()
                     )
                 })?;
-            let mut stdio = StdioTransport::new();
+            let mut stdio = StdioTransport::new()?;
             tokio::io::copy_bidirectional(&mut stdio, &mut socket)
                 .await
                 .map_err(|err| format!("UDS bridge transport failed: {err}"))?;
@@ -470,16 +465,22 @@ fn home_dir() -> Result<PathBuf, String> {
 }
 
 struct StdioTransport {
+    #[cfg(unix)]
+    stdin: HostInput,
+    #[cfg(not(unix))]
     stdin: tokio::io::Stdin,
     stdout: tokio::io::Stdout,
 }
 
 impl StdioTransport {
-    fn new() -> Self {
-        Self {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            #[cfg(unix)]
+            stdin: HostInput::new().map_err(|error| format!("cannot open host input: {error}"))?,
+            #[cfg(not(unix))]
             stdin: tokio::io::stdin(),
             stdout: tokio::io::stdout(),
-        }
+        })
     }
 }
 
@@ -514,5 +515,76 @@ impl AsyncWrite for StdioTransport {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
         Pin::new(&mut self.stdout).poll_shutdown(cx)
+    }
+}
+
+// Tokio's stdin read cannot be cancelled: runtime shutdown waits for the
+// client to close even after SIGTERM. Poll the input and a transport-owned
+// hangup together without changing flags on inherited SSH descriptors.
+#[cfg(unix)]
+struct HostInput {
+    _interrupt: std::os::unix::net::UnixStream,
+    chunks: tokio::sync::mpsc::Receiver<Box<[u8]>>,
+    buffered: std::io::Cursor<Box<[u8]>>,
+    reader: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+#[cfg(unix)]
+impl HostInput {
+    fn new() -> std::io::Result<Self> {
+        use rustix::event::{PollFd, PollFlags, poll};
+        use rustix::io::{read, retry_on_intr};
+
+        let (interrupt, stop) = std::os::unix::net::UnixStream::pair()?;
+        let (output, chunks) = tokio::sync::mpsc::channel(1);
+        let reader = tokio::task::spawn_blocking(move || {
+            let stdin = std::io::stdin();
+            let mut fds = [
+                PollFd::new(&stdin, PollFlags::IN),
+                PollFd::new(&stop, PollFlags::IN),
+            ];
+            let mut buffer = [0; 16384];
+            loop {
+                retry_on_intr(|| poll(&mut fds, None))?;
+                if !fds[1].revents().is_empty() {
+                    return Ok(());
+                }
+                let n = retry_on_intr(|| read(&stdin, &mut buffer[..]))?;
+                if n == 0 || output.blocking_send(Box::from(&buffer[..n])).is_err() {
+                    return Ok(());
+                }
+            }
+        });
+        Ok(Self {
+            _interrupt: interrupt,
+            chunks,
+            buffered: std::io::Cursor::default(),
+            reader: Some(reader),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl AsyncRead for HostInput {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.buffered.position() as usize == self.buffered.get_ref().len() {
+            let Some(chunk) = std::task::ready!(self.chunks.poll_recv(cx)) else {
+                if let Some(reader) = self.reader.as_mut() {
+                    let result = std::task::ready!(Pin::new(reader).poll(cx));
+                    self.reader = None;
+                    result??;
+                }
+                return Poll::Ready(Ok(()));
+            };
+            self.buffered = std::io::Cursor::new(chunk);
+        }
+        Pin::new(&mut self.buffered).poll_read(cx, buf)
     }
 }

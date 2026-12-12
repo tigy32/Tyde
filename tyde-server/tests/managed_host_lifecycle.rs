@@ -634,17 +634,22 @@ fn managed_stop_refuses_a_reused_foreign_pid() {
 
 #[tokio::test]
 async fn stdio_signals_exit_cleanly_with_the_client_still_connected() {
-    for signal in ["-TERM", "-INT"] {
+    use rustix::net::{SendFlags, send};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use tokio::io::AsyncReadExt;
+
+    for (signal, broken_sink) in [("-TERM", false), ("-INT", false), ("-TERM", true)] {
         let home = ManagedHome::install();
-        eprintln!("Stdio signal check: signal={signal} phase=spawn");
-        let log_path = home.path().join("stdio.log");
-        let log = std::fs::File::create(&log_path).expect("stdio diagnostics");
+        eprintln!("Stdio signal check: signal={signal} broken_sink={broken_sink} phase=spawn");
+        let (log, sink) = UnixStream::pair().expect("stdio diagnostics");
         let mut child = tokio::process::Command::new(home.managed_bin())
             .args(["host", "--stdio"])
             .env("HOME", home.path())
+            .env("RUST_LOG", "info")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(log)
+            .stderr(OwnedFd::from(sink.try_clone().unwrap()))
             .kill_on_drop(true)
             .spawn()
             .expect("spawn stdio host");
@@ -673,14 +678,47 @@ async fn stdio_signals_exit_cleanly_with_the_client_still_connected() {
             .await
             .expect("read stdio handshake")
             .expect("host must respond before closing stdout");
-        SeqValidator::new()
-            .validate(&response.stream, response.seq, response.kind)
+        let mut seq = SeqValidator::new();
+        seq.validate(&response.stream, response.seq, response.kind)
             .expect("valid stdio handshake sequence");
         assert!(response.stream == stream, "stdio handshake stream mismatch");
         assert_eq!(response.kind, FrameKind::Welcome);
         let welcome: WelcomePayload = response.parse_payload().expect("valid stdio welcome");
         assert_eq!(welcome.protocol_version, PROTOCOL_VERSION);
         assert_eq!(welcome.tyde_version, TYDE_VERSION);
+        let mut frames = protocol::FrameReader::new(&mut reader);
+        let bootstrap = frames
+            .read_envelope()
+            .await
+            .expect("read stdio bootstrap")
+            .expect("host stayed connected through registration");
+        assert!(
+            seq.validate(&bootstrap.stream, bootstrap.seq, bootstrap.kind)
+                .is_ok(),
+            "invalid bootstrap sequence"
+        );
+        assert!(
+            bootstrap.stream == stream && bootstrap.kind == FrameKind::HostBootstrap,
+            "host registration must finish before signaling"
+        );
+        let mut log = if broken_sink {
+            drop(log);
+            None
+        } else {
+            // Per-send flags leave the child's stderr blocking. Its shutdown
+            // must keep diagnostics off the still-connected protocol stream.
+            loop {
+                match send(&sink, &[b'.'; 8192], SendFlags::DONTWAIT) {
+                    Ok(0) => panic!("diagnostic socket closed"),
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::AGAIN) => break,
+                    Err(err) => panic!("fill diagnostic socket: {err}"),
+                }
+            }
+            log.set_nonblocking(true).unwrap();
+            Some(tokio::net::UnixStream::from_std(log).unwrap())
+        };
+        drop(sink);
         eprintln!("Stdio signal check: signal={signal} phase=send-signal");
         let sent = tokio::process::Command::new("kill")
             .args([signal, &child.id().expect("owned host pid").to_string()])
@@ -689,19 +727,49 @@ async fn stdio_signals_exit_cleanly_with_the_client_still_connected() {
             .expect("signal owned stdio host");
         assert!(sent.success());
         eprintln!("Stdio signal check: signal={signal} phase=await-exit-with-stdin-open");
-        let exited = child.wait().await.expect("reap stdio host");
-        let graceful_finished = std::fs::read_to_string(&log_path)
-            .expect("read stdio diagnostics")
-            .contains("stdio host graceful shutdown completed; leaving runtime");
-        assert!(
-            graceful_finished,
-            "signal must complete graceful shutdown while client stdin remains open"
-        );
+        let mut diagnostics = Vec::new();
+        let drain = async {
+            if let Some(log) = &mut log {
+                log.read_to_end(&mut diagnostics)
+                    .await
+                    .expect("read stdio diagnostics");
+            }
+        };
+        let stdout = async {
+            while let Some(frame) = frames
+                .read_frame()
+                .await
+                .expect("only protocol frames through EOF")
+            {
+                let env = frame.envelope;
+                assert!(
+                    seq.validate(&env.stream, env.seq, env.kind).is_ok(),
+                    "invalid shutdown sequence"
+                );
+            }
+        };
+        let (exited, (), ()) = tokio::join!(child.wait(), drain, stdout);
+        let exited = exited.expect("reap stdio host");
         drop((reader, writer));
-        assert!(
-            exited.success(),
-            "signal must finish production shutdown, not terminate the host abruptly"
-        );
+        if broken_sink {
+            assert_eq!(
+                exited.code(),
+                Some(1),
+                "broken diagnostics must report failure, not panic"
+            );
+        } else {
+            let marker = b"stdio host graceful shutdown completed; leaving runtime";
+            assert!(
+                diagnostics
+                    .windows(marker.len())
+                    .any(|window| window == marker),
+                "signal must complete graceful shutdown while client stdin remains open"
+            );
+            assert!(
+                exited.success(),
+                "signal must finish production shutdown, not terminate the host abruptly"
+            );
+        }
         eprintln!("Stdio signal check: signal={signal} phase=complete");
     }
 }
