@@ -1681,6 +1681,77 @@ async fn pending_stop_does_not_block_the_connection() {
 }
 
 #[tokio::test]
+async fn busy_replacement_write_failure_allows_same_input_retry() {
+    let mut fixture = Fixture::new().await;
+    let agent = fixture
+        .spawn_scripted(
+            "busy-replacement-write",
+            MockScript::one(MockTurn::held_text("initial"))
+                .with_busy_self_turn_once()
+                .then(MockTurn::held_text("wake"))
+                .then(MockTurn::text("retried")),
+        )
+        .await;
+    fixture
+        .next_chat_event_matching(
+            &agent,
+            "initial held turn",
+            |event| matches!(event, ChatEvent::StreamEnd(end) if end.message.content == "initial"),
+        )
+        .await;
+    rusqlite::Connection::open(server::store::session::SessionStore::database_path(
+        &fixture.session_store_path(),
+    ))
+    .unwrap()
+    .execute_batch(
+        "CREATE TRIGGER reject_rehold BEFORE UPDATE OF record ON sessions
+         WHEN json_type(OLD.record, '$.replacement_inputs.retry.Dispatching') IS NOT NULL
+          AND json_type(NEW.record, '$.replacement_inputs.retry.Held') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'rehold refused'); END;",
+    )
+    .unwrap();
+    let input = protocol::HumanInputPayload {
+        id: protocol::HumanInputId("retry".to_owned()),
+        action: protocol::HumanInputAction::InterruptAndSend,
+        input: steer_payload("replace"),
+    };
+    for (reply, retry) in [("wake", false), ("retried", true)] {
+        fixture
+            .client
+            .human_input(&agent.stream, input.clone())
+            .await
+            .unwrap();
+        let mut settled = false;
+        let mut responded = false;
+        fixture
+            .next_frame_matching("replacement verdict and visible turn", |env| {
+                if env.kind == FrameKind::HumanInputStatus {
+                    let status: protocol::HumanInputStatusPayload = env.parse_payload().unwrap();
+                    assert_eq!(status.id, input.id);
+                    if retry {
+                        assert!(matches!(
+                            status.status,
+                            protocol::HumanInputStatus::Accepted { warning: None }
+                        ));
+                    } else {
+                        assert!(matches!(status.status,
+                            protocol::HumanInputStatus::Refused { reason }
+                                if reason.contains("rehold refused")));
+                    }
+                    settled = true;
+                }
+                if env.stream == agent.stream && env.kind == FrameKind::ChatEvent {
+                    let event: ChatEvent = env.parse_payload().unwrap();
+                    responded |=
+                        matches!(event, ChatEvent::StreamEnd(end) if end.message.content == reply);
+                }
+                settled && responded
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
 async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     const REJECT_QUEUE_GROWTH: &str = "CREATE TRIGGER reject_mobile_queue_growth BEFORE UPDATE OF record ON sessions
          WHEN json_array_length(NEW.record, '$.queued_messages') > json_array_length(OLD.record, '$.queued_messages')
@@ -1726,6 +1797,8 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         .reserve_next_mock_launch(
             "mobile-default-send",
             MockScript::one(MockTurn::held_text("initial reply"))
+                .with_busy_self_turn_once()
+                .then(MockTurn::text("provider wake"))
                 .then(MockTurn::held_text("replacement reply"))
                 .then(MockTurn::text("after Stop reply"))
                 .then(MockTurn::text("starting reply"))
@@ -1898,24 +1971,51 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     ));
     stop.release_one();
     let mut cancelled = false;
-    let mut idle = false;
+    let mut cancelled_idle = false;
+    let mut woke = false;
+    let mut wake_idle = false;
+    let mut accepted = false;
+    let mut visible = false;
+    let mut responded = false;
     fixture
-        .next_chat_event_matching(&agent, "replacement visible after cancellation", |event| {
-            cancelled |= matches!(event, ChatEvent::OperationCancelled(_));
-            idle |= cancelled && matches!(event, ChatEvent::TypingStatusChanged(false));
-            if is_user_message(event, &replacement.input.message) {
-                assert!(
-                    idle,
-                    "replacement must wait for the cancelled turn's idle boundary"
-                );
-                return true;
+        .next_frame_matching("replacement admitted after provider wake", |env| {
+            if env.kind == FrameKind::HumanInputStatus {
+                let status: protocol::HumanInputStatusPayload = env.parse_payload().unwrap();
+                if status.id == replacement.id {
+                    assert!(matches!(
+                        status.status,
+                        protocol::HumanInputStatus::Accepted { warning: None }
+                    ));
+                    accepted = true;
+                }
             }
-            false
+            if env.stream == agent.stream && env.kind == FrameKind::ChatEvent {
+                let event: ChatEvent = env.parse_payload().unwrap();
+                match &event {
+                    ChatEvent::OperationCancelled(_) => cancelled = true,
+                    ChatEvent::TypingStatusChanged(false) if woke => wake_idle = true,
+                    ChatEvent::TypingStatusChanged(false) if cancelled => cancelled_idle = true,
+                    ChatEvent::StreamEnd(end) if end.message.content == "provider wake" => {
+                        assert!(cancelled_idle);
+                        woke = true;
+                    }
+                    ChatEvent::MessageAdded(message)
+                        if matches!(message.sender, protocol::MessageSender::User) =>
+                    {
+                        assert!(wake_idle && !visible);
+                        assert!(is_user_message(&event, &replacement.input.message));
+                        visible = true;
+                    }
+                    ChatEvent::StreamEnd(end) if end.message.content == "replacement reply" => {
+                        assert!(visible);
+                        responded = true;
+                    }
+                    _ => {}
+                }
+            }
+            accepted && responded
         })
         .await;
-    fixture.next_chat_event_matching(&agent, "replacement held turn", |event| {
-        matches!(event, ChatEvent::StreamEnd(end) if end.message.content == "replacement reply")
-    }).await;
     assert!(
         mock.requests().await.iter().any(|request| matches!(
             request,

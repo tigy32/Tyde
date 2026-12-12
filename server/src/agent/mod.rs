@@ -6676,7 +6676,8 @@ pub(crate) fn spawn_agent_actor(
                 }));
             }
             let held_control_releasable = held_controls.front().is_some_and(|held| {
-                project_moves.pending.is_none()
+                !(in_turn && held.redirect == RunningTurnRedirect::ReplacementOnIdle)
+                    && project_moves.pending.is_none()
                     && matches!(lifecycle, ActorLifecycle::Running)
                     && tychat_handoff.is_none()
                     && pending_inputs.is_empty()
@@ -9959,14 +9960,39 @@ pub(crate) fn spawn_agent_actor(
                                             .await;
                                         if let SendOutcome::Busy(input) = outcome {
                                             if matches!(redirect, RunningTurnRedirect::Interrupt | RunningTurnRedirect::ReplacementOnIdle) && !control_redirect {
-                                                let mut reason = "The backend became busy before admission; the new prompt was not delivered or queued".to_owned();
-                                                if let Some((session, id)) = &replacement
-                                                    && let Err(error) = remove_saved_replacement(&session_store, session, id).await
-                                                {
-                                                    reason.push_str(&format!(". Tyde could not clear the recovery record: {error}"));
-                                                }
-                                                if let Some(reply) = delivery_ack.take() {
-                                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(reason)));
+                                                // Busy hands back an unconsumed input. A provider turn
+                                                // won the idle edge; keep custody until its own idle.
+                                                mark_agent_turn_active(&status_handle).await;
+                                                let Some(ack) = delivery_ack.take() else {
+                                                    tracing::error!("busy replacement missing acknowledgement");
+                                                    continue;
+                                                };
+                                                let (AgentInput::SendMessage(payload), Some(human), Some(session)) =
+                                                    (input, ack.human.as_ref(), current_session_id.as_ref())
+                                                else {
+                                                    reject_agent_delivery(Some(ack), DELIVERY_REJECTED_UNRECORDED);
+                                                    continue;
+                                                };
+                                                match save_held_replacement(&session_store, session, human, &payload).await {
+                                                    Ok(human) => {
+                                                        tracing::info!(?redirect, "holding replacement across a self-started backend turn");
+                                                        held_controls.push_front(HeldControlDelivery {
+                                                            payload,
+                                                            redirect: RunningTurnRedirect::ReplacementOnIdle,
+                                                            release: HeldControlRelease::NextTurn { idle_seen: false },
+                                                            reply: ack.reply,
+                                                            human: Some(human),
+                                                        });
+                                                    }
+                                                    Err(error) => {
+                                                        let mut reason = format!("The replacement was not sent and could not be saved: {error}");
+                                                        if let Some((session, id)) = &replacement
+                                                            && let Err(error) = remove_saved_replacement(&session_store, session, id).await
+                                                        {
+                                                            reason.push_str(&format!(". Tyde could not clear the recovery record: {error}"));
+                                                        }
+                                                        let _ = ack.send(Err(AgentDeliveryFailure::Rejected(reason)));
+                                                    }
                                                 }
                                                 continue;
                                             }
@@ -10368,24 +10394,15 @@ pub(crate) fn spawn_agent_actor(
                                                 let _ = reply.send(Err(AgentDeliveryFailure::Rejected(DELIVERY_REJECTED_UNRECORDED.into())));
                                                 continue;
                                             };
-                                            let saved = payload.clone();
-                                            let id = human.input.id.clone();
-                                            if let Err(error) = run_session_store_io(&session_store, move |store| {
-                                                store.update_replacement(&session, |records| {
-                                                    records.insert(id, crate::store::session::StoredReplacement::Held(saved));
-                                                    Ok(((), true))
-                                                })
-                                            }).await {
-                                                let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
-                                                    "The new prompt was not saved, and the running turn was left alone: {error}"
-                                                ))));
-                                                continue;
+                                            match save_held_replacement(&session_store, &session, human, &payload).await {
+                                                Ok(human) => Some(human),
+                                                Err(error) => {
+                                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
+                                                        "The new prompt was not saved, and the running turn was left alone: {error}"
+                                                    ))));
+                                                    continue;
+                                                }
                                             }
-                                            Some(HumanDelivery {
-                                                id: human.input.id.clone(),
-                                                action: protocol::HumanInputAction::InterruptAndSend,
-                                                config: human.config.clone(),
-                                            })
                                         } else {
                                             None
                                         };
@@ -13730,6 +13747,29 @@ pub(crate) fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("system time is before UNIX_EPOCH")
         .as_millis() as u64
+}
+
+async fn save_held_replacement(
+    store: &Arc<SessionStoreHandle>,
+    session: &SessionId,
+    human: &HumanAcknowledgement<'_>,
+    payload: &SendMessagePayload,
+) -> Result<HumanDelivery, String> {
+    let session = session.clone();
+    let id = human.input.id.clone();
+    let saved = payload.clone();
+    run_session_store_io(store, move |store| {
+        store.update_replacement(&session, |records| {
+            records.insert(id, crate::store::session::StoredReplacement::Held(saved));
+            Ok(((), true))
+        })
+    })
+    .await?;
+    Ok(HumanDelivery {
+        id: human.input.id.clone(),
+        action: protocol::HumanInputAction::InterruptAndSend,
+        config: human.config.clone(),
+    })
 }
 
 async fn remove_saved_replacement(

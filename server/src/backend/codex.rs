@@ -6953,18 +6953,24 @@ impl CodexInner {
     fn spawn_pending_background_wake(self: &Arc<Self>) {
         let inner = Arc::clone(self);
         crate::backend::subprocess::spawn(async move {
+            let emitter = Arc::clone(&inner.emitter);
             let Some((thread_id, wakes, model, effort, approval_policy, sandbox_policy)) = inner
                 .state
-                .with_after_relocation(|state| {
+                .with_after_relocation(move |state| {
                     if state.pending_background_wakes.is_empty()
                         || state.background_wake_request_in_flight
                         || state.active_turn_id.is_some()
                         || state.awaiting_root_turn_start
+                        // turn/completed can clear the ID before foreground tools settle.
+                        || emitter.is_typing()
                         || !state.background_command_owner_active
                     {
                         None
                     } else {
+                        // Admission can return Busy from this reservation, even
+                        // if the provider rejects the request before turn/started.
                         state.background_wake_request_in_flight = true;
+                        emitter.typing_status_changed(true);
                         let wakes = state.pending_background_wakes.drain(..).collect::<Vec<_>>();
                         let (model, effort) = match state.execution_mode {
                             BackendExecutionMode::Agent => (
@@ -7022,10 +7028,15 @@ impl CodexInner {
                 params["runtimeWorkspaceRoots"] = json!(roots);
             }
             if let Err(error) = inner.rpc.request("turn/start", params).await {
+                let emitter = Arc::clone(&inner.emitter);
                 inner
                     .state
                     .with(move |state| {
+                        if !state.background_wake_request_in_flight {
+                            return;
+                        }
                         state.background_wake_request_in_flight = false;
+                        emitter.typing_status_changed(false);
                         for wake in wakes.into_iter().rev() {
                             state.pending_background_wakes.push_front(wake);
                         }

@@ -235,7 +235,8 @@ pub struct SessionRecord {
     pub session_settings: Option<SessionSettingsValues>,
     #[serde(default)]
     pub queued_messages: Vec<protocol::QueuedMessageEntry>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    // merge_record preserves omitted keys. Persist the empty map to clear the last input.
+    #[serde(default)]
     pub(crate) replacement_inputs: HashMap<protocol::HumanInputId, StoredReplacement>,
     #[serde(default = "default_resumable")]
     pub resumable: bool,

@@ -418,6 +418,10 @@ impl TurnEmitter {
         }));
     }
 
+    pub(crate) fn is_typing(&self) -> bool {
+        self.lock().typing_active
+    }
+
     #[track_caller]
     pub fn typing_status_changed(&self, typing: bool) {
         let idle_caller = std::panic::Location::caller();

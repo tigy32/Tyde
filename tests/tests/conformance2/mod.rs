@@ -4495,11 +4495,20 @@ pub async fn wait_pending_control_start(gate: Option<&mut PendingControlGate>) {
     }
 }
 
+pub async fn release_pending_start(gate: &mut PendingControlGate) {
+    use tokio::io::AsyncWriteExt;
+    assert!(gate.held);
+    gate.stream
+        .write_all(b"R")
+        .await
+        .expect("release genuine native start");
+    gate.held = false;
+}
+
 pub async fn control_at_start_boundary<F: std::future::Future>(
     control: F,
     gate: Option<&mut PendingControlGate>,
 ) -> F::Output {
-    use tokio::io::AsyncWriteExt;
     let Some(gate) = gate else {
         return control.await;
     };
@@ -4514,11 +4523,7 @@ pub async fn control_at_start_boundary<F: std::future::Future>(
             None
         }
     };
-    gate.stream
-        .write_all(b"R")
-        .await
-        .expect("release genuine native start");
-    gate.held = false;
+    release_pending_start(gate).await;
     NARRATIVE_RECEIPTS.with(|sender| *sender.borrow_mut() = None);
     assert!(
         result.is_none(),

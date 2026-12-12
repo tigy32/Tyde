@@ -4801,6 +4801,68 @@ async fn real_timed_out_command_moves_to_background<B: Backend>(host: &mut Harne
     assert_clean_close(host, &agent).await;
 }
 
+#[test]
+#[ignore = "real Codex; run pending_control_proxy.py <conformance2> --reject-wake"]
+fn real_codex_failed_background_wake() {
+    run_codex_scenario(
+        "real_codex_failed_background_wake",
+        Profile::codex(),
+        |host| {
+            Box::pin(async move {
+                let fifo = host.workspace().join("wake-release");
+                assert!(
+                    tokio::process::Command::new("mkfifo")
+                        .arg(&fifo)
+                        .status()
+                        .await
+                        .unwrap()
+                        .success()
+                );
+                let prompt = format!(
+                    "Run exactly `read -r release < wake-release; echo DONE` as an ordinary foreground exec_command with yield_time_ms=1. The harness releases it. Do not wait, poll or release it. Immediately reply {BG_MARKER}."
+                );
+                let agent = spawn_agent(host, &prompt).await;
+                let started = collect_turn(host, &agent, &prompt).await;
+                assert_final_text_contains(&started, BG_MARKER);
+                assert!(started.tool_requests().any(|request| {
+                    !started
+                        .tool_completions()
+                        .any(|completion| completion.tool_call_id == request.tool_call_id)
+                }));
+                let mut gate = pending_control_gate().await.expect("wake rejection proxy");
+                tokio::fs::write(fifo, b"release\n").await.unwrap();
+                wait_pending_control_start(Some(&mut gate)).await;
+                let follow_up = launch_prompt();
+                assert!(matches!(
+                    try_send_prompt(host, &agent, &follow_up).await,
+                    SendOutcome::Busy(_)
+                ));
+                release_pending_start(&mut gate).await;
+
+                let mut wake = host.turn("rejected wake");
+                collect_control_events_until(host, &mut wake, |event| {
+                    matches!(event, ChatEvent::MessageAdded(message)
+                        if matches!(message.sender, MessageSender::Warning)
+                        && message.content.contains("could not resume after background work"))
+                })
+                .await;
+                let typing: Vec<_> = wake
+                    .events()
+                    .iter()
+                    .filter_map(|event| match event {
+                        ChatEvent::TypingStatusChanged(active) => Some(*active),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(typing, [true, false], "Busy must settle even on refusal");
+                let recovered = ask(host, &agent, &follow_up).await;
+                assert_ready_handshake(&recovered);
+                assert_clean_close(host, &agent).await;
+            })
+        },
+    );
+}
+
 /// A watched background command reports its completion by waking the agent
 /// with no user input, and the woken reply must reach the chat without
 /// stray empty assistant messages. Muse 1.4.10 settles a provider response

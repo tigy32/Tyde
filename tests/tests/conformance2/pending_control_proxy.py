@@ -1,4 +1,4 @@
-"""Pin native Codex turn/start delivery; forward only genuine provider bytes."""
+"""Pin native Codex turn/start delivery; forward only genuine provider responses."""
 import asyncio
 import json
 import os
@@ -40,9 +40,24 @@ async def proxy():
             else:
                 raise RuntimeError('unknown control gate command')
     async def inputs():
+        nonlocal armed
         source = asyncio.StreamReader(limit=32 * 1024 * 1024)
         await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(source), sys.stdin.buffer)
         while line := await source.readline():
+            if armed and os.environ['TYDE_REJECT_WAKE'] == '1':
+                msg = json.loads(line)
+                if msg.get('method') == 'turn/start':
+                    armed = False
+                    released.clear()
+                    state['held'] += 1
+                    save()
+                    writer.write(b'H')
+                    await writer.drain()
+                    await released.wait()
+                    # Make the real app-server reject this start, without
+                    # synthesizing an error response or any lifecycle events.
+                    msg['params']['threadId'] = 'invalid-conformance-thread'
+                    line = json.dumps(msg).encode() + b'\n'
             child.stdin.write(line)
             await child.stdin.drain()
         child.stdin.close()
@@ -121,11 +136,13 @@ async def run():
     shell = directory / 'bash'
     shell.write_text('#!/bin/sh\nexec /bin/bash --noprofile --norc "$@"\n')
     shell.chmod(0o700)
-    env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'], SHELL=str(shell),
+    reject = sys.argv[2:] == ['--reject-wake']
+    case = 'real_codex_failed_background_wake' if reject else 'real_immediate_turn_controls::codex'
+    env = dict(os.environ, TYDE_REJECT_WAKE=str(int(reject)), PATH=str(bin_dir) + os.pathsep + os.environ['PATH'], SHELL=str(shell),
         TYDE_PENDING_CONTROL_SOCKET=str(path), TYDE_PENDING_REAL_CODEX=real,
         TYDE_PENDING_PROOF=str(directory / 'proof.json'))
     with (directory / 'run.log').open('wb') as output:
-        test = await asyncio.create_subprocess_exec(sys.argv[1], '--exact', 'real_immediate_turn_controls::codex',
+        test = await asyncio.create_subprocess_exec(sys.argv[1], '--exact', case,
             '--ignored', '--nocapture', env=env, stdout=output, stderr=asyncio.subprocess.STDOUT)
         try:
             rc = await asyncio.wait_for(test.wait(), 600)
@@ -137,8 +154,9 @@ async def run():
     (directory / 'result.json').write_text(json.dumps({'test_exit': rc}))
     if rc == 0:
         evidence = json.loads((directory / 'proof.json').read_text())
-        if evidence != {'held': 3, 'released': 3, 'fabricated_events': 0}:
-            raise RuntimeError('successful native control test did not exercise all three genuine start boundaries')
+        count = 1 if reject else 3
+        if evidence != {'held': count, 'released': count, 'fabricated_events': 0}:
+            raise RuntimeError('successful native control test did not exercise the expected native start boundaries')
     for connection in connections:
         connection.close()
     server.close()

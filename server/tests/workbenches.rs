@@ -8054,6 +8054,8 @@ async fn interrupted_creation_preserves_unowned_paths_and_supports_explicit_reco
             1,
             "unknown source must never become a registered project"
         );
+        // A reconnect after settlement replays the retained ownership conflict,
+        // not the live worker's path-specific error text.
         let settled =
             next_frame_matching_on(&mut fixture.client, "replacement recovery settled", |env| {
                 env.kind == FrameKind::ProjectOperation
@@ -8061,24 +8063,17 @@ async fn interrupted_creation_preserves_unowned_paths_and_supports_explicit_reco
                         .parse_payload::<protocol::ProjectOperationPayload>()
                         .is_ok_and(|progress| {
                             progress.stream == operation.stream
-                                && match progress.state {
-                                    protocol::ProjectOperationState::Failed {
-                                        cleanup_may_be_partial: false,
-                                        ..
-                                    } => true,
-                                    protocol::ProjectOperationState::Failed {
-                                        ref message, ..
-                                    } => message.to_lowercase().contains(
-                                        if environment_replacement {
-                                            "environment"
-                                        } else if relocated {
-                                            "relocated"
-                                        } else {
-                                            "source is not the claimed git worktree"
-                                        },
-                                    ),
-                                    _ => false,
-                                }
+                                && matches!(
+                                    progress.mutation,
+                                    protocol::ProjectMutation::RecoverWorkbench(ref payload)
+                                        if payload.operation == operation.stream
+                                            && payload.parent_project_id == parent.id
+                                )
+                                && matches!(
+                                    progress.state,
+                                    protocol::ProjectOperationState::Failed { .. }
+                                        | protocol::ProjectOperationState::Committed { .. }
+                                )
                         })
             })
             .await;
@@ -8107,6 +8102,7 @@ async fn interrupted_creation_preserves_unowned_paths_and_supports_explicit_reco
             matches!(
                 settled.state,
                 protocol::ProjectOperationState::Failed {
+                    code: protocol::CommandErrorCode::Conflict,
                     cleanup_may_be_partial: true,
                     ..
                 }
