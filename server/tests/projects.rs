@@ -4538,6 +4538,8 @@ async fn unstage_preserves_worktree_and_unrelated_index_entries() {
     let mut fixture = Fixture::new().await;
     let new = tempfile::tempdir().unwrap();
     git(new.path(), &["init"]);
+    git(new.path(), &["config", "user.name", "Tests"]);
+    git(new.path(), &["config", "user.email", "tests@example.com"]);
     let renamed = init_git_repo("rename", &[("sub/old name", "contents\n")]);
     let sub = renamed.path().join("sub");
     git(&sub, &["mv", "old name", "new name"]);
@@ -4629,19 +4631,33 @@ async fn unstage_preserves_worktree_and_unrelated_index_entries() {
             .unwrap();
         let contents = expect_project_file_contents(&mut fixture.client, "retained edits").await;
         assert_eq!(contents.contents.as_deref(), Some("newer edits\n"));
+        fixture::send_project_payload(
+            &mut fixture.client,
+            &project.id,
+            FrameKind::ProjectGitCommit,
+            &protocol::ProjectGitCommitPayload {
+                root: root.root.clone(),
+                message: "Scoped change".to_owned(),
+            },
+        )
+        .await;
         if is_rename {
-            fixture::send_project_payload(
-                &mut fixture.client,
-                &project.id,
-                FrameKind::ProjectGitCommit,
-                &protocol::ProjectGitCommitPayload {
-                    root: root.root,
-                    message: "Scoped change".to_owned(),
-                },
-            )
-            .await;
             let error = expect_command_error(&mut fixture.client, "outside entries").await;
             assert!(error.message.contains("outside this project root"));
+        } else {
+            let result: protocol::ProjectGitCommitResultPayload = expect_project_response(
+                &mut fixture.client,
+                FrameKind::ProjectGitCommitResult,
+                "first commit",
+            )
+            .await
+            .parse_payload()
+            .unwrap();
+            assert_eq!(result.root, root.root);
+            assert_eq!(
+                result.commit_hash,
+                git_stdout(new.path(), &["rev-parse", "HEAD"])
+            );
         }
     }
 }

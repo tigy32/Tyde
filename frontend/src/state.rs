@@ -3601,6 +3601,15 @@ pub struct ActiveProjectRef {
     pub project_id: ProjectId,
 }
 
+#[derive(Clone, Default)]
+pub struct GitCommitForms {
+    pub open: HashSet<ProjectRootPath>,
+    pub messages: HashMap<ProjectRootPath, String>,
+    // Commit failures identify the project stream, not a root. Allow one
+    // submission on that stream until its result or rejection arrives.
+    pub pending: Option<protocol::ProjectGitCommitPayload>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingAgentSessionSettings {
     id: u64,
@@ -4104,6 +4113,7 @@ pub struct AppState {
     pub file_view_epochs: RwSignal<HashMap<ActiveProjectRef, u64>>,
     pub file_tree: RwSignal<HashMap<ProjectId, Vec<ProjectRootListing>>>,
     pub git_status: RwSignal<HashMap<ProjectId, Vec<ProjectRootGitStatus>>>,
+    pub git_commit_forms: RwSignal<HashMap<ActiveProjectRef, GitCommitForms>>,
     /// Server-authored code-intelligence overview per project (full-replacement
     /// frame `code_intel_overview`), keyed by the owning `(host_id, project_id)`
     /// so two hosts sharing a project-id string can't collide. Drives the
@@ -4676,6 +4686,7 @@ impl AppState {
             file_view_epochs: RwSignal::new(HashMap::new()),
             file_tree: RwSignal::new(HashMap::new()),
             git_status: RwSignal::new(HashMap::new()),
+            git_commit_forms: RwSignal::new(HashMap::new()),
             code_intel_overview: RwSignal::new(HashMap::new()),
             open_files: RwSignal::new(HashMap::new()),
             file_view_generations: RwSignal::new(HashMap::new()),
@@ -6056,6 +6067,13 @@ impl AppState {
         });
     }
 
+    pub fn release_pending_commit(&self, project: &ActiveProjectRef) -> bool {
+        self.git_commit_forms
+            .try_update(|forms| forms.get_mut(project)?.pending.take())
+            .flatten()
+            .is_some()
+    }
+
     pub fn active_project_ref_untracked(&self) -> Option<ActiveProjectRef> {
         self.active_project.get_untracked()
     }
@@ -7127,6 +7145,13 @@ impl AppState {
     }
 
     pub fn prepare_host_refresh(&self, host_id: &str) {
+        self.git_commit_forms.update(|forms| {
+            for (project, form) in forms {
+                if project.host_id == host_id {
+                    form.pending = None;
+                }
+            }
+        });
         self.diff_contents
             .update(|diffs| diffs.retain(|key, _| key.host_id != host_id));
         self.drop_diff_expand_sources_for_host(host_id);
@@ -7436,6 +7461,8 @@ impl AppState {
         self.git_status.update(|map| {
             map.retain(|project_id, _| !host_project_ids.contains(project_id));
         });
+        self.git_commit_forms
+            .update(|map| map.retain(|project, _| project.host_id != host_id));
         self.code_intel_overview.update(|map| {
             map.retain(|key, _| key.host_id != host_id);
         });

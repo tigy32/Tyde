@@ -645,6 +645,15 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                     payload.message
                 );
                 crate::notices::report_command_error(state, host_id, &payload);
+                if payload.request_kind == FrameKind::ProjectGitCommit
+                    && let Some(project_id) = resolve_project_id(&payload.stream)
+                {
+                    let project = ActiveProjectRef {
+                        host_id: host_id.to_owned(),
+                        project_id,
+                    };
+                    state.release_pending_commit(&project);
+                }
                 state.command_errors_by_host.update(|errors| {
                     errors.insert(host_id.to_string(), message);
                 });
@@ -2183,21 +2192,42 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
             ),
         },
         FrameKind::ProjectGitCommitResult => {
+            let Some(project_id) = resolve_project_id(&envelope.stream) else {
+                log::error!("project_git_commit_result outside a project stream");
+                return;
+            };
+            let project = ActiveProjectRef {
+                host_id: host_id.to_owned(),
+                project_id,
+            };
             match envelope.parse_payload::<ProjectGitCommitResultPayload>() {
                 Ok(payload) => {
-                    log::info!(
-                        "commit created on root {}: {}",
-                        payload.root,
-                        payload.commit_hash
-                    );
+                    state.git_commit_forms.update(|forms| {
+                        if let Some(form) = forms.get_mut(&project)
+                            && let Some(sent) =
+                                form.pending.take_if(|sent| sent.root == payload.root)
+                            && form.messages.get(&sent.root) == Some(&sent.message)
+                        {
+                            form.messages.remove(&sent.root);
+                            form.open.remove(&sent.root);
+                        }
+                    });
                 }
-                Err(error) => report_dispatch_error(
-                    state,
-                    host_id,
-                    &envelope.stream,
-                    envelope.kind,
-                    format!("failed to parse project_git_commit_result payload: {error}"),
-                ),
+                Err(error) => {
+                    report_dispatch_error(
+                        state,
+                        host_id,
+                        &envelope.stream,
+                        envelope.kind,
+                        format!("failed to parse project_git_commit_result payload: {error}"),
+                    );
+                    if state.release_pending_commit(&project) {
+                        crate::notices::report_error(
+                            crate::notices::NoticeScope::Git(project.host_id, project.project_id),
+                            "Could not confirm the commit. Check Git history before retrying.",
+                        );
+                    }
+                }
             }
         }
         FrameKind::ProjectFileContents => {
@@ -4488,6 +4518,9 @@ pub(crate) fn handle_project_delete(state: &AppState, host_id: &str, project: &p
     });
     state.git_status.update(|map| {
         map.remove(deleted_id);
+    });
+    state.git_commit_forms.update(|map| {
+        map.remove(&deleted_ref);
     });
     state.review_summaries.update(|map| {
         map.remove(deleted_id);

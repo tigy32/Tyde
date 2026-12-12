@@ -952,7 +952,6 @@ fn GitRootSection(
     let staged_expanded = RwSignal::new(true);
     let unstaged_expanded = RwSignal::new(true);
     let untracked_expanded = RwSignal::new(true);
-    let commit_open = RwSignal::new(false);
 
     let has_conflicts = move || !conflicts.with(Vec::is_empty);
     let has_staged = move || !staged.with(Vec::is_empty);
@@ -1042,9 +1041,44 @@ fn GitRootSection(
         }
     };
 
-    let commit_message = RwSignal::new(String::new());
-
     let state = expect_context::<AppState>();
+    let forms = state.git_commit_forms;
+    let project = StoredValue::new(ActiveProjectRef {
+        host_id: scope.host_id.clone(),
+        project_id: scope.project_id.clone(),
+    });
+    let commit_open = Memo::new(move |_| {
+        forms.with(|forms| {
+            forms
+                .get(&project.get_value())
+                .is_some_and(|form| form.open.contains(&root_handle.get_value()))
+        })
+    });
+    let toggle_commit = Callback::new(move |()| {
+        forms.update(|forms| {
+            let form = forms.entry(project.get_value()).or_default();
+            let root = root_handle.get_value();
+            if !form.open.remove(&root) {
+                form.open.insert(root);
+            }
+        });
+    });
+    let commit_message = Memo::new(move |_| {
+        forms.with(|forms| {
+            forms
+                .get(&project.get_value())
+                .and_then(|form| form.messages.get(&root_handle.get_value()))
+                .cloned()
+                .unwrap_or_default()
+        })
+    });
+    let pending = Memo::new(move |_| {
+        forms.with(|forms| {
+            forms
+                .get(&project.get_value())
+                .is_some_and(|form| form.pending.is_some())
+        })
+    });
 
     // Per-file review-comment badges for this root, sourced from the project's
     // single workspace draft review. Prefers the server-computed per-file
@@ -1199,7 +1233,7 @@ fn GitRootSection(
                                     file_counts=file_counts
                                     visible=visible
                                     viewport=viewport
-                                    commit_toggle=commit_open
+                                    commit_toggle=(commit_open, toggle_commit)
                                 />
                                 <Show when=move || commit_open.get()>
                                     <div class="gp-commit-area" data-test="gp-commit-area">
@@ -1209,20 +1243,16 @@ fn GitRootSection(
                                             rows="3"
                                             prop:value=move || commit_message.get()
                                             on:input=move |ev| {
-                                                commit_message.set(event_target_value(&ev));
+                                                forms.update(|forms| {
+                                                    forms.entry(project.get_value()).or_default()
+                                                        .messages.insert(root_handle.get_value(), event_target_value(&ev));
+                                                });
                                             }
                                         />
                                         <button
                                             class="gp-commit-btn"
-                                            disabled=move || commit_message.get().trim().is_empty()
-                                            on:click=move |_| {
-                                                let msg = commit_message.get();
-                                                if !msg.trim().is_empty() {
-                                                    send_commit(root_handle.get_value(), msg);
-                                                    commit_message.set(String::new());
-                                                    commit_open.set(false);
-                                                }
-                                            }
+                                            disabled=move || pending.get() || commit_message.get().trim().is_empty()
+                                            on:click=move |_| send_commit(project.get_value(), root_handle.get_value())
                                         >
                                             "Commit"
                                         </button>
@@ -1534,7 +1564,7 @@ fn GitFileSection(
     /// When present, the header offers a "Commit…" action that toggles the
     /// signal; the owner renders the commit form wherever it belongs.
     #[prop(optional)]
-    commit_toggle: Option<RwSignal<bool>>,
+    commit_toggle: Option<(Memo<bool>, Callback<()>)>,
 ) -> impl IntoView {
     let toggle = move |_| expanded.update(|v| *v = !*v);
 
@@ -1596,13 +1626,13 @@ fn GitFileSection(
                     <span class="gp-section-count">{move || total.get()}</span>
                 </button>
                 <div class="gp-section-actions">
-                    {commit_toggle.map(|open| view! {
+                    {commit_toggle.map(|(open, toggle)| view! {
                         <button
                             class="gp-section-action gp-commit-toggle"
                             data-test="gp-commit-toggle"
                             aria-expanded=move || open.get().to_string()
                             title="Write a commit message for the staged files"
-                            on:click=move |_| open.update(|value| *value = !*value)
+                            on:click=move |_| toggle.run(())
                         >
                             "Commit\u{2026}"
                         </button>
@@ -2058,23 +2088,38 @@ fn discard_file(root: ProjectRootPath, path: String) {
     });
 }
 
-fn send_commit(root: ProjectRootPath, message: String) {
+fn send_commit(project: ActiveProjectRef, root: ProjectRootPath) {
     let state = expect_context::<AppState>();
-    let Some(active_project) = state.active_project_ref_untracked() else {
+    let Some(payload) = state
+        .git_commit_forms
+        .try_update(|forms| {
+            let form = forms.get_mut(&project)?;
+            let message = form.messages.get(&root)?;
+            if form.pending.is_some() || message.trim().is_empty() {
+                return None;
+            }
+            let payload = ProjectGitCommitPayload {
+                root,
+                message: message.clone(),
+            };
+            form.pending = Some(payload.clone());
+            Some(payload)
+        })
+        .flatten()
+    else {
         return;
     };
-    let project_id = active_project.project_id.clone();
-    let stream = StreamPath(format!("/project/{}", project_id.0));
+    let stream = StreamPath(format!("/project/{}", project.project_id.0));
     spawn_local(async move {
-        let payload = ProjectGitCommitPayload { root, message };
         if let Err(e) = send_frame(
-            &active_project.host_id,
+            &project.host_id,
             stream,
             FrameKind::ProjectGitCommit,
             &payload,
         )
         .await
         {
+            state.release_pending_commit(&project);
             log::error!("failed to send ProjectGitCommit: {e}");
         }
     });
@@ -4306,6 +4351,7 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     async fn commit_form_is_behind_the_staged_commit_action() {
         record_bridge();
+        crate::dispatch::clear_host_seqs("h1");
         let container = make_container();
         let mounted = mount_git_panel_with_roots(
             container.clone(),
@@ -4392,6 +4438,87 @@ mod wasm_tests {
             sent.contains("/repo"),
             "the commit targets its root; sent: {sent}"
         );
+        // A send only admits the command. In the desktop app an identity
+        // rejection arrived after the old assertion already saw a closed,
+        // empty form. Only the server's commit result confirms success.
+        assert!(commit_button.has_attribute("disabled"));
+        assert_eq!(input.value(), "Fix staged thing");
+        let stream = StreamPath("/project/proj-1".to_owned());
+        let error = Envelope::from_payload(
+            StreamPath("/host/h1".to_owned()),
+            FrameKind::CommandError,
+            0,
+            &CommandErrorPayload {
+                workbench_reason: None,
+                context: None,
+                request_id: None,
+                stream: stream.clone(),
+                request_kind: FrameKind::ProjectGitCommit,
+                operation: "project_git_commit".to_owned(),
+                code: CommandErrorCode::InvalidInput,
+                message: "Author identity unknown".to_owned(),
+                fatal: false,
+            },
+        )
+        .unwrap();
+        crate::dispatch::dispatch_envelope(&state, "h1", error);
+        next_tick().await;
+        assert!(
+            query(&container, "[role=alert]")
+                .unwrap()
+                .inner_text()
+                .contains("Author identity unknown")
+        );
+        assert_eq!(input.value(), "Fix staged thing");
+        assert!(!commit_button.has_attribute("disabled"));
+
+        click(&commit_button);
+        next_tick().await;
+        let malformed = Envelope::from_payload(
+            stream.clone(),
+            FrameKind::ProjectGitCommitResult,
+            0,
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        crate::dispatch::dispatch_envelope(&state, "h1", malformed);
+        next_tick().await;
+        assert!(
+            query(&container, "[role=alert]")
+                .unwrap()
+                .inner_text()
+                .contains("Check Git history before retrying")
+        );
+        assert_eq!(input.value(), "Fix staged thing");
+        assert!(!commit_button.has_attribute("disabled"));
+
+        let committed = |seq| {
+            let result = Envelope::from_payload(
+                stream.clone(),
+                FrameKind::ProjectGitCommitResult,
+                seq,
+                &protocol::ProjectGitCommitResultPayload {
+                    root: ProjectRootPath("/repo".to_owned()),
+                    commit_hash: "a".repeat(40),
+                },
+            )
+            .unwrap();
+            crate::dispatch::dispatch_envelope(&state, "h1", result);
+        };
+        click(&commit_button);
+        next_tick().await;
+        assert!(query(&container, "[role=alert]").is_none());
+        input.set_value("Another change");
+        input
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        committed(1);
+        next_tick().await;
+        assert_eq!(input.value(), "Another change");
+        click(&commit_button);
+        next_tick().await;
+        committed(2);
+        next_tick().await;
         assert!(
             query(&container, ".gp-commit-input").is_none(),
             "committing closes the commit box"

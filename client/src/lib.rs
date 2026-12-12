@@ -2058,6 +2058,10 @@ impl Connection {
                     let _: ProjectGitDiffPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;
                 }
+                FrameKind::ProjectGitCommitResult => {
+                    let _: protocol::ProjectGitCommitResultPayload =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                }
                 FrameKind::ProjectEvent => {
                     let _: ProjectEventPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;
