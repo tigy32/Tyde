@@ -851,7 +851,7 @@ pub fn CommandPalette() -> impl IntoView {
                 Some((_, ProjectFileViewState::Ready { entries, .. })) => entries
                     .into_iter()
                     .map(|entry| {
-                        let display_path = entry.path.relative_path.clone();
+                        let display_path = protocol::visible_file_path(&entry.path.relative_path);
                         let name = display_path
                             .rsplit('/')
                             .next()

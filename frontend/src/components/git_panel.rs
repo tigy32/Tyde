@@ -7,14 +7,13 @@ use wasm_bindgen_futures::spawn_local;
 use crate::send::send_frame;
 use crate::state::{
     ActiveProjectRef, AppState, DiffKey, DiffViewState, next_client_request_id, root_display_name,
-    visible_file_path,
 };
 
 use protocol::{
     FrameKind, ProjectDiffRevision, ProjectDiffScope, ProjectDiscardFilePayload,
     ProjectGitChangeKind, ProjectGitCommitPayload, ProjectGitCommitSummary, ProjectGitFileStatus,
     ProjectPath, ProjectReadDiffPayload, ProjectRootGitStatus, ProjectRootPath,
-    ProjectStageFilePayload, ProjectUnstageFilesPayload, ReviewId, StreamPath,
+    ProjectStageFilePayload, ProjectUnstageFilesPayload, ReviewId, StreamPath, visible_file_path,
 };
 
 const HISTORY_PAGE_SIZE: usize = 20;

@@ -3239,7 +3239,7 @@ async fn project_recovers_from_filesystem_and_git_failures_without_reconnecting(
 }
 
 #[tokio::test]
-async fn folder_search_highlights_matches_beyond_the_line_preview_limit() {
+async fn folder_search_preserves_long_line_hits_and_exact_file_keys() {
     let mut fixture = Fixture::new().await;
     let text = format!(
         "first\n{}needle needle{}\n",
@@ -3252,6 +3252,10 @@ async fn folder_search_highlights_matches_beyond_the_line_preview_limit() {
             ("src/a.txt", &text),
             ("b.txt", "needle\n"),
             ("src/edges.txt", "é\nboundary\r\n"),
+            #[cfg(unix)]
+            (r"names/a\ ", "literal marker"),
+            #[cfg(unix)]
+            ("names/a/ ", "nested marker"),
         ],
     );
     let project = create_project(
@@ -3266,6 +3270,10 @@ async fn folder_search_highlights_matches_beyond_the_line_preview_limit() {
         (2, "(?-u:.)", "src/edges.txt"),
         (3, r"boundary\r$", "src/edges.txt"),
         (4, "(?-u:)", "src/edges.txt"),
+        #[cfg(unix)]
+        (5, "literal marker", "names"),
+        #[cfg(unix)]
+        (6, "nested marker", "names"),
     ] {
         fixture::send_project_payload(
             &mut fixture.client,
@@ -3293,7 +3301,30 @@ async fn folder_search_highlights_matches_beyond_the_line_preview_limit() {
         .parse_payload()
         .unwrap();
         assert_eq!(result.search_id, search_id);
-        if search_id == 1 {
+        let complete: protocol::ProjectSearchCompletePayload = expect_project_response(
+            &mut fixture.client,
+            FrameKind::ProjectSearchComplete,
+            "folder search complete",
+        )
+        .await
+        .parse_payload()
+        .unwrap();
+        assert_eq!(complete.search_id, search_id);
+        assert_eq!(complete.total_files, 1);
+        assert_eq!(complete.total_matches as usize, result.file.matches.len());
+        if prefix == "names" {
+            let name = &result.file.path.relative_path;
+            assert_eq!(
+                name,
+                if search_id == 5 {
+                    r"names/a\ "
+                } else {
+                    "names/a/ "
+                }
+            );
+            let file = observe_project_file(&mut fixture.client, &project, name).await;
+            assert_eq!(file.contents.as_deref(), Some(query));
+        } else if search_id == 1 {
             assert_eq!(result.file.path.relative_path, "src/a.txt");
             let line = &result.file.matches[0];
             assert_eq!(line.line_number, 2);
@@ -3320,17 +3351,262 @@ async fn folder_search_highlights_matches_beyond_the_line_preview_limit() {
                 }
             }
         }
-        let complete: protocol::ProjectSearchCompletePayload = expect_project_response(
+    }
+
+    #[cfg(unix)]
+    {
+        let quick = ProjectFileView::QuickOpen {
+            query: "names/a".to_owned(),
+            window: ProjectFileWindow::First,
+        };
+        let ProjectFileViewState::Ready { entries, .. } =
+            subscribe_file_view(&mut fixture.client, &project.id, quick.clone()).await
+        else {
+            panic!("quick-open did not return both files");
+        };
+        let mut paths: Vec<_> = entries
+            .iter()
+            .map(|e| e.path.relative_path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["names/a/ ", r"names/a\ "]);
+        fixture
+            .client
+            .project_file_view(
+                &project.id,
+                ProjectFileViewPayload {
+                    view: quick.clone(),
+                    active: false,
+                },
+            )
+            .await
+            .unwrap();
+        file_view_state_matching(&mut fixture.client, &quick, |state| {
+            *state == ProjectFileViewState::Closed
+        })
+        .await;
+        expect_watched_write(
             &mut fixture.client,
-            FrameKind::ProjectSearchComplete,
-            "folder search complete",
+            &project,
+            r"names/a\ ",
+            "changed literal",
+        )
+        .await;
+        let nested = observe_project_file(&mut fixture.client, &project, "names/a/ ").await;
+        assert_eq!(nested.contents.as_deref(), Some("nested marker"));
+    }
+
+    // Linux tmpfs accepts the raw bytes that UTF-8-only filesystems reject
+    // at creation (EILSEQ), before a client can ever list or search them.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let valid = tempfile::tempdir().unwrap();
+        write_file(&valid.path().join("first"), "byte marker\nbyte marker\n");
+        let raw = tempfile::tempdir_in("/dev/shm").unwrap();
+        let top = "\\\u{fffd}";
+        let sibling = "target/\\\u{fffd}";
+        let invalid = std::ffi::OsStr::from_bytes(b"\\\xff");
+        write_file(&raw.path().join(".gitignore"), "target/\n");
+        write_file(&raw.path().join("src/main.rs"), "source");
+        // A leading backslash is a literal Unix basename, not a separator.
+        write_file(&raw.path().join(std::ffi::OsStr::new(top)), "top sibling");
+        write_file(&raw.path().join(invalid), "unencodable top");
+        write_file(&raw.path().join(sibling), "valid sibling");
+        write_file(&raw.path().join("target").join(invalid), "byte marker");
+        let project = create_project(
+            &mut fixture.client,
+            "Unencodable path",
+            vec![
+                raw.path().to_str().unwrap().to_owned(),
+                valid.path().to_str().unwrap().to_owned(),
+            ],
+        )
+        .await;
+        let snapshot = expect_project_bootstrap(&mut fixture.client, "unencodable file name").await;
+        assert!(root_lists(&snapshot.file_list, raw.path(), "src/main.rs"));
+        let preview = root_listing(&snapshot.file_list, raw.path());
+        // A failed directory read must not disable the whole root: valid
+        // siblings remain addressable, without a lossy alias in the preview.
+        for (dir, name) in [("", top), ("target", sibling)] {
+            assert!(
+                preview
+                    .partial_dirs
+                    .iter()
+                    .any(|entry| { entry.relative_path == dir && entry.omitted == 1 })
+            );
+            assert_eq!(
+                preview
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.relative_path == name)
+                    .count(),
+                1
+            );
+        }
+        fixture::send_project_payload(
+            &mut fixture.client,
+            &project.id,
+            FrameKind::ProjectSearch,
+            &protocol::ProjectSearchPayload {
+                search_id: 7,
+                query: "byte marker".to_owned(),
+                case_sensitive: true,
+                whole_word: false,
+                use_regex: false,
+                include_ignored: true,
+                roots: project.root_paths().into_iter().rev().collect(),
+                path_prefix: None,
+                max_results: None,
+            },
+        )
+        .await;
+        let first: protocol::ProjectSearchResultsPayload = expect_project_response(
+            &mut fixture.client,
+            FrameKind::ProjectSearchResults,
+            "valid match before an unencodable file in the next root",
         )
         .await
         .parse_payload()
         .unwrap();
-        assert_eq!(complete.search_id, search_id);
-        assert_eq!(complete.total_files, 1);
-        assert_eq!(complete.total_matches as usize, result.file.matches.len());
+        assert_eq!(first.search_id, 7);
+        assert_eq!(first.file.path.root.0, valid.path().to_str().unwrap());
+        assert_eq!(first.file.path.relative_path, "first");
+        assert_eq!(first.file.matches.len(), 2);
+        let failed: protocol::ProjectSearchCompletePayload = expect_project_response(
+            &mut fixture.client,
+            FrameKind::ProjectSearchComplete,
+            "search must never emit a lossy key",
+        )
+        .await
+        .parse_payload()
+        .unwrap();
+        assert_eq!(failed.search_id, 7);
+        assert_eq!(failed.total_files, 1);
+        assert_eq!(failed.total_matches, 2);
+        assert!(failed.error.is_some_and(|error| error.contains("UTF-8")));
+        let file = observe_project_file(&mut fixture.client, &project, sibling).await;
+        assert_eq!(file.contents.as_deref(), Some("valid sibling"));
+        expect_watched_write(
+            &mut fixture.client,
+            &project,
+            "src/main.rs",
+            "updated source",
+        )
+        .await;
+        let root = project_root(&project, 0);
+        let diagnostic = |dir: &Path| {
+            format!(
+                "Rename or remove the non-UTF-8 entry in '{}'.",
+                dir.display()
+            )
+        };
+        let mut root_view = directory_view(&root, "");
+        assert_eq!(
+            subscribe_file_view(&mut fixture.client, &project.id, root_view.clone()).await,
+            ProjectFileViewState::Unavailable {
+                message: diagnostic(raw.path())
+            }
+        );
+        fs::remove_file(raw.path().join(invalid)).unwrap();
+        file_view_state_matching(&mut fixture.client, &root_view, |page| {
+            matches!(page,
+                ProjectFileViewState::Ready { entries, .. }
+                    if entries.iter().any(|e| e.path.relative_path == top)
+                        && entries.iter().any(|e| e.path.relative_path == "src")
+            )
+        })
+        .await;
+        let ProjectFileView::Directory { filter, .. } = &mut root_view else {
+            unreachable!()
+        };
+        *filter = "main.rs".to_owned();
+        for view in [root_view, directory_view(&root, "target")] {
+            assert_eq!(
+                subscribe_file_view(&mut fixture.client, &project.id, view).await,
+                ProjectFileViewState::Unavailable {
+                    message: diagnostic(&raw.path().join("target"))
+                }
+            );
+        }
+        let src = directory_view(&root, "src");
+        assert!(matches!(
+            subscribe_file_view(&mut fixture.client, &project.id, src.clone()).await,
+            ProjectFileViewState::Ready { entries, .. } if entries.iter().any(|e| e.path.relative_path == "src/main.rs")
+        ));
+        let bad = raw
+            .path()
+            .join("src")
+            .join(std::ffi::OsStr::from_bytes(b"z\xff"));
+        write_file(&bad, "unrepresentable");
+        let failed = file_view_state_matching(&mut fixture.client, &src, |page| {
+            matches!(page, ProjectFileViewState::Unavailable { .. })
+        })
+        .await;
+        assert_eq!(
+            failed,
+            ProjectFileViewState::Unavailable {
+                message: diagnostic(&raw.path().join("src"))
+            }
+        );
+        fs::rename(bad, raw.path().join("src/a")).unwrap();
+        file_view_state_matching(&mut fixture.client, &src, |page| {
+            matches!(page,
+                ProjectFileViewState::Ready { entries, .. }
+                    if entries.iter().any(|e| e.path.relative_path == "src/main.rs")
+                        && entries.iter().any(|e| e.path.relative_path == "src/a")
+            )
+        })
+        .await;
+
+        {
+            // Both events are queued before the watcher processes either.
+            let temp = raw.path().join("src").join(invalid);
+            let (_hook, processed) =
+                watch_completion(&fixture, &temp, server::ScanPoint::WatcherProcessed);
+            let trigger = raw.path().join("src/trigger");
+            let _batch = fixture.on_project_scan(
+                trigger.clone(),
+                server::ScanPoint::WatcherProcess,
+                move || {
+                    write_file(&temp, "temporary");
+                    fs::remove_file(temp).unwrap();
+                },
+            );
+            write_file(&trigger, "trigger");
+            processed.await.unwrap();
+            write_file(&raw.path().join("src/after"), "after batch");
+            file_view_state_matching(&mut fixture.client, &src, |page| matches!(page,
+                ProjectFileViewState::Ready { entries, .. } if entries.iter().any(|e| e.path.relative_path == "src/after")
+            )).await;
+        }
+
+        for (folder, label) in [(" ", r"\x20"), ("  ", r"\x20\x20")] {
+            let dir = raw.path().join(folder);
+            write_file(&dir.join("main.rs"), "visible");
+            write_file(
+                &dir.join(std::ffi::OsStr::from_bytes(b".cache\xff")),
+                "hidden",
+            );
+            let mut visible_only = directory_view(&root, folder);
+            let ProjectFileView::Directory { show_hidden, .. } = &mut visible_only else {
+                unreachable!()
+            };
+            *show_hidden = false;
+            assert!(matches!(
+                subscribe_file_view(&mut fixture.client, &project.id, visible_only).await,
+                ProjectFileViewState::Ready { entries, .. } if entries.len() == 1
+                    && entries[0].path.relative_path == format!("{folder}/main.rs")
+            ));
+            let all = directory_view(&root, folder);
+            assert_eq!(
+                subscribe_file_view(&mut fixture.client, &project.id, all).await,
+                ProjectFileViewState::Unavailable {
+                    message: diagnostic(&raw.path().join(label))
+                }
+            );
+        }
     }
 }
 
@@ -5765,6 +6041,16 @@ async fn file_view_state_matching(
     matches: impl Fn(&ProjectFileViewState) -> bool,
 ) -> ProjectFileViewState {
     next_frame_matching_on(client, "settled file view", |event| {
+        if event.kind == FrameKind::CommandError {
+            assert_ne!(
+                event
+                    .parse_payload::<CommandErrorPayload>()
+                    .unwrap()
+                    .operation,
+                "project_files",
+                "a directory read must not raise a project-wide warning"
+            );
+        }
         event.kind == FrameKind::ProjectFileViewState
             && event
                 .parse_payload::<ProjectFileViewStatePayload>()

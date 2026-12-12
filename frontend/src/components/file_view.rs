@@ -245,7 +245,7 @@ fn FileViewLoaded(
     let path_display = format!(
         "{}/{}",
         f.path.root.0,
-        crate::state::visible_file_path(&f.path.relative_path)
+        protocol::visible_file_path(&f.path.relative_path)
     );
     let review_root = f.path.root.clone();
     let review_path = f.path.relative_path.clone();

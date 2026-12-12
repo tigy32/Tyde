@@ -3437,21 +3437,6 @@ pub fn root_display_name(root: &ProjectRootPath) -> String {
     display_path_name(&root.0)
 }
 
-pub fn visible_file_path(path: &str) -> String {
-    let mut display = String::with_capacity(path.len());
-    for part in path.split_inclusive('/') {
-        let name = part.trim_end_matches('/');
-        if !name.is_empty() && name.trim().is_empty() {
-            display.push_str(&part.escape_default().to_string().replace(' ', "\\x20"));
-        } else if part.contains('\\') {
-            display.push_str(&part.replace('\\', "\\\\"));
-        } else {
-            display.push_str(part);
-        }
-    }
-    display
-}
-
 pub fn display_path_name(path: &str) -> String {
     let normalized = path.replace('\\', "/");
     normalized

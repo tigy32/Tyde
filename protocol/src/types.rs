@@ -6794,6 +6794,28 @@ pub struct ProjectPath {
     pub relative_path: String,
 }
 
+/// Display a slash-separated path without losing spaces or confusing
+/// literal backslashes with escapes. Never use the label as a file key.
+pub fn visible_file_path(path: &str) -> String {
+    let mut display = String::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+    let boundary = |c: char| c == '/' || c.is_whitespace();
+    let mut at_boundary = true;
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' if !at_boundary && chars.peek().is_some_and(|&next| !boundary(next)) => {
+                display.push(' ')
+            }
+            ' ' => display.push_str("\\x20"),
+            '\\' => display.push_str("\\\\"),
+            c if c.is_whitespace() || c.is_control() => display.extend(c.escape_default()),
+            c => display.push(c),
+        }
+        at_boundary = boundary(ch);
+    }
+    display
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectReadFilePayload {
     pub path: ProjectPath,
@@ -6971,8 +6993,8 @@ pub struct ProjectRootListing {
     #[serde(default)]
     pub status: ProjectRootStatus,
     pub entries: Vec<ProjectFileEntry>,
-    /// Directories whose children exceeded the listing bound, so only some of
-    /// them are in `entries`. Carried by full listings only.
+    /// Directories with children omitted from the preview because of the
+    /// listing bound or an unrepresentable name. Full listings only.
     pub partial_dirs: Vec<ProjectPartialDir>,
 }
 

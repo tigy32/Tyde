@@ -889,7 +889,7 @@ pub(crate) fn file_label(state: &AppState, key: &FileResourceKey) -> String {
         .rsplit('/')
         .next()
         .unwrap_or(&path.relative_path);
-    let label = crate::state::visible_file_path(base);
+    let label = protocol::visible_file_path(base);
     let multi_root = state.projects.with_untracked(|projects| {
         projects.iter().any(|project| {
             project.host_id == key.host_id

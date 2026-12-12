@@ -2239,7 +2239,7 @@ fn DiffFileView(
     view! {
         <div class="diff-file" data-diff-path=data_path>
             <div class="diff-file-header">
-                <span class="diff-file-path">{crate::state::visible_file_path(&file.relative_path)}</span>
+                <span class="diff-file-path">{protocol::visible_file_path(&file.relative_path)}</span>
                 {(!review_mode).then(|| view! { <span class="diff-scope-badge">{scope_label}</span> })}
                 {(!show_placeholder && context_mode == DiffContextMode::Hunks)
                     .then(|| file_expand_actions_view(&relative_path))

@@ -1,3 +1,4 @@
+use crate::paths::project_path_text;
 use crate::process_env::launch::{GroupCommand as Command, ProcessStdio as Stdio};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -25,7 +26,8 @@ use protocol::{
     ProjectGitStatusPayload, ProjectId, ProjectOpenPathAction, ProjectOpenPathPayload,
     ProjectPartialDir, ProjectPath, ProjectReadDiffPayload, ProjectReadFilePayload,
     ProjectRootGitStatus, ProjectRootListing, ProjectRootPath, ProjectRootStatus,
-    ProjectSearchFileResult, ProjectSearchMatch, ProjectSearchPayload, ReviewSummary, StreamPath,
+    ProjectSearchCompletePayload, ProjectSearchFileResult, ProjectSearchMatch,
+    ProjectSearchPayload, ReviewSummary, StreamPath,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -110,18 +112,6 @@ pub(crate) enum RootScan {
 pub(crate) struct RootEntries {
     entries: BTreeSet<RawFileEntry>,
     partial: BTreeMap<String, u32>,
-}
-
-impl RootEntries {
-    fn add(&mut self, dir: &str, listing: Listing) {
-        self.entries.extend(listing.entries);
-        if listing.omitted > 0 {
-            self.partial.insert(
-                dir.to_owned(),
-                u32::try_from(listing.omitted).unwrap_or(u32::MAX),
-            );
-        }
-    }
 }
 
 pub(crate) struct FileScan {
@@ -1210,8 +1200,12 @@ async fn run_project_subscription(
                         // resolution. The counter stays single and authoritative;
                         // there is no second counter and no double-bump.
                         watcher_roots.sync(project.root_paths());
-                        let changes = bump_watched_paths(&watcher_roots, &event, &mut file_versions);
-                        merge_file_version_changes(&mut pending_file_version_changes, changes);
+                        bump_watched_paths(
+                            &watcher_roots,
+                            &event,
+                            &mut file_versions,
+                            &mut pending_file_version_changes,
+                        );
                         let views_changed = invalidate_file_views(&mut subscribers, Some(&event), &watcher_roots);
                         let refresh = classify_watch_event(&event);
                         if views_changed || !refresh.is_empty() || !pending_file_version_changes.is_empty() {
@@ -1965,16 +1959,16 @@ impl WatcherRootPaths {
         }
     }
 
-    fn project_path_for(&self, absolute: &Path) -> Option<ProjectPath> {
+    fn project_path_for(&self, absolute: &Path) -> Result<Option<ProjectPath>, String> {
         if !absolute.is_absolute() {
-            return None;
+            return Ok(None);
         }
         // Most-specific (longest) matching root wins: with nested roots
         // `/repo` and `/repo/sub`, an event under `/repo/sub` must be
         // attributed to the nested root — that is the root whose code-intel
         // service holds the subscription. First-match order would silently
         // route the bump to the outer root.
-        let mut best: Option<(usize, Option<ProjectPath>)> = None;
+        let mut best: Option<(usize, &ProjectRootPath, &Path)> = None;
         for (root, candidates) in &self.prefixes {
             for prefix in candidates {
                 let Ok(relative) = absolute.strip_prefix(prefix) else {
@@ -1983,57 +1977,53 @@ impl WatcherRootPaths {
                 let specificity = prefix.components().count();
                 if best
                     .as_ref()
-                    .is_some_and(|(existing, _)| *existing >= specificity)
+                    .is_some_and(|(existing, ..)| *existing >= specificity)
                 {
                     continue;
                 }
-                let relative_path = relative.to_string_lossy().replace('\\', "/");
-                // An empty relative path means the event is for this root
-                // directory itself, not a file inside it.
-                let mapped = (!relative_path.is_empty()).then(|| ProjectPath {
-                    root: root.clone(),
-                    relative_path,
-                });
-                best = Some((specificity, mapped));
+                best = Some((specificity, root, relative));
             }
         }
-        best.and_then(|(_, mapped)| mapped)
+        let Some((_, root, relative)) = best else {
+            return Ok(None);
+        };
+        if relative.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ProjectPath {
+            root: root.clone(),
+            relative_path: project_path_text(Path::new(&root.0), relative)?,
+        }))
     }
 }
 
-/// Map every changed path in a watch event back to a `ProjectPath` and bump its
-/// version through the single bump point. Paths inside `.git` are ignored — git
-/// bookkeeping is not a source file change. Returns one [`FileVersionChange`]
-/// per bumped file (in event order) so the caller can broadcast them to the
-/// code-intel services (§M4). Access and metadata-only events are not content
-/// changes, and duplicate paths inside one notify event are coalesced so a
-/// single filesystem change advances the counter once.
+/// Queue one bump per changed file, including the readable side of a
+/// rename whose other name cannot be represented on the project stream.
 fn bump_watched_paths(
     watcher_roots: &WatcherRootPaths,
     event: &Event,
     versions: &mut HashMap<ProjectPath, ProjectFileVersion>,
-) -> Vec<FileVersionChange> {
+    pending: &mut HashMap<ProjectPath, ProjectFileVersion>,
+) {
     if !watch_event_changes_contents(event) {
-        return Vec::new();
+        return;
     }
-    let mut changes = Vec::new();
     let mut seen = HashSet::new();
     for path in &event.paths {
         if is_inside_git(path) {
             continue;
         }
-        if let Some(project_path) = watcher_roots.project_path_for(path) {
-            if !seen.insert(project_path.clone()) {
-                continue;
+        match watcher_roots.project_path_for(path) {
+            Ok(Some(path)) if seen.insert(path.clone()) => {
+                let version = bump_file_version(versions, &path);
+                pending.insert(path, version);
             }
-            let version = bump_file_version(versions, &project_path);
-            changes.push(FileVersionChange {
-                path: project_path,
-                version,
-            });
+            Ok(_) => {}
+            // A native path with no protocol key cannot be observed as a
+            // file. Directory views report only names still present on read.
+            Err(error) => tracing::debug!(%error, "no file version for unrepresentable name"),
         }
     }
-    changes
 }
 
 /// Broadcast each per-file version bump to every registered listener (the
@@ -2052,15 +2042,6 @@ fn notify_file_version_listeners(
             .iter()
             .all(|change| listener.send(change.clone()).is_ok())
     });
-}
-
-fn merge_file_version_changes(
-    pending: &mut HashMap<ProjectPath, ProjectFileVersion>,
-    changes: Vec<FileVersionChange>,
-) {
-    for change in changes {
-        pending.insert(change.path, change.version);
-    }
 }
 
 fn take_pending_file_version_changes(
@@ -2454,11 +2435,7 @@ fn scan_project_files(project: &Project) -> Result<FileScan, String> {
             None => {
                 let root_path = Path::new(&root.0);
                 match collect_raw_entries(root_path, root_path, DEFAULT_FILE_LIST_DEPTH) {
-                    Ok(listing) => {
-                        let mut entries = RootEntries::default();
-                        entries.add("", listing);
-                        RootScan::Available(entries)
-                    }
+                    Ok(entries) => RootScan::Available(entries),
                     // The root itself disappeared while it was being scanned.
                     Err(error) => match root_unavailable_reason(&root) {
                         Some(message) => RootScan::Unavailable(message),
@@ -2644,7 +2621,10 @@ fn read_file_view(
             ..
         } => {
             validate_directory_view(project, path)?;
-            let dir = Path::new(&path.root.0).join(&path.relative_path);
+            let mut dir = PathBuf::from(&path.root.0);
+            if !path.relative_path.is_empty() {
+                dir.push(&path.relative_path);
+            }
             #[cfg(feature = "test-support")]
             scan_test_support::run(&dir, scan_test_support::ScanPoint::ReadDirectory);
             let children = match fs::read_dir(&dir) {
@@ -2661,13 +2641,13 @@ fn read_file_view(
                 }
                 let child = child
                     .map_err(|error| format!("Enumerate directory '{}': {error}", dir.display()))?;
-                let name = child
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| "File name is not valid UTF-8".to_owned())?;
-                if name == ".git" || (!show_hidden && name.starts_with('.')) {
+                let basename = child.file_name();
+                if basename == ".git"
+                    || (!show_hidden && basename.as_encoded_bytes().starts_with(b"."))
+                {
                     continue;
                 }
+                let name = project_path_text(&dir, Path::new(&basename))?;
                 let kind = child
                     .file_type()
                     .map_err(|error| format!("Read file type: {error}"))?;
@@ -2723,10 +2703,7 @@ fn read_file_view(
                         .path()
                         .strip_prefix(&root.0)
                         .map_err(|error| format!("File outside project root: {error}"))?;
-                    let relative_path = relative
-                        .to_str()
-                        .ok_or("File path is not valid UTF-8")?
-                        .replace('\\', "/");
+                    let relative_path = project_path_text(Path::new(&root.0), relative)?;
                     if let Some(score) = file_name_score(query.trim(), &relative_path) {
                         admit(ProjectFileCursor {
                             path: ProjectPath {
@@ -2780,13 +2757,12 @@ fn directory_matches_filter(
             return Err("File view cancelled".to_owned());
         }
         let entry = entry.map_err(|error| format!("Filter directory: {error}"))?;
-        if entry
-            .file_name()
-            .to_str()
-            .ok_or("File name is not valid UTF-8")?
-            .to_lowercase()
-            .contains(filter)
-        {
+        let parent = entry
+            .path()
+            .parent()
+            .ok_or("Missing project entry parent")?;
+        let name = project_path_text(parent, Path::new(entry.file_name()))?;
+        if name.to_lowercase().contains(filter) {
             return Ok(true);
         }
     }
@@ -3626,16 +3602,7 @@ const MAX_MATCHES_PER_FILE: usize = 1000;
 /// Byte budget for the displayed line, including omission markers.
 const MAX_SEARCH_LINE_BYTES: usize = 2000;
 
-/// Final totals for a completed (or aborted) search walk.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct SearchSummary {
-    pub total_files: u32,
-    pub total_matches: u32,
-    pub truncated: bool,
-    pub cancelled: bool,
-}
-
-/// Pure search core. Walks `payload.roots` (or every project root when empty),
+/// Walks `payload.roots` (or every project root when empty),
 /// honouring `.gitignore` unless `include_ignored` is set, and invokes `emit`
 /// once per matching file. `emit` returns `false` to stop early (e.g. the
 /// output stream closed). `cancelled` is polled between files so a superseding
@@ -3643,9 +3610,10 @@ pub(crate) struct SearchSummary {
 pub(crate) fn search_project<E, C>(
     project: &Project,
     payload: &ProjectSearchPayload,
+    summary: &mut ProjectSearchCompletePayload,
     mut emit: E,
     cancelled: C,
-) -> Result<SearchSummary, String>
+) -> Result<(), String>
 where
     E: FnMut(ProjectSearchFileResult) -> bool,
     C: Fn() -> bool,
@@ -3706,8 +3674,6 @@ where
         .line_number(true)
         .build();
 
-    let mut summary = SearchSummary::default();
-
     'outer: for root in &roots {
         let root_path = Path::new(&root.0);
         #[cfg(feature = "test-support")]
@@ -3756,16 +3722,14 @@ where
                 continue;
             }
             let path = entry.path();
-            let relative_path = match path.strip_prefix(root_path) {
-                Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
-            };
-            if let Some(prefix) = &path_prefix {
-                let matches_prefix =
-                    relative_path == *prefix || relative_path.starts_with(&format!("{prefix}/"));
-                if !matches_prefix {
-                    continue;
-                }
+            let relative = path
+                .strip_prefix(root_path)
+                .map_err(|error| format!("File outside project root: {error}"))?;
+            if path_prefix
+                .as_ref()
+                .is_some_and(|prefix| !relative.starts_with(prefix))
+            {
+                continue;
             }
 
             // Cap this file's matches at the smaller of the per-file limit and
@@ -3782,8 +3746,8 @@ where
                 continue;
             }
 
-            summary.total_files += 1;
-            summary.total_matches += collector.matches.len() as u32;
+            let relative_path = project_path_text(root_path, relative)?;
+            let count = collector.matches.len() as u32;
             let file_result = ProjectSearchFileResult {
                 path: ProjectPath {
                     root: root.clone(),
@@ -3796,6 +3760,8 @@ where
                 summary.cancelled = true;
                 break 'outer;
             }
+            summary.total_files += 1;
+            summary.total_matches += count;
             // If this file exhausted the global match budget, the run is
             // truncated — record it now since the loop may end here.
             if summary.total_matches as usize >= MAX_SEARCH_MATCHES {
@@ -3805,7 +3771,7 @@ where
         }
     }
 
-    Ok(summary)
+    Ok(())
 }
 
 /// `grep` sink that records each matching line along with the byte ranges of
@@ -4647,28 +4613,24 @@ pub mod scan_test_support {
     }
 }
 
-/// Entries below one listing start; `omitted` counts the start's children
-/// left out at the budget.
-struct Listing {
-    entries: Vec<RawFileEntry>,
-    omitted: usize,
-}
-
 /// Lists entries below `start` breadth-first, `max_depth + 1` levels deep and
 /// at most `FILE_LIST_ENTRY_BUDGET` entries. `start` keeps its children in path
 /// order up to the budget and counts the rest; a deeper directory lists its
-/// children only when all of them fit, so no other directory is partial.
+/// children only when all of them fit. Names without a protocol key count
+/// as omissions in their own directory.
 /// Directories left unlisted load on demand through `ProjectFileView`. A
 /// directory that vanishes before it is read is omitted.
-fn collect_raw_entries(root: &Path, start: &Path, max_depth: usize) -> Result<Listing, String> {
+fn collect_raw_entries(root: &Path, start: &Path, max_depth: usize) -> Result<RootEntries, String> {
     let mut out: Vec<Option<RawFileEntry>> = Vec::new();
-    let mut omitted = 0;
+    let mut partial = BTreeMap::<String, u32>::new();
     let mut queue = VecDeque::from([(start.to_path_buf(), None::<usize>, 0usize)]);
     while let Some((current, entry_index, depth)) = queue.pop_front() {
         let remaining = FILE_LIST_ENTRY_BUDGET - out.len();
         let children = match read_listing_children(&current, entry_index.is_none(), remaining)? {
             ListingChildren::Listed { children, cut } => {
-                omitted += cut;
+                if cut > 0 {
+                    partial.insert(String::new(), u32::try_from(cut).unwrap_or(u32::MAX));
+                }
                 children
             }
             ListingChildren::Vanished => {
@@ -4693,17 +4655,25 @@ fn collect_raw_entries(root: &Path, start: &Path, max_depth: usize) -> Result<Li
                     return Err(format!("Failed to stat path '{}': {error}", path.display()));
                 }
             };
-            let relative_path = path
-                .strip_prefix(root)
-                .map_err(|err| {
-                    format!(
-                        "failed to strip root prefix from '{}': {}",
-                        path.display(),
-                        err
-                    )
-                })?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let relative = path.strip_prefix(root).map_err(|err| {
+                format!(
+                    "failed to strip root prefix from '{}': {}",
+                    path.display(),
+                    err
+                )
+            })?;
+            let relative_path = match project_path_text(root, relative) {
+                Ok(path) => path,
+                Err(error) => {
+                    // Only the owning directory view fails. The bounded
+                    // preview must not suppress views of readable siblings.
+                    tracing::debug!(%error, "unrepresentable file in project preview");
+                    let parent = relative.parent().ok_or("Missing project entry parent")?;
+                    let omitted = partial.entry(project_path_text(root, parent)?).or_default();
+                    *omitted = omitted.saturating_add(1);
+                    continue;
+                }
+            };
 
             let kind = if metadata.file_type().is_symlink() {
                 ProjectFileKind::Symlink
@@ -4723,9 +4693,9 @@ fn collect_raw_entries(root: &Path, start: &Path, max_depth: usize) -> Result<Li
         }
     }
 
-    Ok(Listing {
+    Ok(RootEntries {
         entries: out.into_iter().flatten().collect(),
-        omitted,
+        partial,
     })
 }
 
@@ -4821,7 +4791,7 @@ fn normalize_read_path(project: &Project, path: ProjectPath) -> Result<ProjectPa
     }
     let normalized_relative_path = normalize_file_reference(&path.relative_path)?;
 
-    if let Some(path) = project_path_from_absolute(project, &normalized_relative_path) {
+    if let Some(path) = project_path_from_absolute(project, &normalized_relative_path)? {
         return Ok(path);
     }
 
@@ -4869,28 +4839,31 @@ fn strip_trailing_line_suffix(path: &str) -> &str {
     candidate
 }
 
-fn project_path_from_absolute(project: &Project, absolute_path: &str) -> Option<ProjectPath> {
-    let host_path = project.host_path_for_runtime(absolute_path).ok()?;
+fn project_path_from_absolute(
+    project: &Project,
+    absolute_path: &str,
+) -> Result<Option<ProjectPath>, String> {
+    let host_path = project.host_path_for_runtime(absolute_path)?;
     let absolute = Path::new(&host_path);
     if !absolute.is_absolute() {
-        return None;
+        return Ok(None);
     }
 
     for root in project.root_paths() {
         let Ok(relative) = absolute.strip_prefix(&root.0) else {
             continue;
         };
-        let relative_path = relative.to_string_lossy().replace('\\', "/");
+        let relative_path = project_path_text(Path::new(&root.0), relative)?;
         if relative_path.is_empty() {
-            return None;
+            return Ok(None);
         }
-        return Some(ProjectPath {
+        return Ok(Some(ProjectPath {
             root,
             relative_path,
-        });
+        }));
     }
 
-    None
+    Ok(None)
 }
 
 pub(crate) fn percent_decode_path(value: &str) -> Option<String> {

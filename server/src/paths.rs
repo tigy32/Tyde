@@ -1,6 +1,22 @@
-use std::path::PathBuf;
 #[cfg(unix)]
-use std::path::{Component, Path};
+use std::path::Component;
+use std::path::{Path, PathBuf};
+
+// File identities must round-trip. On Unix a backslash is part of the name.
+pub(crate) fn project_path_text(root: &Path, relative: &Path) -> Result<String, String> {
+    let Some(name) = relative.to_str() else {
+        let mut directory = root.to_owned();
+        directory.extend(relative.iter().take_while(|part| part.to_str().is_some()));
+        let parent = directory
+            .to_str()
+            .ok_or("The containing directory is not valid UTF-8")?;
+        let label = protocol::visible_file_path(&parent.replace(std::path::MAIN_SEPARATOR, "/"));
+        return Err(format!(
+            "Rename or remove the non-UTF-8 entry in '{label}'."
+        ));
+    };
+    Ok(name.replace(std::path::MAIN_SEPARATOR, "/"))
+}
 
 pub(crate) const SSH_WORKSPACE_ROOTS_REMOVED: &str = "SSH workspace roots are no longer supported. Connect to the Tyde server that owns the project and use its filesystem paths.";
 

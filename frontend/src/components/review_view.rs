@@ -1327,7 +1327,7 @@ const SNIPPET_CONTEXT: u32 = 2;
 const SNIPPET_MAX_LINES: usize = 14;
 
 fn anchor_label(location: &ReviewLocation) -> String {
-    let relative_path = crate::state::visible_file_path(&location.relative_path);
+    let relative_path = protocol::visible_file_path(&location.relative_path);
     let source = location.target.label();
     match &location.anchor {
         ReviewAnchor::File => format!("{relative_path} \u{00b7} {source}"),
@@ -1523,7 +1523,7 @@ fn open_review_location(
         },
         format!(
             "{} ({})",
-            crate::state::visible_file_path(&path),
+            protocol::visible_file_path(&path),
             location.target.label()
         ),
         true,
@@ -2412,7 +2412,7 @@ fn ReviewRounds(review: Review) -> impl IntoView {
                                         let reason = dispositions.get(&finding.id.0).cloned();
                                         view! {
                                             <div class="review-round-finding">
-                                                <small>{format!("{} · {}", crate::state::visible_file_path(&finding.location.relative_path), finding.state.status_label())}</small>
+                                                <small>{format!("{} · {}", protocol::visible_file_path(&finding.location.relative_path), finding.state.status_label())}</small>
                                                 <p>{finding.body}</p>
                                                 {reason.map(|reason| view! { <p class="review-round-note">"Agent response: "{reason}</p> })}
                                             </div>

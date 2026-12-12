@@ -4646,7 +4646,9 @@ async fn mixed_source_comments_keep_identity_and_file_revision() {
     let original_notes = "first ````` note\t\u{1b}\nsecond 雪 note\u{7}\nthird note\n";
     fs::write(&notes, original_notes).expect("write review file");
     #[cfg(unix)]
-    fs::write(repo.join(" "), original_notes).expect("write single-space file");
+    for name in [" ", r"\x20"] {
+        fs::write(repo.join(name), original_notes).expect("write file with literal name");
+    }
     fs::write(repo.join("nul.txt"), b"text\0still utf8\n").expect("write NUL file");
     let outside = root.path().join("outside.txt");
     fs::write(&outside, "not project content\n").expect("write outside file");
@@ -4869,9 +4871,9 @@ async fn mixed_source_comments_keep_identity_and_file_revision() {
     };
 
     #[cfg(unix)]
-    {
+    for name in [" ", r"\x20"] {
         let location = ReviewLocation {
-            relative_path: " ".to_owned(),
+            relative_path: name.to_owned(),
             ..regular.clone()
         };
         client
@@ -4885,11 +4887,11 @@ async fn mixed_source_comments_keep_identity_and_file_revision() {
             .await
             .unwrap();
         let ReviewEventPayload::CommentUpsert { comment } =
-            expect_review_delta(&mut client, "comment on single-space file").await
+            expect_review_delta(&mut client, "comment on literal file name").await
         else {
             panic!("expected comment on literal file name");
         };
-        assert_eq!(comment.location.relative_path, " ");
+        assert_eq!(comment.location.relative_path, name);
         let id = comment.id;
         client
             .review_action(

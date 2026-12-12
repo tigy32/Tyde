@@ -172,7 +172,7 @@ use crate::mobile_access::{
 };
 use crate::project_stream::{
     ProjectDiffRequestKey, ProjectFileDelivery, ProjectStreamHandle, ProjectStreamSubscription,
-    SearchSummary, commit, discard_file, read_diff, root_is_git_repository, search_project,
+    commit, discard_file, read_diff, root_is_git_repository, search_project,
     spawn_project_subscription, stage_file, stage_hunk, unstage_files,
 };
 use crate::review::reviewer::{ReviewerToolBridge, build_reviewer_user_prompt};
@@ -18266,10 +18266,16 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                 }
             };
 
-            let (summary, error) = match search_project(&project, &payload, emit, cancelled) {
-                Ok(summary) => (summary, None),
-                Err(message) => (SearchSummary::default(), Some(message)),
+            let mut complete = ProjectSearchCompletePayload {
+                search_id,
+                total_files: 0,
+                total_matches: 0,
+                truncated: false,
+                cancelled: false,
+                error: None,
             };
+            complete.error =
+                search_project(&project, &payload, &mut complete, emit, cancelled).err();
 
             // Suppress the terminal frame if this search was superseded — the
             // newer search owns the stream now.
@@ -18277,14 +18283,6 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                 return;
             }
 
-            let complete = ProjectSearchCompletePayload {
-                search_id,
-                total_files: summary.total_files,
-                total_matches: summary.total_matches,
-                truncated: summary.truncated,
-                cancelled: summary.cancelled,
-                error,
-            };
             if let Ok(value) = serde_json::to_value(&complete) {
                 let _ = output.send_value(FrameKind::ProjectSearchComplete, value);
             }

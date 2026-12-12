@@ -203,7 +203,7 @@ pub use types::{
     WorkflowSourceScope, WorkflowStepRunId, WorkflowStepRunSnapshot, WorkflowStepRunSnapshotStatus,
     WorkflowSummary, WorkflowTargetDirectory, WorkflowTargetsResponse,
     clear_invalid_dependent_select_values, default_reviewers, options_including_current,
-    parse_json_pointer, slash_command_name, usage_resume_below_percent,
+    parse_json_pointer, slash_command_name, usage_resume_below_percent, visible_file_path,
 };
 pub use types::{
     BrowserAecStatus, MAX_VOICE_AUDIO_BYTES, MAX_VOICE_PACKETS_PER_FRAME, VOICE_PROTOCOL_VERSION,

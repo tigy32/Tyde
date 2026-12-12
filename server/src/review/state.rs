@@ -2494,7 +2494,7 @@ fn resolve_regular_file_path(
             location.relative_path
         ));
     }
-    let relative_path = logical_relative.to_string_lossy().replace('\\', "/");
+    let relative_path = crate::paths::project_path_text(&canonical_root, &logical_relative)?;
     Ok(ResolvedRegularFilePath {
         path: ProjectPath {
             root,

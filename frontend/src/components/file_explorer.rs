@@ -741,7 +741,7 @@ fn DirectoryEntry(
 ) -> AnyView {
     let root = entry.path.root;
     let dir_path = entry.path.relative_path;
-    let name = crate::state::visible_file_path(dir_path.rsplit('/').next().unwrap_or(&dir_path));
+    let name = protocol::visible_file_path(dir_path.rsplit('/').next().unwrap_or(&dir_path));
     if entry.kind != ProjectFileKind::Directory {
         return view! { <FileRow root=root relative_path=dir_path name=name indent=depth*16 /> }
             .into_any();
@@ -1197,7 +1197,12 @@ mod wasm_tests {
             view! { <crate::components::center_zone::CenterZone /> }
         });
         crate::dispatch::clear_host_seqs(HOST);
-        let names = [(" ", r"\x20"), ("  ", r"\x20\x20")];
+        let names = [
+            (" ", r"\x20"),
+            ("  ", r"\x20\x20"),
+            (r"a\ ", r"a\\\x20"),
+            ("file with spaces", "file with spaces"),
+        ];
         publish_page(
             &state,
             HOST,
@@ -1294,7 +1299,7 @@ mod wasm_tests {
     async fn project_roots_collapse_and_expand_their_files() {
         let _bridge = FileViewBridge::install();
         let container = make_container();
-        let _state = mount_explorer_with_files(container.clone(), &["main.rs"]);
+        let state = mount_explorer_with_files(container.clone(), &["main.rs"]);
         next_tick().await;
 
         let root = container
@@ -1329,6 +1334,57 @@ mod wasm_tests {
             1,
             "expanding restores its files"
         );
+
+        crate::dispatch::clear_host_seqs(HOST);
+        let dirs = [" ", "  "].map(|dir| ProjectFileEntry {
+            relative_path: dir.to_owned(),
+            kind: ProjectFileKind::Directory,
+            op: protocol::FileEntryOp::Add,
+        });
+        publish_page(&state, HOST, 0, &directory_page("", dirs.to_vec()));
+        next_tick().await;
+        let rows = container.query_selector_all("button.fe-dir").unwrap();
+        assert_eq!(rows.length(), 2);
+        for row in 0..rows.length() {
+            rows.item(row)
+                .unwrap()
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+                .click();
+        }
+        next_tick().await;
+        for (seq, dir) in [(1, " "), (2, "  ")] {
+            let mut page = directory_page(dir, Vec::new());
+            page.state = ProjectFileViewState::Unavailable {
+                message: format!(
+                    "Rename or remove the non-UTF-8 entry in '/repo/{}'.",
+                    protocol::visible_file_path(dir)
+                ),
+            };
+            publish_page(&state, HOST, seq, &page);
+        }
+        next_tick().await;
+        let alerts = || {
+            let nodes = container.query_selector_all("[role='alert']").unwrap();
+            (0..nodes.length())
+                .map(|i| {
+                    nodes
+                        .item(i)
+                        .unwrap()
+                        .dyn_into::<HtmlElement>()
+                        .unwrap()
+                        .inner_text()
+                })
+                .collect::<Vec<_>>()
+        };
+        let visible = alerts();
+        assert_eq!(visible.len(), 2);
+        assert!(visible[0].contains(r"'/repo/\x20'"));
+        assert!(visible[1].contains(r"'/repo/\x20\x20'"));
+        publish_page(&state, HOST, 3, &directory_page(" ", Vec::new()));
+        next_tick().await;
+        assert_eq!(alerts(), &visible[1..]);
+        crate::dispatch::clear_host_seqs(HOST);
     }
 
     /// A file row is a single dense line, exactly like a directory row. It is a

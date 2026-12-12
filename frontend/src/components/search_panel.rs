@@ -181,7 +181,7 @@ pub fn SearchPanel() -> impl IntoView {
                     aria-label="Search project"
                 />
                 {move || folder.get().map(|path| {
-                    let label = format!("{}/{}", crate::state::root_display_name(&path.root), crate::state::visible_file_path(&path.relative_path));
+                    let label = format!("{}/{}", crate::state::root_display_name(&path.root), protocol::visible_file_path(&path.relative_path));
                     let title = format!("Search entire project instead of {label}");
                     let clear = format!("Clear folder filter: {label}");
                     view! {
@@ -260,7 +260,7 @@ fn file_group(
     file: protocol::ProjectSearchFileResult,
 ) -> impl IntoView {
     let key = path_key(&file.path);
-    let display_name = crate::state::visible_file_path(&file.path.relative_path);
+    let display_name = protocol::visible_file_path(&file.path.relative_path);
     let match_count = file.matches.len();
     let truncated = file.truncated;
 
@@ -338,7 +338,7 @@ fn file_group(
                 <span class="search-file-chevron">
                     {move || if chevron_collapsed() { "\u{25b8}" } else { "\u{25be}" }}
                 </span>
-                <span class="search-file-name">{display_name}</span>
+                <span class="search-file-name"><span dir="ltr">{display_name}</span></span>
                 <span class="search-file-badge">{badge}</span>
             </button>
             <div class="search-file-matches" style=matches_style>{rows}</div>
@@ -481,7 +481,7 @@ mod wasm_tests {
                 s.query = "needle".to_owned();
                 s.results = vec![
                     file_result(
-                        "src/a.rs",
+                        " ",
                         &[(3, "let needle = 1;", (4, 10)), (8, "needle again", (0, 6))],
                         false,
                     ),
@@ -505,6 +505,20 @@ mod wasm_tests {
             3,
             "expected one row per matching line"
         );
+
+        let name = container
+            .query_selector(".search-file-name")
+            .unwrap()
+            .unwrap();
+        assert_eq!(name.text_content().as_deref(), Some(r"\x20"));
+        let text = crate::code_intel_dom::descendant_text_nodes(&name).remove(0);
+        let range = name.owner_document().unwrap().create_range().unwrap();
+        let left = |offset| {
+            range.set_start(&text, offset).unwrap();
+            range.set_end(&text, offset + 1).unwrap();
+            range.get_bounding_client_rect().left()
+        };
+        assert!(left(0) < left(1), "the backslash must display before the x");
 
         // Summary reflects the totals.
         let summary = container
