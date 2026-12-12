@@ -4387,7 +4387,12 @@ pub(crate) fn commit(
                 .to_owned(),
         );
     }
-    run_git_mode(&root.0, &["commit", "-m", message], GitAccessMode::Mutating)?;
+    run_git_with_stdin_mode(
+        &root.0,
+        &["commit", "-F", "-"],
+        message,
+        GitAccessMode::Mutating,
+    )?;
     let hash = run_git_mode(&root.0, &["rev-parse", "HEAD"], GitAccessMode::ReadOnly)?;
     Ok(hash.trim().to_owned())
 }

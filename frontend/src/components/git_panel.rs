@@ -197,6 +197,11 @@ pub fn GitPanel(#[prop(default = Signal::derive(|| true))] visible: Signal<bool>
 
     view! {
         <div class="git-panel">
+            <div class="gp-notices">
+                <crate::notices::InlineNotices scopes=Signal::derive(move || state.active_project.get()
+                    .map(|project| vec![crate::notices::NoticeScope::Git(project.host_id, project.project_id)])
+                    .unwrap_or_default()) />
+            </div>
             <div
                 class="gp-content"
                 node_ref=viewport.scroller

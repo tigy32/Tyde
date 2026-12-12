@@ -10,6 +10,7 @@ pub enum NoticeScope {
     Settings(Option<String>),
     Sessions(String),
     Project(String, ProjectId),
+    Git(String, ProjectId),
     Agent(String, AgentId),
     Review(String, ReviewId),
     Terminal(String, StreamPath),
@@ -166,6 +167,7 @@ pub fn clear_host(host: &str) {
                 NoticeScope::Settings(Some(owner))
                 | NoticeScope::Sessions(owner)
                 | NoticeScope::Project(owner, _)
+                | NoticeScope::Git(owner, _)
                 | NoticeScope::ProjectCatalog(owner)
                 | NoticeScope::Agent(owner, _)
                 | NoticeScope::Review(owner, _)
@@ -182,10 +184,15 @@ pub fn clear_host(host: &str) {
 
 pub fn request_scope(host: &str, stream: &StreamPath, kind: FrameKind) -> Option<NoticeScope> {
     if let Some(id) = stream.0.strip_prefix("/project/") {
-        return Some(NoticeScope::Project(
-            host.to_owned(),
-            ProjectId(id.to_owned()),
-        ));
+        let project = ProjectId(id.to_owned());
+        return Some(match kind {
+            FrameKind::ProjectStageFile
+            | FrameKind::ProjectStageHunk
+            | FrameKind::ProjectUnstageFile
+            | FrameKind::ProjectDiscardFile
+            | FrameKind::ProjectGitCommit => NoticeScope::Git(host.to_owned(), project),
+            _ => NoticeScope::Project(host.to_owned(), project),
+        });
     }
     if let Some(id) = stream
         .0

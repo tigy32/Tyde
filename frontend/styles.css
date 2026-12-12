@@ -7980,6 +7980,11 @@ math merror {
     min-height: 0;
 }
 
+.gp-notices {
+    max-height: 40%;
+    overflow-y: auto;
+}
+
 .gp-content {
     flex: 1;
     overflow-y: auto;
