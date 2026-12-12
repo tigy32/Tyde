@@ -22,7 +22,7 @@ use protocol::{
     ProjectGitCommitPayload, ProjectId, ProjectOpenPathPayload, ProjectReadDiffPayload,
     ProjectReadFilePayload, ProjectRenamePayload, ProjectReorderPayload, ProjectReorderScope,
     ProjectRootPath, ProjectSearchCancelPayload, ProjectSearchPayload, ProjectStageFilePayload,
-    ProjectStageHunkPayload, ProjectUnstageFilePayload, ReviewActionPayload, ReviewCreatePayload,
+    ProjectStageHunkPayload, ProjectUnstageFilesPayload, ReviewActionPayload, ReviewCreatePayload,
     ReviewId, ReviewSubscribePayload, RunBackendSetupPayload, SendMessagePayload,
     SendQueuedMessageNowPayload, SetAgentGroupsPayload, SetAgentNamePayload, SetAgentPinsPayload,
     SetAgentTagsPayload, SetAgentsSmartViewsPayload, SetAgentsViewPreferencesPayload,
@@ -1154,7 +1154,7 @@ pub(crate) async fn route_client_envelope(
                 let payload: ProjectReadFilePayload =
                     parse_payload(&envelope, "project_read_file")?;
                 ensure_non_empty("project_read_file", "root", payload.path.root.0.as_str())?;
-                ensure_non_empty(
+                ensure_non_empty_literal(
                     "project_read_file",
                     "relative_path",
                     payload.path.relative_path.as_str(),
@@ -1192,7 +1192,7 @@ pub(crate) async fn route_client_envelope(
                     "root",
                     payload.path.root.0.as_str(),
                 )?;
-                ensure_non_empty(
+                ensure_non_empty_literal(
                     "code_intel_subscribe_file",
                     "relative_path",
                     payload.path.relative_path.as_str(),
@@ -1286,7 +1286,7 @@ pub(crate) async fn route_client_envelope(
                 let payload: ProjectOpenPathPayload =
                     parse_payload(&envelope, "project_open_path")?;
                 ensure_non_empty("project_open_path", "root", payload.path.root.0.as_str())?;
-                ensure_non_empty(
+                ensure_non_empty_literal(
                     "project_open_path",
                     "relative_path",
                     payload.path.relative_path.as_str(),
@@ -1298,7 +1298,7 @@ pub(crate) async fn route_client_envelope(
                     parse_payload(&envelope, "project_read_diff")?;
                 ensure_non_empty("project_read_diff", "root", payload.root.0.as_str())?;
                 if let Some(path) = &payload.path {
-                    ensure_non_empty("project_read_diff", "path", path.as_str())?;
+                    ensure_non_empty_literal("project_read_diff", "path", path.as_str())?;
                 }
                 host.read_project_diff(
                     connection_host_stream,
@@ -1322,7 +1322,7 @@ pub(crate) async fn route_client_envelope(
                 let payload: ProjectStageFilePayload =
                     parse_payload(&envelope, "project_stage_file")?;
                 ensure_non_empty("project_stage_file", "root", payload.path.root.0.as_str())?;
-                ensure_non_empty(
+                ensure_non_empty_literal(
                     "project_stage_file",
                     "relative_path",
                     payload.path.relative_path.as_str(),
@@ -1339,7 +1339,7 @@ pub(crate) async fn route_client_envelope(
                 let payload: ProjectStageHunkPayload =
                     parse_payload(&envelope, "project_stage_hunk")?;
                 ensure_non_empty("project_stage_hunk", "root", payload.path.root.0.as_str())?;
-                ensure_non_empty(
+                ensure_non_empty_literal(
                     "project_stage_hunk",
                     "relative_path",
                     payload.path.relative_path.as_str(),
@@ -1353,16 +1353,11 @@ pub(crate) async fn route_client_envelope(
                 )
                 .await?;
             }
-            FrameKind::ProjectUnstageFile => {
-                let payload: ProjectUnstageFilePayload =
-                    parse_payload(&envelope, "project_unstage_file")?;
-                ensure_non_empty("project_unstage_file", "root", payload.path.root.0.as_str())?;
-                ensure_non_empty(
-                    "project_unstage_file",
-                    "relative_path",
-                    payload.path.relative_path.as_str(),
-                )?;
-                host.unstage_project_file(
+            FrameKind::ProjectUnstageFiles => {
+                let payload: ProjectUnstageFilesPayload =
+                    parse_payload(&envelope, "project_unstage_files")?;
+                ensure_non_empty("project_unstage_files", "root", payload.root.0.as_str())?;
+                host.unstage_project_files(
                     connection_host_stream,
                     project_output_stream,
                     project_id,
@@ -1374,7 +1369,7 @@ pub(crate) async fn route_client_envelope(
                 let payload: ProjectDiscardFilePayload =
                     parse_payload(&envelope, "project_discard_file")?;
                 ensure_non_empty("project_discard_file", "root", payload.path.root.0.as_str())?;
-                ensure_non_empty(
+                ensure_non_empty_literal(
                     "project_discard_file",
                     "relative_path",
                     payload.path.relative_path.as_str(),
@@ -1827,7 +1822,15 @@ pub(crate) fn ensure_non_empty(
     field: &'static str,
     value: &str,
 ) -> AppResult<()> {
-    if value.trim().is_empty() {
+    ensure_non_empty_literal(operation, field, value.trim())
+}
+
+fn ensure_non_empty_literal(
+    operation: &'static str,
+    field: &'static str,
+    value: &str,
+) -> AppResult<()> {
+    if value.is_empty() {
         return Err(AppError::invalid(
             operation,
             format!("{field} must not be empty"),

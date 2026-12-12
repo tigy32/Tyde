@@ -121,7 +121,7 @@ pub use types::{
     ProjectRootListing, ProjectRootPath, ProjectRootStatus, ProjectSearchCancelPayload,
     ProjectSearchCompletePayload, ProjectSearchFileResult, ProjectSearchMatch,
     ProjectSearchPayload, ProjectSearchResultsPayload, ProjectSource, ProjectStageFilePayload,
-    ProjectStageHunkPayload, ProjectUnstageFilePayload, ProtocolTypeError, PushAuthSecret,
+    ProjectStageHunkPayload, ProjectUnstageFilesPayload, ProtocolTypeError, PushAuthSecret,
     PushEndpointUrl, PushPublicKey, QueuedMessageEntry, QueuedMessageId, QueuedMessagesPayload,
     ReasoningData, RejectCode, RejectPayload, RequestedCompactionAvailability,
     RequestedCompactionRoute, ResetTaskUsagePayload, RestartInterruptionCause,

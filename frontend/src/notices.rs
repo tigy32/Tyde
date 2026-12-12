@@ -188,7 +188,7 @@ pub fn request_scope(host: &str, stream: &StreamPath, kind: FrameKind) -> Option
         return Some(match kind {
             FrameKind::ProjectStageFile
             | FrameKind::ProjectStageHunk
-            | FrameKind::ProjectUnstageFile
+            | FrameKind::ProjectUnstageFiles
             | FrameKind::ProjectDiscardFile
             | FrameKind::ProjectGitCommit => NoticeScope::Git(host.to_owned(), project),
             _ => NoticeScope::Project(host.to_owned(), project),

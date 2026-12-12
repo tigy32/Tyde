@@ -17,32 +17,30 @@ async fn handshake_happy_path() {
 
 #[tokio::test(start_paused = true)]
 async fn handshake_rejects_incompatible_protocol() {
-    let (client_stream, server_stream) = tokio::io::duplex(8192);
-    let server_config = server::ServerConfig::current();
-    let client_config = client::ClientConfig {
-        protocol_version: PROTOCOL_VERSION - 1,
-        ..client::ClientConfig::current()
-    };
-
-    let server_handle =
-        tokio::spawn(async move { server::accept(&server_config, server_stream).await });
-
-    let client_result = client::connect(&client_config, client_stream).await;
-    match client_result {
-        Err(client::HandshakeError::Rejected(reject)) => {
-            assert_eq!(reject.code, protocol::RejectCode::IncompatibleProtocol);
-            assert_eq!(reject.server_protocol_version, protocol::PROTOCOL_VERSION);
-        }
-        _ => panic!("expected incompatible protocol error"),
-    }
-
-    let server_result = server_handle.await.expect("server task panicked");
-    match server_result {
-        Err(server::HandshakeError::IncompatibleProtocol { client, server }) => {
-            assert_eq!(client, PROTOCOL_VERSION - 1);
-            assert_eq!(server, protocol::PROTOCOL_VERSION);
-        }
-        _ => panic!("expected server incompatible protocol error"),
+    const SINGLE_PATH_PROTOCOL: u32 = 104;
+    for (client, server) in [
+        (
+            client::ClientConfig {
+                protocol_version: SINGLE_PATH_PROTOCOL,
+                ..client::ClientConfig::current()
+            },
+            server::ServerConfig::current(),
+        ),
+        (
+            client::ClientConfig::current(),
+            server::ServerConfig {
+                protocol_version: SINGLE_PATH_PROTOCOL,
+                ..server::ServerConfig::current()
+            },
+        ),
+    ] {
+        let Err(client::HandshakeError::Rejected(reject)) =
+            fixture::handshake(&client, &server).await
+        else {
+            panic!("single-path and bulk-unstage peers must reject each other");
+        };
+        assert_eq!(reject.code, RejectCode::IncompatibleProtocol);
+        assert_eq!(reject.server_protocol_version, server.protocol_version);
     }
 }
 

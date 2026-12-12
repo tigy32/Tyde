@@ -2971,12 +2971,15 @@ where
 
             if let Some(path) = line.strip_prefix("? ") {
                 let mut untracked = |path: String| {
-                    files.entry(path.clone()).or_insert(ProjectGitFileStatus {
-                        relative_path: path,
-                        staged: None,
-                        unstaged: None,
-                        untracked: true,
-                    });
+                    files
+                        .entry(path.clone())
+                        .and_modify(|file| file.untracked = true)
+                        .or_insert(ProjectGitFileStatus {
+                            relative_path: path,
+                            staged: None,
+                            unstaged: None,
+                            untracked: true,
+                        });
                 };
                 if prefix.starts_with(path) {
                     // Git collapsed the entire project or one of its ancestors.
@@ -4321,88 +4324,205 @@ fn staged_paths(root: &str) -> Result<String, String> {
     )
 }
 
-pub(crate) fn unstage_file(project: &Project, path: &ProjectPath) -> Result<(), String> {
-    validate_project_path(project, path)?;
-    // Resolve the same rename pair shown by status, before restricting the
-    // pathspec. Filtering status by the destination hides its source.
-    let prefix = git_project_prefix(&path.root.0)?;
+pub(crate) fn unstage_files(
+    project: &Project,
+    root: &ProjectRootPath,
+    relative_paths: &[String],
+) -> Result<(), String> {
+    validate_root(project, root)?;
+    if relative_paths.is_empty() {
+        return Err("Select at least one staged file".to_owned());
+    }
+    let mut requested = BTreeSet::new();
+    for name in relative_paths {
+        validate_relative_path(name)?;
+        requested.insert(name.as_str());
+    }
+    // Resolve every rename against one status snapshot. A pathspec on
+    // status would hide its source; separate resets can change the pairing.
+    let prefix = git_project_prefix(&root.0)?;
     let status = run_git_mode(
-        &path.root.0,
+        &root.0,
         &["status", "--porcelain=v2", "-z", "--untracked-files=no"],
         GitAccessMode::ReadOnly,
     )?;
+    let mut targets = BTreeSet::new();
+    let mut restoring = Vec::new();
     let mut records = status.split_terminator('\0');
     while let Some(line) = records.next() {
         if !line.starts_with("1 ") && !line.starts_with("2 ") {
             continue;
         }
         let (file, source) = parse_tracked_change(line, &mut records)?;
-        let dest = file.relative_path.strip_prefix(&prefix);
+        let Some(staged) = file.staged else { continue };
         let source = source.and_then(|name| name.strip_prefix(&prefix));
-        let renamed = file.staged == Some(ProjectGitChangeKind::Renamed);
-        let target = Some(path.relative_path.as_str());
-        if renamed && source == target && dest.is_none() {
-            return Err("Cannot unstage a rename to outside this project root".to_owned());
-        }
-        if dest != target || file.staged.is_none() {
-            continue;
-        }
-        let mut targets = vec![path.relative_path.as_str()];
-        if renamed {
-            targets.push(source.ok_or("Cannot unstage a rename from outside this project root")?);
-        }
-
-        // Even a literal Git pathspec recurses through a directory. Restoring
-        // a file over a staged subtree (or vice versa) loses other decisions.
-        for name in staged_paths(&path.root.0)?.split_terminator('\0') {
-            let Some(name) = name.strip_prefix(&prefix) else {
-                continue;
-            };
-            if !targets.contains(&name)
-                && targets.iter().any(|target| {
-                    Path::new(name).starts_with(target) || Path::new(target).starts_with(name)
-                })
+        let Some(dest) = file.relative_path.strip_prefix(&prefix) else {
+            if staged == ProjectGitChangeKind::Renamed
+                && source.is_some_and(|name| requested.contains(name))
             {
-                return Err(
-                    "Cannot unstage this file without also unstaging other paths".to_owned(),
-                );
+                return Err("Cannot unstage a rename to outside this project root".to_owned());
             }
+            continue;
+        };
+        let Some(name) = requested.take(dest) else {
+            continue;
+        };
+        targets.insert(name);
+        match staged {
+            ProjectGitChangeKind::Renamed => {
+                let source =
+                    source.ok_or("Cannot unstage a rename from outside this project root")?;
+                targets.insert(source);
+                restoring.push(source);
+            }
+            ProjectGitChangeKind::Deleted => restoring.push(name),
+            _ => {}
         }
-
-        // A path-limited reset uses the empty tree before the first commit
-        // and leaves working files untouched.
-        let mut args = vec!["reset", "--quiet", "--"];
-        args.extend(targets);
-        run_git_mode(&path.root.0, &args, GitAccessMode::Mutating)?;
-        return Ok(());
     }
-    Err("This file is not staged in the project root".to_owned())
+    if !requested.is_empty() {
+        return Err("One or more files are no longer staged in this project root".to_owned());
+    }
+
+    // A literal pathspec still recurses through a directory. Only a file
+    // being restored from HEAD can also displace a staged ancestor; dropping
+    // an added child leaves the staged deletion of its parent intact.
+    let prefix = Path::new(&prefix);
+    let selected: BTreeSet<_> = targets.iter().map(|name| prefix.join(name)).collect();
+    let mut restore_parents = BTreeSet::new();
+    for name in restoring {
+        let file = prefix.join(name);
+        restore_parents.extend(file.ancestors().skip(1).map(Path::to_owned));
+    }
+    for name in staged_paths(&root.0)?.split_terminator('\0') {
+        let name = Path::new(name);
+        if !selected.contains(name)
+            && (restore_parents.contains(name)
+                || name.ancestors().skip(1).any(|dir| selected.contains(dir)))
+        {
+            return Err("Cannot unstage this file without also unstaging other paths".to_owned());
+        }
+    }
+
+    // Reset uses the empty tree before the first commit. NUL-separated paths
+    // keep one index transaction even for selections beyond the argv limit.
+    let mut names = String::new();
+    for target in targets {
+        names.push_str(target);
+        names.push('\0');
+    }
+    run_git_with_stdin_mode(
+        &root.0,
+        &[
+            "reset",
+            "--quiet",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        &names,
+        GitAccessMode::Mutating,
+    )?;
+    Ok(())
 }
 
-pub(crate) fn discard_file(project: &Project, path: &ProjectPath) -> Result<(), String> {
+pub(crate) fn discard_file(
+    project: &Project,
+    path: &ProjectPath,
+    untracked: bool,
+) -> Result<(), String> {
     validate_project_path(project, path)?;
-    // checkout restores tracked files; clean removes untracked files.
-    // One will fail harmlessly depending on file state.
-    let checkout_ok = run_git_mode(
+    let name = path.relative_path.as_str();
+    let directory = name.ends_with('/');
+    let changed = "The discard target changed. Check its current Git status before retrying.";
+
+    let entries = run_git_mode(
         &path.root.0,
-        &["checkout", "--", &path.relative_path],
-        GitAccessMode::Mutating,
-    )
-    .is_ok();
-    let clean_ok = run_git_mode(
-        &path.root.0,
-        &["clean", "-f", "--", &path.relative_path],
-        GitAccessMode::Mutating,
-    )
-    .is_ok();
-    if checkout_ok || clean_ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "Failed to discard changes for '{}'",
-            path.relative_path
-        ))
+        &[
+            "ls-files",
+            "--cached",
+            "--stage",
+            "--others",
+            "--exclude-standard",
+            "-t",
+            "-z",
+            "--",
+            name,
+        ],
+        GitAccessMode::ReadOnly,
+    )?;
+    if entries.is_empty() {
+        return Err(changed.to_owned());
     }
+    let tracked_mode = entries.split_terminator('\0').find_map(|entry| {
+        let (index, item) = entry.strip_prefix("H ")?.split_once('\t')?;
+        (item == name).then_some(index)
+    });
+    if tracked_mode.is_some_and(|index| index.starts_with("160000 ")) {
+        return Err("Discard changes inside the submodule instead".to_owned());
+    }
+
+    let target = Path::new(&path.root.0).join(name);
+    #[cfg(feature = "test-support")]
+    scan_test_support::run(&target, scan_test_support::ScanPoint::DiscardListed);
+
+    // Checkout can remove an obstructing directory or replace a file on
+    // the way to a missing child. Clean also recurses for a file pathspec.
+    let mut cursor = PathBuf::from(&path.root.0);
+    let mut parts = Path::new(name).components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(part) = part else {
+            return Err(changed.to_owned());
+        };
+        cursor.push(part);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.is_dir() == (parts.peek().is_some() || directory) => {}
+            Ok(_) => return Err(changed.to_owned()),
+            Err(error) if !untracked && error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(format!("Cannot inspect the discard target: {error}")),
+        }
+    }
+
+    if untracked && !directory {
+        // A single untracked leaf can block a tracked subtree. Only unlink
+        // that exact leaf; clean would also accept a directory pathspec.
+        if !entries
+            .split_terminator('\0')
+            .any(|entry| entry.strip_prefix("? ") == Some(name))
+        {
+            return Err(changed.to_owned());
+        }
+        fs::remove_file(target).map_err(|error| format!("Cannot discard file: {error}"))?;
+    } else if untracked {
+        for entry in entries.split_terminator('\0') {
+            let Some(item) = entry.strip_prefix("? ") else {
+                return Err("Cannot discard untracked paths containing tracked files".to_owned());
+            };
+            // Without --directory Git lists individual files but stops at
+            // nested repositories. Clean would skip them and delete siblings.
+            if item.ends_with('/') {
+                return Err(
+                    "Cannot discard a nested Git repository or its parent directory".to_owned(),
+                );
+            }
+            if !item.starts_with(name) {
+                return Err(changed.to_owned());
+            }
+        }
+        run_git_mode(
+            &path.root.0,
+            &["clean", "-f", "--", name],
+            GitAccessMode::Mutating,
+        )?;
+    } else {
+        if directory || tracked_mode.is_none() || entries.split_terminator('\0').count() != 1 {
+            return Err(changed.to_owned());
+        }
+        run_git_mode(
+            &path.root.0,
+            &["checkout", "--", name],
+            GitAccessMode::Mutating,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn commit(
@@ -4444,6 +4564,7 @@ pub mod scan_test_support {
     pub enum ScanPoint {
         ActorStarting,
         SearchStarted,
+        DiscardListed,
         Metadata,
         ReadDirectory,
         FileRefreshSettled,
@@ -4799,7 +4920,7 @@ fn decode_hex_nibble(byte: u8) -> Option<u8> {
 }
 
 fn validate_relative_path(path: &str) -> Result<(), String> {
-    if path.trim().is_empty() {
+    if path.is_empty() {
         return Err("relative path must not be empty".to_owned());
     }
 

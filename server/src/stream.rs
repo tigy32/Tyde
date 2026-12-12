@@ -1103,7 +1103,7 @@ pub(crate) fn classify(kind: FrameKind) -> OutputLane {
         | FrameKind::CodeIntelCancelReferences
         | FrameKind::ProjectStageFile
         | FrameKind::ProjectStageHunk
-        | FrameKind::ProjectUnstageFile
+        | FrameKind::ProjectUnstageFiles
         | FrameKind::ProjectDiscardFile
         | FrameKind::ProjectGitCommit
         | FrameKind::ProjectFileView

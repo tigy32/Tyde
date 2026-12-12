@@ -69,7 +69,7 @@ use protocol::{
     ProjectPath, ProjectReadDiffPayload, ProjectReadFilePayload, ProjectRenamePayload,
     ProjectRootPath, ProjectSearchCancelPayload, ProjectSearchCompletePayload,
     ProjectSearchFileResult, ProjectSearchPayload, ProjectSearchResultsPayload, ProjectSource,
-    ProjectStageFilePayload, ProjectStageHunkPayload, ProjectUnstageFilePayload,
+    ProjectStageFilePayload, ProjectStageHunkPayload, ProjectUnstageFilesPayload,
     RequestedCompactionAvailability, RequestedCompactionRoute, ReviewActionPayload,
     ReviewCreatePayload, ReviewDiffSelection, ReviewId, ReviewSubmitTarget, RunBackendSetupPayload,
     SendMessagePayload, SessionHistoryPayload, SessionId, SessionListCursor, SessionListGeneration,
@@ -173,7 +173,7 @@ use crate::mobile_access::{
 use crate::project_stream::{
     ProjectDiffRequestKey, ProjectFileDelivery, ProjectStreamHandle, ProjectStreamSubscription,
     SearchSummary, commit, discard_file, read_diff, root_is_git_repository, search_project,
-    spawn_project_subscription, stage_file, stage_hunk, unstage_file,
+    spawn_project_subscription, stage_file, stage_hunk, unstage_files,
 };
 use crate::review::reviewer::{ReviewerToolBridge, build_reviewer_user_prompt};
 use crate::review::state::{ReviewAiSpawnRequest, ReviewDeliveryOutcome, ReviewDeliveryRequest};
@@ -18838,15 +18838,14 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
         Ok(())
     }
 
-    pub(crate) async fn unstage_project_file(
+    pub(crate) async fn unstage_project_files(
         &self,
         connection_host_stream: &StreamPath,
         project_output_stream: Stream,
         project_id: ProjectId,
-        payload: ProjectUnstageFilePayload,
+        payload: ProjectUnstageFilesPayload,
     ) -> AppResult<()> {
-        const OPERATION: &str = "project_unstage_file";
-        let path = payload.path;
+        const OPERATION: &str = "project_unstage_files";
         let project_store = {
             {
                 self.state
@@ -18855,12 +18854,13 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
             }
         };
         let project = load_project(&project_store, &project_id, OPERATION).await?;
-        unstage_file(&project, &path).map_err(|error| project_command_error(OPERATION, error))?;
+        unstage_files(&project, &payload.root, &payload.relative_paths)
+            .map_err(|error| project_command_error(OPERATION, error))?;
         self.refresh_after_project_mutation(
             connection_host_stream,
-            project_output_stream.clone(),
+            project_output_stream,
             project_id,
-            Some(path),
+            None,
         )
         .await?;
         Ok(())
@@ -18883,7 +18883,8 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
             }
         };
         let project = load_project(&project_store, &project_id, OPERATION).await?;
-        discard_file(&project, &path).map_err(|error| project_command_error(OPERATION, error))?;
+        discard_file(&project, &path, payload.untracked)
+            .map_err(|error| project_command_error(OPERATION, error))?;
         self.refresh_after_project_mutation(
             connection_host_stream,
             project_output_stream.clone(),

@@ -2390,23 +2390,31 @@ async fn connect_raw_client(host: server::HostHandle) -> client::Connection {
 async fn connect_owned_raw_client(
     host: server::HostHandle,
 ) -> (client::Connection, tokio::task::JoinHandle<()>) {
-    let (client_stream, server_stream) = tokio::io::duplex(8192);
-    let server_config = server::ServerConfig::current();
-    let client_config = client::ClientConfig::current();
-
+    let (client, conn) = handshake(
+        &client::ClientConfig::current(),
+        &server::ServerConfig::current(),
+    )
+    .await
+    .expect("client handshake failed");
     let task = tokio::spawn(async move {
-        let conn = server::accept(&server_config, server_stream)
-            .await
-            .expect("server handshake failed");
         if let Err(err) = server::run_connection(conn, host).await {
             eprintln!("server connection loop failed: {err:?}");
         }
     });
 
-    let client = client::connect(&client_config, client_stream)
-        .await
-        .expect("client handshake failed");
     (client, task)
+}
+
+pub async fn handshake(
+    client_config: &client::ClientConfig,
+    server_config: &server::ServerConfig,
+) -> Result<(client::Connection, server::Connection), client::HandshakeError> {
+    let (client_stream, server_stream) = tokio::io::duplex(8192);
+    let (client, server) = tokio::join!(
+        client::connect(client_config, client_stream),
+        server::accept(server_config, server_stream),
+    );
+    Ok((client?, server.expect("server handshake failed")))
 }
 
 // nextest isolates each test in its own process, including this OS resource limit.

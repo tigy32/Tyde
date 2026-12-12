@@ -132,6 +132,15 @@ struct ServerVoiceSession {
     next_output_media_seq: u64,
 }
 
+fn validate_file_contents(payload: &ProjectFileContentsPayload) -> Result<(), FrameError> {
+    if payload.path.relative_path.is_empty() {
+        return Err(FrameError::Protocol(
+            "project_file_contents relative_path must not be empty".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn is_voice_frame(frame: &ProtocolFrame) -> bool {
     frame.envelope.stream.0.starts_with("/voice")
         || matches!(
@@ -2057,10 +2066,7 @@ impl Connection {
                 FrameKind::ProjectFileContents => {
                     let payload: ProjectFileContentsPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;
-                    assert!(
-                        !payload.path.relative_path.trim().is_empty(),
-                        "project_file_contents relative_path must not be empty"
-                    );
+                    validate_file_contents(&payload)?;
                 }
                 FrameKind::ProjectGitDiff => {
                     let _: ProjectGitDiffPayload =

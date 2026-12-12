@@ -7,13 +7,14 @@ use wasm_bindgen_futures::spawn_local;
 use crate::send::send_frame;
 use crate::state::{
     ActiveProjectRef, AppState, DiffKey, DiffViewState, next_client_request_id, root_display_name,
+    visible_file_path,
 };
 
 use protocol::{
     FrameKind, ProjectDiffRevision, ProjectDiffScope, ProjectDiscardFilePayload,
     ProjectGitChangeKind, ProjectGitCommitPayload, ProjectGitCommitSummary, ProjectGitFileStatus,
     ProjectPath, ProjectReadDiffPayload, ProjectRootGitStatus, ProjectRootPath,
-    ProjectStageFilePayload, ProjectUnstageFilePayload, ReviewId, StreamPath,
+    ProjectStageFilePayload, ProjectUnstageFilesPayload, ReviewId, StreamPath,
 };
 
 const HISTORY_PAGE_SIZE: usize = 20;
@@ -1412,11 +1413,12 @@ fn HistoricalChangedFiles(
                                 <div class="gp-section-files">
                                     {diff.files.into_iter().map(|file| {
                                         let path = file.relative_path.clone();
-                                        let (dir, name) = match path.rsplit_once('/') {
+                                        let display_path = visible_file_path(&path);
+                                        let (dir, name) = match display_path.rsplit_once('/') {
                                             Some((directory, name)) => {
                                                 (Some(directory.to_owned()), name.to_owned())
                                             }
-                                            None => (None, path.clone()),
+                                            None => (None, display_path.clone()),
                                         };
                                         let kind = file
                                             .change_kind
@@ -1424,7 +1426,7 @@ fn HistoricalChangedFiles(
                                         let icon = change_kind_icon(Some(kind));
                                         let icon_class = change_kind_class(Some(kind));
                                         let selected_for_click = selected.clone();
-                                        let title = format!("Open committed diff for {path}");
+                                        let title = format!("Open committed diff for {display_path}");
                                         let path_for_badge = path.clone();
                                         view! {
                                             <div class="gp-file-row readonly">
@@ -1532,10 +1534,11 @@ fn diff_label(root: &ProjectRootPath, path: &str, revision: &ProjectDiffRevision
         ""
     };
     let root = root_display_name(root);
+    let path = visible_file_path(path);
     let mut label = if path.ends_with('/') {
         format!("Diff: {kind}{path} · {root}")
     } else {
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let name = path.rsplit('/').next().unwrap_or(&path);
         format!("Diff: {kind}{root}/{name}")
     };
     if let ProjectDiffRevision::CommittedRange { base_oid, tip_oid } = revision {
@@ -1570,12 +1573,13 @@ fn GitFileSection(
 
     let root_path = StoredValue::new(root_path);
     // Bulk actions act on the files the latest status lists.
-    let for_each_path = move |act: fn(ProjectRootPath, String)| {
-        let paths: Vec<String> =
-            files.with_untracked(|files| files.iter().map(|f| f.relative_path.clone()).collect());
-        for path in paths {
-            act(root_path.get_value(), path);
-        }
+    let paths = move || {
+        files.with_untracked(|files| {
+            files
+                .iter()
+                .map(|f| f.relative_path.clone())
+                .collect::<Vec<_>>()
+        })
     };
 
     // Only rows near the scroller are constructed; padding stands in for the
@@ -1641,7 +1645,11 @@ fn GitFileSection(
                         <button
                             class="gp-section-action"
                             title="Stage all"
-                            on:click=move |_| for_each_path(stage_file)
+                            on:click=move |_| {
+                                for path in paths() {
+                                    stage_file(root_path.get_value(), path);
+                                }
+                            }
                         >
                             "++"
                         </button>
@@ -1650,7 +1658,7 @@ fn GitFileSection(
                         <button
                             class="gp-section-action"
                             title="Unstage all"
-                            on:click=move |_| for_each_path(unstage_file)
+                            on:click=move |_| unstage_files(root_path.get_value(), paths())
                         >
                             "\u{2212}\u{2212}"
                         </button>
@@ -1720,7 +1728,7 @@ fn GitFileRow(
         // Uncommitted is reserved for review snapshots.
         ProjectDiffScope::Uncommitted => file.unstaged.or(file.staged),
     };
-    let is_untracked = file.untracked;
+    let is_untracked = file.untracked && scope == ProjectDiffScope::Unstaged;
     let icon = if is_untracked {
         "?"
     } else {
@@ -1735,15 +1743,15 @@ fn GitFileRow(
     // Filename leads the row; the parent directory renders
     // dimmed after it so long paths truncate from the
     // directory, never the filename.
-    let (dir, name) = match path.trim_end_matches('/').rsplit_once('/') {
-        Some((d, _)) => (Some(d.to_owned()), path[d.len() + 1..].to_owned()),
-        None => (None, path.clone()),
+    let display_path = visible_file_path(&path);
+    let (dir, name) = match display_path.trim_end_matches('/').rsplit_once('/') {
+        Some((d, _)) => (Some(d.to_owned()), display_path[d.len() + 1..].to_owned()),
+        None => (None, display_path.clone()),
     };
 
     let root_for_click = root_path.clone();
     let path_for_click = path.clone();
     let path_for_badge = path.clone();
-    let path_for_title = path.clone();
     let root_for_stage = root_path.clone();
     let path_for_stage = path.clone();
     let root_for_unstage = root_path.clone();
@@ -1754,7 +1762,7 @@ fn GitFileRow(
         <div class="gp-file-row">
             <button
                 class="gp-file-btn"
-                title=path_for_title
+                title=display_path.clone()
                 aria-keyshortcuts="Enter"
                 on:click=move |_| {
                     view_diff(root_for_click.clone(), scope, path_for_click.clone());
@@ -1792,8 +1800,9 @@ fn GitFileRow(
                         <button
                             class="gp-discard-btn"
                             title="Discard changes"
+                            aria-label=format!("Discard changes to {display_path}")
                             on:click=move |_| {
-                                discard_file(root.clone(), path.clone());
+                                discard_file(root.clone(), path.clone(), is_untracked);
                             }
                         >
                             "\u{2715}"
@@ -1807,6 +1816,7 @@ fn GitFileRow(
                         <button
                             class="gp-stage-btn"
                             title="Stage file"
+                            aria-label=format!("Stage {display_path}")
                             on:click=move |_| {
                                 stage_file(root.clone(), path.clone());
                             }
@@ -1822,8 +1832,9 @@ fn GitFileRow(
                         <button
                             class="gp-unstage-btn"
                             title="Unstage file"
+                            aria-label=format!("Unstage {display_path}")
                             on:click=move |_| {
-                                unstage_file(root.clone(), path.clone());
+                                unstage_files(root.clone(), vec![path.clone()]);
                             }
                         >
                             "\u{2212}"
@@ -2029,7 +2040,10 @@ fn stage_file(root: ProjectRootPath, path: String) {
     });
 }
 
-fn unstage_file(root: ProjectRootPath, path: String) {
+fn unstage_files(root: ProjectRootPath, relative_paths: Vec<String>) {
+    if relative_paths.is_empty() {
+        return;
+    }
     let state = expect_context::<AppState>();
     let Some(active_project) = state.active_project_ref_untracked() else {
         return;
@@ -2037,27 +2051,28 @@ fn unstage_file(root: ProjectRootPath, path: String) {
     let project_id = active_project.project_id.clone();
     let stream = StreamPath(format!("/project/{}", project_id.0));
     spawn_local(async move {
-        let payload = ProjectUnstageFilePayload {
-            path: ProjectPath {
-                root,
-                relative_path: path,
-            },
+        let payload = ProjectUnstageFilesPayload {
+            root,
+            relative_paths,
         };
         if let Err(e) = send_frame(
             &active_project.host_id,
             stream,
-            FrameKind::ProjectUnstageFile,
+            FrameKind::ProjectUnstageFiles,
             &payload,
         )
         .await
         {
-            log::error!("failed to send ProjectUnstageFile: {e}");
+            log::error!("failed to send ProjectUnstageFiles: {e}");
         }
     });
 }
 
-fn discard_file(root: ProjectRootPath, path: String) {
-    let message = format!("Discard changes to \"{}\"? This cannot be undone.", path);
+fn discard_file(root: ProjectRootPath, path: String, untracked: bool) {
+    let message = format!(
+        "Discard changes to \"{}\"? This cannot be undone.",
+        visible_file_path(&path)
+    );
 
     let state = expect_context::<AppState>();
     let Some(active_project) = state.active_project_ref_untracked() else {
@@ -2070,6 +2085,7 @@ fn discard_file(root: ProjectRootPath, path: String) {
             return;
         }
         let payload = ProjectDiscardFilePayload {
+            untracked,
             path: ProjectPath {
                 root,
                 relative_path: path,
@@ -3391,7 +3407,7 @@ mod wasm_tests {
             .find(|file| file.relative_path == changed_path(4000))
             .unwrap()
             .unstaged = Some(ProjectGitChangeKind::Deleted);
-        send_status(1, vec![refreshed]);
+        send_status(1, vec![refreshed.clone()]);
         next_frame().await;
         assert!(
             query(&container, ".gp-commit-input")
@@ -3454,17 +3470,16 @@ mod wasm_tests {
                 .as_deref(),
             Some("\u{2191}1")
         );
-        click(
-            &query_all(&container, ".gp-section-action")
-                .into_iter()
-                .find(|action| action.get_attribute("title").as_deref() == Some("Unstage all"))
-                .unwrap(),
-        );
+        click(&query(&container, "[title='Unstage all']").unwrap());
         next_tick().await;
-        assert!(
-            sent_lines_joined().contains("src/also-staged.rs"),
-            "a bulk action must act on the refreshed files"
-        );
+        let selection: ProjectUnstageFilesPayload = sent_lines_joined()
+            .lines()
+            .map(|line| serde_json::from_str::<Envelope>(line).unwrap())
+            .find(|envelope| envelope.kind == FrameKind::ProjectUnstageFiles)
+            .expect("bulk unstage request")
+            .parse_payload()
+            .unwrap();
+        assert_eq!(selection.root, refreshed.root);
 
         // The Font Size setting's range is 11px..=20px. The theme's monospace
         // stack ends in whichever face the platform supplies; the bundled
@@ -3564,6 +3579,27 @@ mod wasm_tests {
             sent_lines_joined().contains("src/changed-8191.rs"),
             "the last of a long list must keep its working-tree diff action"
         );
+        scroll_git_to(&container, 0).await;
+        for file in &mut refreshed.files {
+            if selection.relative_paths.contains(&file.relative_path) {
+                match file
+                    .staged
+                    .take()
+                    .expect("only staged files can be unstaged")
+                {
+                    ProjectGitChangeKind::Added => file.untracked = true,
+                    kind => file.unstaged = Some(kind),
+                }
+            }
+        }
+        send_status(2, vec![refreshed]);
+        next_frame().await;
+        assert_eq!(section_count("Staged"), None);
+        assert_eq!(changes_count(&container), (changed + 1).to_string());
+        assert!(query(&container, ".gp-file-btn[title='src/staged.rs']").is_some());
+        scroll_git_to(&container, scroller.scroll_height()).await;
+        assert_eq!(section_count("Untracked").as_deref(), Some("1"));
+        assert!(query(&container, ".gp-file-btn[title='src/also-staged.rs']").is_some());
     }
 
     #[wasm_bindgen_test]
@@ -4718,6 +4754,48 @@ mod wasm_tests {
             assert!(
                 visible.contains(folder),
                 "directory must be legible: {visible}"
+            );
+        }
+
+        let mut root = root_with_staged("/repo");
+        root.files = vec![ProjectGitFileStatus {
+            relative_path: "retained".to_owned(),
+            staged: Some(ProjectGitChangeKind::Deleted),
+            unstaged: None,
+            untracked: true,
+        }];
+        root.files
+            .extend([" ", "  ", r"\x20"].map(|name| ProjectGitFileStatus {
+                relative_path: name.to_owned(),
+                staged: Some(ProjectGitChangeKind::Added),
+                unstaged: None,
+                untracked: false,
+            }));
+        state.git_status.update(|statuses| {
+            statuses.insert(key.project_id.clone(), vec![root]);
+        });
+        next_tick().await;
+        let icons: Vec<_> = query_all(&container, ".gp-file-btn[title='retained'] .gp-status-icon")
+            .into_iter()
+            .map(|icon| icon.inner_text())
+            .collect();
+        assert_eq!(icons, ["D", "?"]);
+        for name in [r"\x20", r"\x20\x20", r"\\x20"] {
+            let button = query_all(&container, ".gp-file-btn")
+                .into_iter()
+                .find(|button| button.title() == name)
+                .expect("escaped path in tooltip");
+            assert_eq!(query(&button, ".gp-file-name").unwrap().inner_text(), name);
+            let row = button
+                .parent_element()
+                .unwrap()
+                .dyn_into::<HtmlElement>()
+                .unwrap();
+            assert_eq!(
+                query(&row, ".gp-unstage-btn")
+                    .unwrap()
+                    .get_attribute("aria-label"),
+                Some(format!("Unstage {name}"))
             );
         }
     }

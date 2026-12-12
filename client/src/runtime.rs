@@ -1864,10 +1864,7 @@ async fn handle_project_envelope(
                 Ok(payload) => payload,
                 Err(error) => return Err(ClientError::InvalidPayload(error)),
             };
-            assert!(
-                !payload.path.relative_path.trim().is_empty(),
-                "project_file_contents relative_path must not be empty"
-            );
+            crate::validate_file_contents(&payload)?;
             ProjectEvent::FileContents(payload)
         }
         FrameKind::ProjectGitDiff => {

@@ -13,7 +13,7 @@ use serde_json::Value;
 /// `protocol::TydeReleaseVersion`.
 pub use host_config::{LOCAL_HOST_ID, TydeReleaseVersion};
 
-pub const PROTOCOL_VERSION: u32 = 104;
+pub const PROTOCOL_VERSION: u32 = 105;
 
 // Exported verbatim to TydeMobileService by tools/export-mobile-rtc.py.
 pub mod mobile_rtc {
@@ -1155,7 +1155,7 @@ pub enum FrameKind {
     CodeIntelCancelReferences,
     ProjectStageFile,
     ProjectStageHunk,
-    ProjectUnstageFile,
+    ProjectUnstageFiles,
     ProjectDiscardFile,
     ProjectGitCommit,
     ProjectFileView,
@@ -1399,7 +1399,7 @@ impl fmt::Display for FrameKind {
             Self::CodeIntelCancelReferences => f.write_str("code_intel_cancel_references"),
             Self::ProjectStageFile => f.write_str("project_stage_file"),
             Self::ProjectStageHunk => f.write_str("project_stage_hunk"),
-            Self::ProjectUnstageFile => f.write_str("project_unstage_file"),
+            Self::ProjectUnstageFiles => f.write_str("project_unstage_files"),
             Self::ProjectDiscardFile => f.write_str("project_discard_file"),
             Self::ProjectGitCommit => f.write_str("project_git_commit"),
             Self::ProjectFileView => f.write_str("project_file_view"),
@@ -6874,13 +6874,15 @@ pub struct ProjectStageHunkPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectUnstageFilePayload {
-    pub path: ProjectPath,
+pub struct ProjectUnstageFilesPayload {
+    pub root: ProjectRootPath,
+    pub relative_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectDiscardFilePayload {
     pub path: ProjectPath,
+    pub untracked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

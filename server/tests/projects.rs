@@ -3473,6 +3473,8 @@ async fn project_read_file_accepts_absolute_path_with_line_suffix() {
         "notes:12",
         #[cfg(unix)]
         "how?.txt",
+        #[cfg(unix)]
+        " ",
     ] {
         write_file(&repo.path().join(name), "literal name\n");
         let path = ProjectPath {
@@ -4346,12 +4348,15 @@ async fn project_read_diff_payload_echoes_context_mode() {
 
 #[tokio::test]
 async fn project_stage_file_updates_git_status_and_diffs() {
+    const QUOTED: &str = "white space/  quote\" tab\tline\n.txt";
     let names = [
+        #[cfg(unix)]
+        " ",
         "Ångström/Ünïcödé/ŶÅÉgjpqy.rs",
         "文書/日本語ディレクトリ/設定ファイル.rs",
         "مجلد/عربي/changed.rs",
         "दस्तावेज़/เอกสาร/✨🚀/changed.rs",
-        "white space/  quote\" tab\tline\n.txt",
+        QUOTED,
         "文書/[a].txt",
         "文書/a.txt",
     ];
@@ -4395,6 +4400,22 @@ async fn project_stage_file_updates_git_status_and_diffs() {
             expected.len()
         );
 
+        fixture::send_project_payload(
+            &mut fixture.client,
+            &project.id,
+            FrameKind::ProjectDiscardFile,
+            &protocol::ProjectDiscardFilePayload {
+                untracked: true,
+                path: ProjectPath {
+                    root: root.clone(),
+                    relative_path: "文書/".to_owned(),
+                },
+            },
+        )
+        .await;
+        let error = expect_command_error(&mut fixture.client, "refuse recursive checkout").await;
+        assert_eq!(error.request_kind, FrameKind::ProjectDiscardFile);
+        assert!(error.message.contains("containing tracked files"));
         for (index, file) in bootstrap.git_status.roots[0].files.iter().enumerate() {
             let path = ProjectPath {
                 root: root.clone(),
@@ -4427,7 +4448,9 @@ async fn project_stage_file_updates_git_status_and_diffs() {
             assert_eq!(diff.files.len(), 1);
             assert_eq!(diff.files[0].relative_path, path.relative_path);
             assert_eq!(diff.files[0].hunks.len(), 1);
-            if index == 0 {
+            assert_eq!(diff.files[0].hunks[0].lines[0].text, "before");
+            assert_eq!(diff.files[0].hunks[0].lines[1].text, "after");
+            if matches!(file.relative_path.as_str(), QUOTED | " ") {
                 fixture
                     .client
                     .project_stage_hunk(
@@ -4458,10 +4481,6 @@ async fn project_stage_file_updates_git_status_and_diffs() {
                 },
             )
             .await;
-            assert_eq!(
-                git_stdout(repo.path(), &["show", &format!(":{}", path.relative_path)]),
-                "after"
-            );
             let staged = request_project_diff(
                 &mut fixture.client,
                 &project.id,
@@ -4471,11 +4490,15 @@ async fn project_stage_file_updates_git_status_and_diffs() {
             .await;
             assert_eq!(staged.files.len(), 1);
             assert_eq!(staged.files[0].relative_path, path.relative_path);
+            assert_eq!(staged.files[0].hunks, diff.files[0].hunks);
             fixture::send_project_payload(
                 &mut fixture.client,
                 &project.id,
-                FrameKind::ProjectUnstageFile,
-                &protocol::ProjectUnstageFilePayload { path: path.clone() },
+                FrameKind::ProjectUnstageFiles,
+                &protocol::ProjectUnstageFilesPayload {
+                    root: path.root.clone(),
+                    relative_paths: vec![path.relative_path.clone()],
+                },
             )
             .await;
             expect_project_git_status_matching(
@@ -4490,18 +4513,47 @@ async fn project_stage_file_updates_git_status_and_diffs() {
                 },
             )
             .await;
-            assert_eq!(
-                git_stdout(repo.path(), &["show", &format!(":{}", path.relative_path)]),
-                "before"
-            );
+            let restored = request_project_diff(
+                &mut fixture.client,
+                &project.id,
+                read(ProjectDiffScope::Unstaged),
+                "unchanged working edits after unstage",
+            )
+            .await;
+            assert_eq!(restored.files, diff.files);
+            if file.relative_path == " " && quote_paths == "true" {
+                let lock = repo.path().join(".git/index.lock");
+                fs::write(&lock, "").unwrap();
+                fixture::send_project_payload(
+                    &mut fixture.client,
+                    &project.id,
+                    FrameKind::ProjectDiscardFile,
+                    &protocol::ProjectDiscardFilePayload {
+                        path: path.clone(),
+                        untracked: false,
+                    },
+                )
+                .await;
+                let error = expect_command_error(&mut fixture.client, "locked-index discard").await;
+                assert_eq!(error.request_kind, FrameKind::ProjectDiscardFile);
+                assert!(error.message.contains("index.lock"));
+                fs::remove_file(lock).unwrap();
+                let retained =
+                    observe_project_file(&mut fixture.client, &project, &path.relative_path).await;
+                assert_eq!(retained.path, path);
+                assert_eq!(retained.contents.as_deref(), Some("after\n"));
+            }
             fixture::send_project_payload(
                 &mut fixture.client,
                 &project.id,
                 FrameKind::ProjectDiscardFile,
-                &protocol::ProjectDiscardFilePayload { path: path.clone() },
+                &protocol::ProjectDiscardFilePayload {
+                    path: path.clone(),
+                    untracked: false,
+                },
             )
             .await;
-            expect_project_git_status_matching(
+            let status = expect_project_git_status_matching(
                 &mut fixture.client,
                 "discarded exact Git path",
                 |status| {
@@ -4512,18 +4564,15 @@ async fn project_stage_file_updates_git_status_and_diffs() {
                 },
             )
             .await;
+            let restored =
+                observe_project_file(&mut fixture.client, &project, &path.relative_path).await;
+            assert_eq!(restored.path, path);
+            assert_eq!(restored.contents.as_deref(), Some("before\n"));
             assert_eq!(
-                fs::read_to_string(repo.path().join(&path.relative_path)).unwrap(),
-                "before\n"
+                status.roots[0].files,
+                bootstrap.git_status.roots[0].files[index + 1..]
             );
-            for untouched in bootstrap.git_status.roots[0].files.iter().skip(index + 1) {
-                assert_eq!(
-                    fs::read_to_string(repo.path().join(&untouched.relative_path)).unwrap(),
-                    "after\n"
-                );
-            }
         }
-        assert!(git_stdout(repo.path(), &["status", "--porcelain"]).is_empty());
         eprintln!(
             "GIT_PATH_RECORDS quote_paths={quote_paths} open_diff_stage_unstage_discard=true"
         );
@@ -4699,6 +4748,7 @@ async fn project_stage_file_updates_git_status_and_diffs() {
             &project.id,
             FrameKind::ProjectDiscardFile,
             &protocol::ProjectDiscardFilePayload {
+                untracked: true,
                 path: ProjectPath {
                     root,
                     relative_path: untracked.to_owned(),
@@ -4712,13 +4762,187 @@ async fn project_stage_file_updates_git_status_and_diffs() {
             |status| status.roots[0].clean,
         )
         .await;
-        assert!(!repo.path().join(untracked).exists());
-        assert_eq!(
-            fs::read_to_string(repo.path().join(copied)).unwrap(),
-            copy_source
-        );
+        let deleted = observe_project_file(&mut fixture.client, &project, untracked).await;
+        assert!(deleted.missing);
+        let retained = observe_project_file(&mut fixture.client, &project, copied).await;
+        assert_eq!(retained.contents.as_deref(), Some(copy_source.as_str()));
         eprintln!("GIT_PATH_RECORDS quote_paths={quote_paths} rename_copy_history_untracked=true");
     }
+}
+
+#[tokio::test]
+async fn discard_rechecks_the_confirmed_target_before_removing_edits() {
+    let mut fixture = Fixture::new().await;
+    let repo = init_git_repo(
+        "discard",
+        &[
+            ("tracked", "old\n"),
+            ("dir/file", "old\n"),
+            ("moving/base", "old\n"),
+            ("retained", "old\n"),
+        ],
+    );
+    let root = repo.path();
+    let vendor = root.join("vendor");
+    git(root, &["init", "vendor"]);
+    write_file(&vendor.join("keep"), "old\n");
+    git(&vendor, &["add", "keep"]);
+    git(
+        &vendor,
+        &[
+            "-c",
+            "user.name=Tests",
+            "-c",
+            "user.email=tests@example.com",
+            "commit",
+            "-m",
+            "seed",
+        ],
+    );
+    let tip = git_stdout(&vendor, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{tip},vendor"),
+        ],
+    );
+    git(root, &["commit", "-m", "Track submodule"]);
+    write_file(&vendor.join("keep"), "keep\n");
+    write_file(&root.join("retained"), "keep\n");
+    write_file(&root.join("draft"), "draft\n");
+    write_file(&root.join("moving/draft"), "keep\n");
+    let project = create_project(
+        &mut fixture.client,
+        "Discard",
+        vec![root.to_str().unwrap().to_owned()],
+    )
+    .await;
+    let initial = expect_project_bootstrap(&mut fixture.client, "draft before discard").await;
+    let status = &initial.git_status.roots[0];
+    for name in ["draft", "moving/draft"] {
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|file| file.relative_path == name && file.untracked)
+        );
+    }
+    assert!(
+        status
+            .files
+            .iter()
+            .any(|file| file.relative_path == "retained"
+                && file.unstaged == Some(protocol::ProjectGitChangeKind::Modified))
+    );
+    assert!(
+        status
+            .files
+            .iter()
+            .any(|file| file.relative_path == "vendor"
+                && file.unstaged == Some(protocol::ProjectGitChangeKind::Modified))
+    );
+
+    // Changes between opening the native confirmation and clicking Discard.
+    git(root, &["rm", "--cached", "retained"]);
+    for name in ["draft", "tracked"] {
+        fs::remove_file(root.join(name)).unwrap();
+        write_file(&root.join(name).join("keep"), "keep\n");
+    }
+    fs::remove_file(root.join("dir/file")).unwrap();
+    fs::remove_dir(root.join("dir")).unwrap();
+    write_file(&root.join("dir"), "keep\n");
+    git(root, &["init", "container/nested"]);
+    write_file(&root.join("container/nested/keep"), "keep\n");
+    write_file(&root.join("container/sibling"), "keep\n");
+    let discard = |name: &str, untracked| protocol::ProjectDiscardFilePayload {
+        path: ProjectPath {
+            root: status.root.clone(),
+            relative_path: name.to_owned(),
+        },
+        untracked,
+    };
+    for (name, untracked, kept, reason) in [
+        ("draft", true, "draft/keep", "target changed"),
+        ("tracked", false, "tracked/keep", "target changed"),
+        ("retained", false, "retained", "target changed"),
+        ("vendor", false, "vendor/keep", "inside the submodule"),
+        ("dir/file", false, "dir", "target changed"),
+        (
+            "container/nested/",
+            true,
+            "container/nested/keep",
+            "nested Git repository",
+        ),
+        (
+            "container/",
+            true,
+            "container/sibling",
+            "nested Git repository",
+        ),
+    ] {
+        fixture::send_project_payload(
+            &mut fixture.client,
+            &project.id,
+            FrameKind::ProjectDiscardFile,
+            &discard(name, untracked),
+        )
+        .await;
+        let error = expect_command_error(&mut fixture.client, "unsafe discard").await;
+        assert_eq!(error.request_kind, FrameKind::ProjectDiscardFile);
+        assert!(error.message.contains(reason));
+        let file = observe_project_file(&mut fixture.client, &project, kept).await;
+        assert_eq!(file.path.relative_path, kept);
+        assert_eq!(file.contents.as_deref(), Some("keep\n"));
+    }
+    for (name, untracked) in [("dir", true), ("dir/file", false)] {
+        fixture::send_project_payload(
+            &mut fixture.client,
+            &project.id,
+            FrameKind::ProjectDiscardFile,
+            &discard(name, untracked),
+        )
+        .await;
+        expect_project_git_status_matching(
+            &mut fixture.client,
+            "discard exact obstruction then restore its child",
+            |status| {
+                let files = &status.roots[0].files;
+                !files.iter().any(|file| file.relative_path == "dir")
+                    && files.iter().any(|file| file.relative_path == "dir/file") == untracked
+            },
+        )
+        .await;
+        let file = observe_project_file(&mut fixture.client, &project, name).await;
+        assert_eq!(file.path.relative_path, name);
+        assert_eq!(file.missing, untracked);
+        if !untracked {
+            assert_eq!(file.contents.as_deref(), Some("old\n"));
+        }
+    }
+
+    let parent = root.join("moving");
+    let moved = root.join("moved");
+    let listed = fixture.on_project_scan(
+        root.join("moving/draft"),
+        server::ScanPoint::DiscardListed,
+        move || fs::rename(parent, moved).expect("move parent after Git lists the draft"),
+    );
+    fixture::send_project_payload(
+        &mut fixture.client,
+        &project.id,
+        FrameKind::ProjectDiscardFile,
+        &discard("moving/draft", true),
+    )
+    .await;
+    let error = expect_command_error(&mut fixture.client, "discard after parent moved").await;
+    assert_eq!(error.request_kind, FrameKind::ProjectDiscardFile);
+    assert!(error.message.contains("Cannot inspect the discard target"));
+    drop(listed);
+    let file = observe_project_file(&mut fixture.client, &project, "moved/draft").await;
+    assert_eq!(file.contents.as_deref(), Some("keep\n"));
 }
 
 #[tokio::test]
@@ -4728,12 +4952,14 @@ async fn unstage_preserves_worktree_and_unrelated_index_entries() {
     git(new.path(), &["init"]);
     git(new.path(), &["config", "user.name", "Tests"]);
     git(new.path(), &["config", "user.email", "tests@example.com"]);
+    let other = if cfg!(unix) { " " } else { "other selected" };
     let renamed = init_git_repo("rename", &[("sub/old name", "contents\n")]);
     let sub = renamed.path().join("sub");
     git(&sub, &["mv", "old name", "new name"]);
     write_file(&new.path().join("new name"), "contents\n");
     for dir in [new.path(), sub.as_path()] {
         write_file(&dir.join("keep"), "also staged\n");
+        write_file(&dir.join(other), "include this file\n");
         git(dir, &["add", "."]);
         write_file(&dir.join("new name"), "newer edits\n");
     }
@@ -4764,7 +4990,7 @@ async fn unstage_preserves_worktree_and_unrelated_index_entries() {
             relative_path: "new name".to_owned(),
         };
         let is_rename = root.head_oid.is_some();
-        assert_eq!(root.files.len(), 2);
+        assert_eq!(root.files.len(), 3);
         assert!(
             root.files
                 .iter()
@@ -4779,8 +5005,11 @@ async fn unstage_preserves_worktree_and_unrelated_index_entries() {
         fixture::send_project_payload(
             &mut fixture.client,
             &project.id,
-            FrameKind::ProjectUnstageFile,
-            &protocol::ProjectUnstageFilePayload { path: path.clone() },
+            FrameKind::ProjectUnstageFiles,
+            &protocol::ProjectUnstageFilesPayload {
+                root: root.root.clone(),
+                relative_paths: vec![path.relative_path.clone(), other.to_owned()],
+            },
         )
         .await;
         let status = expect_project_git_status_matching(
@@ -4808,6 +5037,11 @@ async fn unstage_preserves_worktree_and_unrelated_index_entries() {
             .map(|f| f.relative_path.as_str())
             .collect();
         assert_eq!(staged, ["keep"]);
+        assert!(
+            files
+                .iter()
+                .any(|file| file.relative_path == other && file.untracked)
+        );
         if is_rename {
             assert!(files.iter().any(|file| file.relative_path == "old name"
                 && file.unstaged == Some(protocol::ProjectGitChangeKind::Deleted)));
@@ -4855,19 +5089,38 @@ async fn subdirectory_status_keeps_moves_and_untracked_files_actionable() {
     let mut fixture = Fixture::new().await;
     let repo = init_git_repo(
         "moves",
-        &[("sub/a", "formerly a file\n"), ("sub/out", "move away\n")],
+        &[
+            ("sub/a", "formerly a file\n"),
+            ("sub/out", "move away\n"),
+            ("sub/retained", "retain\n"),
+            ("scope/a", "first\n"),
+            ("scope/b", "second\n"),
+        ],
     );
+    git(repo.path(), &["rm", "--cached", "sub/retained"]);
     git(repo.path(), &["mv", "sub/out", "elsewhere"]);
+    write_file(&repo.path().join("sub/out"), "recreated\n");
     git(repo.path(), &["mv", "sub/a", "sub/b"]);
     write_file(&repo.path().join("sub/a/child"), "already staged\n");
     git(repo.path(), &["add", "sub/a/child"]);
     write_file(&repo.path().join("new/inner/probe"), "new\n");
+    let scope = repo.path().join("scope");
+    git(repo.path(), &["rm", "-r", "scope"]);
+    write_file(&scope, "replacement\n");
+    git(repo.path(), &["add", "scope"]);
+    fs::remove_file(&scope).unwrap();
+    fs::create_dir(&scope).unwrap();
     let project = create_project(
         &mut fixture.client,
         "Subdirectories",
-        ["sub", "new/inner"]
-            .map(|dir| repo.path().join(dir).to_str().unwrap().to_owned())
-            .to_vec(),
+        [
+            repo.path().join("sub"),
+            repo.path().join("new/inner"),
+            scope,
+            repo.path().to_owned(),
+        ]
+        .map(|dir| dir.to_str().unwrap().to_owned())
+        .to_vec(),
     )
     .await;
     let status = expect_project_bootstrap(&mut fixture.client, "project-relative Git status")
@@ -4879,7 +5132,16 @@ async fn subdirectory_status_keeps_moves_and_untracked_files_actionable() {
         .find(|r| r.root.0.ends_with("sub"))
         .unwrap();
     assert!(moved.files.iter().any(|file| file.relative_path == "out"
+        && file.untracked
         && file.staged == Some(protocol::ProjectGitChangeKind::Renamed)));
+    assert!(
+        moved
+            .files
+            .iter()
+            .any(|file| file.relative_path == "retained"
+                && file.untracked
+                && file.staged == Some(protocol::ProjectGitChangeKind::Deleted))
+    );
     let new = status
         .roots
         .iter()
@@ -4889,22 +5151,34 @@ async fn subdirectory_status_keeps_moves_and_untracked_files_actionable() {
     assert_eq!(new.files[0].relative_path, "probe");
     assert!(new.files[0].untracked);
 
-    for (name, reason) in [("out", "outside this project root"), ("b", "other paths")] {
+    let replaced = status
+        .roots
+        .iter()
+        .find(|r| r.root.0.ends_with("scope"))
+        .unwrap();
+    assert_eq!(replaced.files.len(), 2);
+    for (root, names, reason) in [
+        (
+            &moved.root,
+            vec!["a/child", "out"],
+            "outside this project root",
+        ),
+        (&moved.root, vec!["b"], "other paths"),
+        (&replaced.root, vec!["a", "b"], "other paths"),
+    ] {
         fixture::send_project_payload(
             &mut fixture.client,
             &project.id,
-            FrameKind::ProjectUnstageFile,
-            &protocol::ProjectUnstageFilePayload {
-                path: ProjectPath {
-                    root: moved.root.clone(),
-                    relative_path: name.to_owned(),
-                },
+            FrameKind::ProjectUnstageFiles,
+            &protocol::ProjectUnstageFilesPayload {
+                root: root.clone(),
+                relative_paths: names.into_iter().map(str::to_owned).collect(),
             },
         )
         .await;
         let error =
             expect_command_error(&mut fixture.client, "refuse destructive partial reset").await;
-        assert_eq!(error.request_kind, FrameKind::ProjectUnstageFile);
+        assert_eq!(error.request_kind, FrameKind::ProjectUnstageFiles);
         assert!(error.message.contains(reason));
     }
     let staged = request_project_diff(
@@ -4917,13 +5191,73 @@ async fn subdirectory_status_keeps_moves_and_untracked_files_actionable() {
             revision: protocol::ProjectDiffRevision::WorkingTree,
             path: Some("a/child".to_owned()),
             context_mode: DiffContextMode::Hunks,
-            out_of_band: false,
+            out_of_band: true,
         },
         "staged child retained",
     )
     .await;
     assert_eq!(staged.files.len(), 1);
     assert_eq!(staged.files[0].relative_path, "a/child");
+    let staged = request_project_diff(
+        &mut fixture.client,
+        &project.id,
+        ProjectReadDiffPayload {
+            request_id: None,
+            root: ProjectRootPath(repo.path().to_str().unwrap().to_owned()),
+            scope: ProjectDiffScope::Staged,
+            revision: protocol::ProjectDiffRevision::WorkingTree,
+            path: Some("scope".to_owned()),
+            context_mode: DiffContextMode::Hunks,
+            out_of_band: true,
+        },
+        "staged replacement retained outside the nested root",
+    )
+    .await;
+    let replacement = staged
+        .files
+        .iter()
+        .find(|file| file.relative_path == "scope")
+        .unwrap();
+    assert_eq!(replacement.hunks[0].lines[0].text, "replacement");
+
+    for name in ["a/child", "b"] {
+        fixture::send_project_payload(
+            &mut fixture.client,
+            &project.id,
+            FrameKind::ProjectUnstageFiles,
+            &protocol::ProjectUnstageFilesPayload {
+                root: moved.root.clone(),
+                relative_paths: vec![name.to_owned()],
+            },
+        )
+        .await;
+        let status = expect_project_git_status_matching(
+            &mut fixture.client,
+            "safe individual unstage",
+            |status| {
+                status.roots.iter().any(|r| {
+                    r.root == moved.root
+                        && !r
+                            .files
+                            .iter()
+                            .any(|f| f.relative_path == name && f.staged.is_some())
+                })
+            },
+        )
+        .await;
+        let root = status.roots.iter().find(|r| r.root == moved.root).unwrap();
+        assert_eq!(
+            root.files
+                .iter()
+                .any(|f| f.relative_path == "b" && f.staged.is_some()),
+            name == "a/child"
+        );
+        assert!(
+            root.files
+                .iter()
+                .any(|f| f.relative_path == "out" && f.staged.is_some() && f.untracked)
+        );
+    }
 }
 
 async fn assert_project_stage_file_updates_git_status_and_diffs() {

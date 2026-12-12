@@ -953,6 +953,14 @@ async fn runtime_preserves_project_bootstrap_until_project_endpoint_is_opened() 
 
     let session_store_dir = tempfile::tempdir().expect("create session tempdir");
     let project_root = tempfile::tempdir().expect("create project root");
+    let files = [
+        #[cfg(unix)]
+        " ",
+        "after.txt",
+    ];
+    for name in files {
+        std::fs::write(project_root.path().join(name), name).unwrap();
+    }
     let project_path = session_store_dir.path().join("projects.json");
     let project = server::store::project::ProjectStore::load(project_path.clone())
         .expect("load project store")
@@ -989,9 +997,10 @@ async fn runtime_preserves_project_bootstrap_until_project_endpoint_is_opened() 
         .open_project(project.id.clone())
         .await
         .expect("bootstrapped project endpoint should be available");
-    match timeout(Duration::from_secs(5), project_endpoint.events.recv())
+    match project_endpoint
+        .events
+        .recv()
         .await
-        .expect("timed out waiting for project bootstrap")
         .expect("project event stream closed before bootstrap")
     {
         ProjectEvent::Bootstrap(payload) => {
@@ -1004,6 +1013,33 @@ async fn runtime_preserves_project_bootstrap_until_project_endpoint_is_opened() 
             );
         }
         _ => panic!("expected ProjectBootstrap"),
+    }
+    for name in files {
+        let path = protocol::ProjectPath {
+            root: project.root_paths()[0].clone(),
+            relative_path: name.to_owned(),
+        };
+        project_endpoint
+            .commands
+            .read_file(protocol::ProjectReadFilePayload { path: path.clone() })
+            .await
+            .unwrap();
+        loop {
+            match project_endpoint
+                .events
+                .recv()
+                .await
+                .expect("project stream closed during read")
+            {
+                ProjectEvent::FileContents(file) => {
+                    assert_eq!(file.path, path);
+                    assert_eq!(file.contents.as_deref(), Some(name));
+                    break;
+                }
+                ProjectEvent::CommandError(_) => panic!("project read rejected"),
+                _ => {}
+            }
+        }
     }
 }
 
