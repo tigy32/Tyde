@@ -13,7 +13,7 @@ use crate::code_intel_dom::{
 use crate::components::code_intel_ui::{
     CodeIntelContextMenu, CodeIntelMenuState, CodeIntelMenuTarget,
 };
-use crate::components::find_bar::{FindBar, FindState};
+use crate::components::find_bar::{FindBar, FindState, reveal_match};
 use crate::components::review_layer::{
     ComposerState, build_review_decorations, install_drag_listeners,
 };
@@ -887,6 +887,17 @@ fn FileViewLoaded(
         (start_f as usize, end_f as usize)
     });
 
+    let reveal = Callback::new(move |index: usize| {
+        if let Some(port) = pre_ref.get() {
+            reveal_match(
+                port.unchecked_into(),
+                scroll_top,
+                line_height.get(),
+                index as f64 * line_height.get(),
+                index,
+            );
+        }
+    });
     let find_bar_open = state.find_bar_open;
     let center_zone = state.center_zone;
     Effect::new(move |_| {
@@ -1131,7 +1142,7 @@ fn FileViewLoaded(
                             }}
                             {move || {
                                 if find_bar_open.get() && !show_rendered.get() {
-                                    Some(view! { <FindBar /> })
+                                    Some(view! { <FindBar reveal=reveal /> })
                                 } else {
                                     None
                                 }
@@ -4468,7 +4479,10 @@ mod wasm_tests {
         };
         let total_lines = 5000;
         let content: String = (0..total_lines)
-            .map(|i| format!("line {i}"))
+            .map(|i| match i {
+                40 | 4600 => format!("hit {i}"),
+                _ => format!("line {i}"),
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -4481,6 +4495,7 @@ mod wasm_tests {
         let mount_path = path.clone();
         let _handle = mount_to(container.clone(), move || {
             let state = AppState::new();
+            state.find_bar_open.set(true);
             let file_path = mount_path.clone();
             state.open_files.update(|files| {
                 files.insert(
@@ -4549,6 +4564,36 @@ mod wasm_tests {
             still_present,
             "target line dropped out of the window after measurement"
         );
+        let input = container
+            .query_selector("[aria-label='Find']")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<web_sys::HtmlInputElement>()
+            .unwrap();
+        input.set_value("hit");
+        input
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        next_tick().await;
+        let port = container
+            .query_selector(".file-view-content")
+            .unwrap()
+            .unwrap();
+        for (action, expected) in [("Next match", "hit 4600"), ("Previous match", "hit 40")] {
+            container
+                .query_selector(&format!("[aria-label='{action}']"))
+                .unwrap()
+                .unwrap()
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+                .click();
+            next_tick().await;
+            let line = port.query_selector(".find-hit-active").unwrap().unwrap();
+            assert_eq!(line.text_content().unwrap(), expected);
+            let rect = line.get_bounding_client_rect();
+            let viewport = port.get_bounding_client_rect();
+            assert!(rect.top() >= viewport.top() && rect.bottom() <= viewport.bottom());
+        }
     }
 
     /// The byte-offset-under-caret computation over a **real rendered DOM** with

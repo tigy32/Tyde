@@ -12,7 +12,7 @@ use crate::code_intel_dom::{
 use crate::components::code_intel_ui::{
     CodeIntelContextMenu, CodeIntelMenuState, CodeIntelMenuTarget,
 };
-use crate::components::find_bar::{FindBar, FindState, render_text_with_highlights};
+use crate::components::find_bar::{FindBar, FindState, render_text_with_highlights, reveal_match};
 use crate::components::review_layer::{build_review_decorations, install_drag_listeners};
 use crate::line_source::FileLines;
 use crate::send::send_frame;
@@ -246,9 +246,56 @@ struct DiffScroll {
     scroll_ref: NodeRef<leptos::html::Div>,
     body_ref: NodeRef<leptos::html::Div>,
     content_height: RwSignal<f64>,
+    file_tops: RwSignal<Vec<f64>>,
     scroll_top: RwSignal<f64>,
     viewport_height: RwSignal<f64>,
     line_height: RwSignal<f64>,
+}
+
+impl DiffScroll {
+    // File headers, review threads and binary placeholders have real heights,
+    // not code-row heights. Find and both virtualizers share these origins.
+    fn measure_body(self) {
+        let Some(body) = self.body_ref.get_untracked() else {
+            return;
+        };
+        let height = f64::from(body.offset_height());
+        if self.content_height.get_untracked() != height {
+            self.content_height.set(height);
+        }
+        let origin = body.get_bounding_client_rect().top();
+        let bodies = body
+            .query_selector_all(":scope > .diff-file > [data-diff-body]")
+            .expect("diff body selector");
+        let tops: Vec<_> = (0..bodies.length())
+            .map(|i| {
+                let file: web_sys::Element = bodies.item(i).unwrap().unchecked_into();
+                file.get_bounding_client_rect().top() - origin
+            })
+            .collect();
+        if self.file_tops.with_untracked(|prev| *prev != tops) {
+            self.file_tops.set(tops);
+        }
+    }
+
+    fn file_top(self, file: usize) -> Option<f64> {
+        self.file_tops.with(|tops| tops.get(file).copied())
+    }
+
+    fn visible_window(self, file: usize, items: usize) -> Memo<(usize, usize)> {
+        Memo::new(move |_| {
+            let Some(top) = self.file_top(file) else {
+                return (0, 0);
+            };
+            let lh = self.line_height.get();
+            let y = self.scroll_top.get() - top;
+            let start = (y / lh - OVERSCAN_LINES).floor().max(0.0) as usize;
+            let end = ((y + self.viewport_height.get()) / lh + OVERSCAN_LINES)
+                .ceil()
+                .max(0.0) as usize;
+            (start.min(items), end.min(items))
+        })
+    }
 }
 
 #[component]
@@ -1369,6 +1416,7 @@ fn DiffContent(
         scroll_ref,
         body_ref: window_body_ref,
         content_height,
+        file_tops: RwSignal::new(Vec::new()),
         scroll_top,
         viewport_height,
         line_height,
@@ -1413,30 +1461,34 @@ fn DiffContent(
                 .collect(),
         )
     });
-    let view_mode_for_window = state.diff_view_mode;
-    let windowed = Memo::new(move |_| {
-        let mode = view_mode_for_window.get();
-        expanded_files.get().iter().any(|entry| {
-            let file = &entry.file;
-            if file.is_binary || file.unmerged || file.hunks.is_empty() {
-                return false;
-            }
-            let items = file
-                .hunks
-                .iter()
-                .map(|hunk| {
-                    let lines = match mode {
-                        DiffViewMode::Unified => hunk.lines.len(),
-                        DiffViewMode::SideBySide => {
-                            pair_lines_side_by_side(hunk.lines.clone()).len()
-                        }
-                    };
-                    lines + usize::from(context_mode == DiffContextMode::Hunks)
-                })
-                .sum::<usize>()
-                + usize::from(entry.ui.shows_trailing_boundary(context_mode));
-            items >= VIRTUALIZE_THRESHOLD
-        })
+    let view_mode = state.diff_view_mode;
+    let layout = Memo::new(move |_| {
+        Arc::new(diff_layout(
+            &expanded_files.get(),
+            context_mode,
+            view_mode.get(),
+        ))
+    });
+    let windowed = Memo::new(move |_| layout.get().windowed);
+    let reveal = Callback::new(move |index: usize| {
+        let Some(port) = scroll_ref.get() else { return };
+        let Some(&(file, row)) = layout.get_untracked().search_rows.get(index) else {
+            return;
+        };
+        // Wait for the first measurement only. Tracking later height changes
+        // (e.g. a thread leaving the window) would undo a manual scroll.
+        let Some(top) = untrack(|| scroll_ctx.file_top(file)) else {
+            scroll_ctx.file_tops.track();
+            return;
+        };
+        let height = line_height.get_untracked();
+        reveal_match(
+            port.unchecked_into(),
+            scroll_top,
+            height,
+            top + row as f64 * height,
+            index,
+        );
     });
     let per_file_expand: Memo<Arc<std::collections::HashMap<String, FileExpandUi>>> =
         Memo::new(move |_| {
@@ -1528,7 +1580,7 @@ fn DiffContent(
         let files = expanded_files.get();
         let mut lines: Vec<String> = Vec::new();
         for entry in files.iter() {
-            for hunk in &entry.file.hunks {
+            for hunk in searchable_hunks(&entry.file) {
                 lines.extend(hunk.lines.iter().map(|line| line.text.clone()));
             }
         }
@@ -1642,10 +1694,7 @@ fn DiffContent(
                     &format!(" viewport_h={vh:.0} line_h={lh:.1}"),
                 );
             }
-            let height = body.offset_height() as f64;
-            if content_height.get_untracked() != height {
-                content_height.set(height);
-            }
+            scroll_ctx.measure_body();
             let st = el.scroll_top() as f64;
             if (initial_scroll_state.is_none() || restored_initial_scroll.get())
                 && scroll_top.get_untracked() != st
@@ -1665,6 +1714,19 @@ fn DiffContent(
                 "Could not observe diff viewport size: {error:?}"
             )),
         }
+    });
+
+    // The first layout uses estimated spacer heights. Publish their measured
+    // replacements without depending on a later ResizeObserver paint.
+    Effect::new(move |_| {
+        layout.track();
+        line_height.track();
+        viewport_height.track();
+        window_body_ref.track();
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            leptos::task::tick().await;
+            scroll_ctx.measure_body();
+        });
     });
 
     // Publish the diff scrollport's visible width as a CSS custom
@@ -1943,7 +2005,7 @@ fn DiffContent(
             }}
             {move || {
                 if state.find_bar_open.get() {
-                    Some(view! { <FindBar /> })
+                    Some(view! { <FindBar reveal=reveal /> })
                 } else {
                     None
                 }
@@ -1982,32 +2044,14 @@ fn DiffContent(
                         style:min-height=move || format!("{}px", viewport_height.get())
                     >
                 {move || {
-                    // Search indices and virtual-scroll row offsets are
-                    // recomputed from the *expanded* files, so revealing
-                    // context can neither shift Find's highlights onto the
-                    // wrong rows nor desynchronize a later file's spacers.
                     let files = expanded_files.get();
-                    let mut search_offset = 0usize;
-                    let mut rendered_offset = 0usize;
-                    let mut layout: Vec<(Vec<usize>, usize)> = Vec::with_capacity(files.len());
-                    for entry in files.iter() {
-                        let mut offsets = Vec::with_capacity(entry.file.hunks.len());
-                        for hunk in &entry.file.hunks {
-                            offsets.push(search_offset);
-                            search_offset += hunk.lines.len();
-                        }
-                        layout.push((offsets, rendered_offset));
-                        rendered_offset += rendered_rows_for_file(
-                            &entry.file,
-                            context_mode,
-                            entry.ui.shows_trailing_boundary(context_mode),
-                        );
-                    }
-                    files
-                        .iter()
-                        .enumerate()
-                        .map(|(fi, entry)| {
-                            let (hunk_offsets, rendered_offset) = layout[fi].clone();
+                    let mut search_offset = 0;
+                    files.iter().enumerate().map(|(fi, entry)| {
+                            let hunk_offsets = searchable_hunks(&entry.file).iter().map(|hunk| {
+                                let offset = search_offset;
+                                search_offset += hunk.lines.len();
+                                offset
+                            }).collect::<Vec<_>>();
                             view! {
                                 <DiffFileView
                                     file=entry.file.clone()
@@ -2016,7 +2060,7 @@ fn DiffContent(
                                     root=diff_root.clone()
                                     context_mode=context_mode
                                     hunk_offsets=hunk_offsets
-                                    rendered_offset=rendered_offset
+                                    file_index=fi
                                     decorations=decorations.clone()
                                     review_mode=review_mode
                                 />
@@ -2046,20 +2090,61 @@ fn DiffContent(
     }
 }
 
-/// Count how many vertical rows a single file's rendering takes: the file
-/// header + (per hunk: optional hunk header + every line). Used to lay out
-/// each file at a known position in the global virtual scroll space.
-///
-/// The line count is the unified-mode row count. SBS mode collapses paired
-/// Removed/Added lines into a single paired row, so the SBS row count is
-/// `<=` the unified count. This function returns the unified count, which
-/// is correct for unified mode and an upper bound for SBS. For single-file
-/// diffs (the typical case in Tyde) `rendered_offset` is always 0 so the
-/// over-estimate is moot. For multi-file SBS diffs the offsets shift
-/// downward by up to ~half the diff size; the visible window may briefly
-/// fall on the wrong file boundary until scrolling stabilizes. Acceptable
-/// for now; fix is to make this mode-aware (run `pair_lines_side_by_side`
-/// per hunk to count) and recompute when view_mode toggles.
+#[derive(Default, PartialEq)]
+struct DiffLayout {
+    search_rows: Vec<(usize, usize)>,
+    windowed: bool,
+}
+
+fn searchable_hunks(file: &ProjectGitDiffFile) -> &[ProjectGitDiffHunk] {
+    if file.is_binary || file.unmerged {
+        &[]
+    } else {
+        &file.hunks
+    }
+}
+
+// Find and virtualization must agree on the same row, particularly when
+// a removal and its replacement share one row in side-by-side mode.
+fn diff_layout(
+    files: &[ExpandedDiffFile],
+    context: DiffContextMode,
+    mode: DiffViewMode,
+) -> DiffLayout {
+    let mut layout = DiffLayout::default();
+    for (file, entry) in files.iter().enumerate() {
+        let mut row = 0;
+        for hunk in searchable_hunks(&entry.file) {
+            row += usize::from(context == DiffContextMode::Hunks);
+            match mode {
+                DiffViewMode::Unified => {
+                    layout
+                        .search_rows
+                        .extend((row..row + hunk.lines.len()).map(|row| (file, row)));
+                    row += hunk.lines.len();
+                }
+                DiffViewMode::SideBySide => {
+                    let start = layout.search_rows.len();
+                    layout
+                        .search_rows
+                        .resize(start + hunk.lines.len(), (file, 0));
+                    for (left, right) in sbs_search_indices(&hunk.lines, start) {
+                        for cell in [left, right].into_iter().flatten() {
+                            layout.search_rows[cell] = (file, row);
+                        }
+                        row += 1;
+                    }
+                }
+            }
+        }
+        row += usize::from(entry.ui.shows_trailing_boundary(context));
+        layout.windowed |= row >= VIRTUALIZE_THRESHOLD;
+    }
+    layout
+}
+
+/// Unified rows for expansion anchors. Expanding adds only context rows,
+/// so the change in row count is identical in both layouts.
 fn rendered_rows_for_file(
     file: &ProjectGitDiffFile,
     context_mode: DiffContextMode,
@@ -2092,7 +2177,7 @@ fn DiffFileView(
     root: ProjectRootPath,
     context_mode: DiffContextMode,
     hunk_offsets: Vec<usize>,
-    rendered_offset: usize,
+    file_index: usize,
     #[prop(optional)] decorations: DiffDecorations,
     #[prop(optional)] review_mode: bool,
 ) -> impl IntoView {
@@ -2168,7 +2253,7 @@ fn DiffFileView(
             })}
             {if show_placeholder {
                 view! {
-                    <div class="diff-binary-placeholder" data-test=placeholder_test>
+                    <div data-diff-body="" class="diff-binary-placeholder" data-test=placeholder_test>
                         {placeholder_text}
                     </div>
                 }.into_any()
@@ -2193,7 +2278,7 @@ fn DiffFileView(
                                 scope,
                                 root: root_for_view.clone(),
                                 relative_path: path_for_view.clone(),
-                                rendered_offset,
+                                file_index,
                                 decorations: decorations_for_view.clone(),
                             }),
                             DiffViewMode::SideBySide => render_sbs_virtualized(
@@ -2204,7 +2289,7 @@ fn DiffFileView(
                                 root_for_view.clone(),
                                 path_for_view.clone(),
                                 split,
-                                rendered_offset,
+                                file_index,
                                 decorations_for_view.clone(),
                             ),
                         }
@@ -2230,7 +2315,7 @@ fn render_unified_hunks(
         .flatten();
     let previous_hunks = file.hunks.clone();
     view! {
-        <div class="diff-hunks">
+        <div data-diff-body="" class="diff-hunks">
             {file.hunks.into_iter().enumerate().map(|(hi, hunk)| {
                 let offset = hunk_offsets[hi];
                 let decorations = decorations.clone();
@@ -2245,11 +2330,7 @@ fn render_unified_hunks(
     .into_any()
 }
 
-/// One vertical row inside a virtualized unified-diff file. The file
-/// header sits at index 0 in `rendered_offset` space (one above this list,
-/// rendered by `DiffFileView` itself), so the row indices here begin at 1
-/// for the first hunk header (or first line in FullFile mode). Each
-/// variant carries the indices it needs to render on demand.
+/// A row below the file header and its review thread.
 #[derive(Clone)]
 enum UnifiedFileItem {
     HunkHeader { hi: usize },
@@ -2258,9 +2339,6 @@ enum UnifiedFileItem {
     GapFooter,
 }
 
-/// Build the per-file `Vec<UnifiedFileItem>` once. Item index i corresponds
-/// to rendered row `rendered_offset + 1 + i` in the global virtual scroll
-/// space (the `+1` is for the file header rendered separately above).
 fn build_unified_file_items(
     file: &ProjectGitDiffFile,
     context_mode: DiffContextMode,
@@ -2293,7 +2371,7 @@ struct UnifiedVirtualizedArgs {
     scope: ProjectDiffScope,
     root: ProjectRootPath,
     relative_path: String,
-    rendered_offset: usize,
+    file_index: usize,
     decorations: DiffDecorations,
 }
 
@@ -2305,7 +2383,7 @@ fn render_unified_virtualized(args: UnifiedVirtualizedArgs) -> AnyView {
         scope,
         root,
         relative_path,
-        rendered_offset,
+        file_index,
         decorations,
     } = args;
     let _ruv_t0 = crate::perf::now_ms();
@@ -2484,22 +2562,7 @@ fn render_unified_virtualized(args: UnifiedVirtualizedArgs) -> AnyView {
 
     let hunk_tokens = HunkTokensView::new(per_line_signals);
 
-    let visible_window: Memo<(usize, usize)> = Memo::new(move |_| {
-        let lh = scroll.line_height.get().max(1.0);
-        let st = scroll.scroll_top.get();
-        let vh = scroll.viewport_height.get();
-        // File header sits at row `rendered_offset`; items occupy
-        // `rendered_offset + 1 ..= rendered_offset + total_items`. Map
-        // global scroll into local item indices.
-        let file_first_item_row = rendered_offset + 1;
-        let global_visible_first = ((st - OVERSCAN_LINES * lh) / lh).floor().max(0.0) as i64;
-        let global_visible_last = ((st + vh + OVERSCAN_LINES * lh) / lh).ceil() as i64;
-        let local_start = (global_visible_first - file_first_item_row as i64).max(0) as usize;
-        let local_end = (global_visible_last - file_first_item_row as i64).max(0) as usize;
-        let local_start = local_start.min(total_items);
-        let local_end = local_end.min(total_items);
-        (local_start, local_end)
-    });
+    let visible_window = scroll.visible_window(file_index, total_items);
 
     let items_for_each = items.clone();
     let lh_for_top = scroll.line_height;
@@ -2508,7 +2571,7 @@ fn render_unified_virtualized(args: UnifiedVirtualizedArgs) -> AnyView {
     let window_for_bottom = visible_window;
 
     view! {
-        <div class="diff-hunks">
+        <div data-diff-body="" class="diff-hunks">
             {move || {
                 let (start, _) = window_for_top.get();
                 let h = start as f64 * lh_for_top.get();
@@ -2875,7 +2938,7 @@ fn render_sbs_panes(
     };
 
     view! {
-        <div class="diff-pair" node_ref=pair_ref>
+        <div data-diff-body="" class="diff-pair" node_ref=pair_ref>
             <div
                 class="diff-pane diff-pane-left"
                 style=left_style
@@ -3045,7 +3108,7 @@ fn render_sbs_virtualized(
     root: ProjectRootPath,
     relative_path: String,
     split: RwSignal<f64>,
-    rendered_offset: usize,
+    file_index: usize,
     decorations: DiffDecorations,
 ) -> AnyView {
     // Pair rows + search indices synchronously (cheap), but do ZERO syntect
@@ -3206,19 +3269,7 @@ fn render_sbs_virtualized(
         }
     };
 
-    let visible_window: Memo<(usize, usize)> = Memo::new(move |_| {
-        let lh = scroll.line_height.get().max(1.0);
-        let st = scroll.scroll_top.get();
-        let vh = scroll.viewport_height.get();
-        let file_first_item_row = rendered_offset + 1;
-        let global_visible_first = ((st - OVERSCAN_LINES * lh) / lh).floor().max(0.0) as i64;
-        let global_visible_last = ((st + vh + OVERSCAN_LINES * lh) / lh).ceil() as i64;
-        let local_start = (global_visible_first - file_first_item_row as i64).max(0) as usize;
-        let local_end = (global_visible_last - file_first_item_row as i64).max(0) as usize;
-        let local_start = local_start.min(total_items);
-        let local_end = local_end.min(total_items);
-        (local_start, local_end)
-    });
+    let visible_window = scroll.visible_window(file_index, total_items);
 
     let left_style = move || {
         let pct = (split.get() * 100.0).clamp(0.0, 100.0);
@@ -3258,7 +3309,7 @@ fn render_sbs_virtualized(
     );
 
     view! {
-        <div class="diff-pair" node_ref=pair_ref>
+        <div data-diff-body="" class="diff-pair" node_ref=pair_ref>
             <div
                 class="diff-pane diff-pane-left"
                 style=left_style
@@ -8089,6 +8140,24 @@ mod wasm_tests {
                         "retained selection moved by the wrong scroll distance"
                     );
                     selection.remove_all_ranges().unwrap();
+                    let input = container
+                        .query_selector("[aria-label='Find']")
+                        .unwrap()
+                        .unwrap()
+                        .dyn_into::<web_sys::HtmlInputElement>()
+                        .unwrap();
+                    input.set_value("line 1777");
+                    input
+                        .dispatch_event(&web_sys::Event::new("input").unwrap())
+                        .unwrap();
+                    next_tick().await;
+                    let matched = new_side_row(&container, 1778)
+                        .unwrap()
+                        .get_bounding_client_rect();
+                    let viewport = scrollport.get_bounding_client_rect();
+                    assert!(
+                        matched.top() >= viewport.top() && matched.bottom() <= viewport.bottom()
+                    );
                     drop(handle);
                     container.remove();
                 }
@@ -8109,11 +8178,19 @@ mod wasm_tests {
         let root = ProjectRootPath("test-root".to_owned());
         let scope = ProjectDiffScope::Unstaged;
         let total_lines = 1500usize;
-        let diff = synth_added_diff(total_lines, root.clone());
+        let mut diff = synth_added_diff(total_lines, root.clone());
+        diff.files
+            .extend((0..100).map(|i| binary_diff(&format!("asset-{i}.bin")).files.remove(0)));
+        let mut last = synth_added_diff(1800, root.clone()).files.remove(0);
+        last.relative_path = "last.txt".to_owned();
+        diff.files.push(last);
 
-        // A line-decoration callback that returns None for every row —
-        // mimics the review-mode case where most rows have no thread.
-        let line_decoration: super::DecorationLineFn = std::sync::Arc::new(|_, _, _, _| None);
+        let line_decoration: super::DecorationLineFn = std::sync::Arc::new(|_, path, _, line| {
+            (path == "big.rs" && line == 10).then(|| {
+                view! { <div style="grid-column: 1/-1; height: 120px">"Review comment"</div> }
+                    .into_any()
+            })
+        });
         // Pointer-down callback stand-in: the real review surface uses
         // this to start a drag selection. For virtualization purposes
         // any non-None callback exercises the same code path.
@@ -8124,6 +8201,7 @@ mod wasm_tests {
         let mount_path = "big.rs".to_owned();
         let _handle = mount_to(container.clone(), move || {
             let state = AppState::new();
+            state.find_bar_open.set(true);
             state.diff_contents.update(|d| {
                 d.insert(
                     crate::state::DiffKey::new(
@@ -8195,6 +8273,50 @@ mod wasm_tests {
             .unwrap()
             .expect("canonical gutter should be clickable when callback set");
         let _ = canonical_gutter;
+
+        let input = container
+            .query_selector("[aria-label='Find']")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<web_sys::HtmlInputElement>()
+            .unwrap();
+        input.set_value("line 1777");
+        input
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        next_tick().await;
+        next_frame().await;
+        next_tick().await;
+        let hit = container
+            .query_selector(".find-hit-active")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.text_content().unwrap(), "line 1777");
+        let matched = hit.get_bounding_client_rect();
+        let viewport = diff_scrollport(&container).get_bounding_client_rect();
+        assert!(matched.top() >= viewport.top() && matched.bottom() <= viewport.bottom());
+
+        input.set_value("line 9");
+        input
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        next_tick().await;
+        next_frame().await;
+        next_tick().await;
+        assert!(container.inner_text().contains("Review comment"));
+        let port = diff_scrollport(&container);
+        port.set_scroll_top(16_000);
+        port.dispatch_event(&web_sys::Event::new("scroll").unwrap())
+            .unwrap();
+        next_tick().await;
+        next_frame().await;
+        next_frame().await;
+        next_tick().await;
+        assert!(!container.inner_text().contains("Review comment"));
+        let manual = new_side_row(&container, 810)
+            .expect("manual scroll retained")
+            .get_bounding_client_rect();
+        assert!(manual.top() >= viewport.top() && manual.bottom() <= viewport.bottom());
     }
 
     /// In SBS mode, consecutive `.diff-hunk` siblings inside a `.diff-pane`

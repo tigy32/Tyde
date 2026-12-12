@@ -93,7 +93,7 @@ impl FindState {
 /// The search toolbar rendered inside a file or diff view. Reads and
 /// writes `FindState` from Leptos context.
 #[component]
-pub fn FindBar() -> impl IntoView {
+pub fn FindBar(reveal: Callback<usize>) -> impl IntoView {
     let state = expect_context::<AppState>();
     let find = expect_context::<FindState>();
 
@@ -134,7 +134,7 @@ pub fn FindBar() -> impl IntoView {
         let Some(&line_idx) = results.match_lines.get(idx as usize) else {
             return;
         };
-        scroll_to_find_line(line_idx);
+        reveal.run(line_idx);
     });
 
     let on_input = {
@@ -395,28 +395,35 @@ fn close_find(state: &AppState, find: &FindState) {
     find.active_index.set(-1);
 }
 
-fn scroll_to_find_line(line_index: usize) {
-    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+/// Move the owning virtual window first. Once it has published the target
+/// row, include actual header and inline review heights in the alignment.
+pub fn reveal_match(
+    port: web_sys::Element,
+    scroll_top: RwSignal<f64>,
+    line_height: f64,
+    line_top: f64,
+    match_index: usize,
+) {
+    let height = f64::from(port.client_height());
+    if height == 0.0 {
         return;
-    };
-    // TODO(virt-find): when the active match is virtualized off-screen
-    // (file_view large files, diff_view always), `query_selector` returns
-    // None and Next/Prev silently no-ops. Fix needs a per-view scroll
-    // resolver registered into FindState that maps a search idx to a
-    // scroll target without requiring the row to be in the DOM. Tracked
-    // separately from the virtualization commit.
-    let selector = format!("[data-find-idx=\"{line_index}\"]");
-    if let Ok(Some(el)) = document.query_selector(&selector) {
-        // scrollIntoView({ behavior: "smooth", block: "center" })
-        let opts = js_sys::Object::new();
-        let _ = js_sys::Reflect::set(&opts, &"behavior".into(), &"smooth".into());
-        let _ = js_sys::Reflect::set(&opts, &"block".into(), &"center".into());
-        if let Ok(func) = js_sys::Reflect::get(&el, &"scrollIntoView".into())
-            && let Ok(func) = func.dyn_into::<js_sys::Function>()
-        {
-            let _ = func.call1(&el, &opts);
-        }
     }
+    let target = line_top + (line_height - height) / 2.0;
+    port.set_scroll_top(target.round() as i32);
+    scroll_top.set(f64::from(port.scroll_top()));
+    leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::tick().await;
+        let selector = format!("[data-find-idx='{match_index}']");
+        if let Ok(Some(line)) = port.query_selector(&selector) {
+            let rect = line.get_bounding_client_rect();
+            let viewport = port.get_bounding_client_rect();
+            let shift = (rect.top() + rect.bottom() - viewport.top() - viewport.bottom()) / 2.0;
+            if shift.abs() >= 0.5 {
+                port.set_scroll_top(port.scroll_top() + shift.round() as i32);
+                scroll_top.set(f64::from(port.scroll_top()));
+            }
+        }
+    });
 }
 
 fn compute_matches(
