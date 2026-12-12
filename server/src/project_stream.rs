@@ -2864,6 +2864,21 @@ pub(crate) fn root_is_git_repository(root: &str) -> bool {
         .any(|dir| dir.join(".git").exists())
 }
 
+// Porcelain v2 reports paths from the repository top, while every project
+// command uses literal pathspecs relative to its configured root.
+fn git_project_prefix(root: &str) -> Result<String, String> {
+    let mut prefix = run_git_mode(
+        root,
+        &["rev-parse", "--show-prefix"],
+        GitAccessMode::ReadOnly,
+    )?;
+    if !prefix.ends_with('\n') {
+        return Err("Git did not report the project prefix".to_owned());
+    }
+    prefix.pop();
+    Ok(prefix)
+}
+
 fn build_git_status_with_runner<F>(
     project: &Project,
     mut run_git: F,
@@ -2917,6 +2932,7 @@ where
             }
             Err(err) => return Err(err),
         };
+        let prefix = git_project_prefix(&root.0)?;
         let mut branch = None;
         let mut head_oid = None;
         let mut ahead = 0;
@@ -2954,49 +2970,46 @@ where
             }
 
             if let Some(path) = line.strip_prefix("? ") {
-                files.insert(
-                    path.to_owned(),
-                    ProjectGitFileStatus {
-                        relative_path: path.to_owned(),
+                let mut untracked = |path: String| {
+                    files.entry(path.clone()).or_insert(ProjectGitFileStatus {
+                        relative_path: path,
                         staged: None,
                         unstaged: None,
                         untracked: true,
-                    },
-                );
+                    });
+                };
+                if prefix.starts_with(path) {
+                    // Git collapsed the entire project or one of its ancestors.
+                    // Enumerate only this root, just as for its untracked diff.
+                    for name in list_untracked_paths_with_runner(&root.0, None, &mut run_git)? {
+                        untracked(name);
+                    }
+                } else if let Some(name) = path.strip_prefix(&prefix) {
+                    untracked(name.to_owned());
+                }
                 continue;
             }
 
-            if line.starts_with("u ") {
-                let file = parse_unmerged_status_line(line)?;
-                files.insert(file.relative_path.clone(), file);
+            let (mut file, source) = if line.starts_with("u ") {
+                (parse_unmerged_status_line(line)?, None)
+            } else if line.starts_with("1 ") || line.starts_with("2 ") {
+                parse_tracked_change(line, &mut records)?
+            } else {
+                continue;
+            };
+            if let Some(path) = file.relative_path.strip_prefix(&prefix) {
+                file.relative_path = path.to_owned();
+            } else if file.staged == Some(ProjectGitChangeKind::Renamed)
+                && let Some(path) = source.and_then(|source| source.strip_prefix(&prefix))
+            {
+                // The destination and any later edits there are outside the
+                // project. Show the move at its source, not a clean tree.
+                file.relative_path = path.to_owned();
+                file.unstaged = None;
+            } else {
                 continue;
             }
-
-            if line.starts_with("1 ") || line.starts_with("2 ") {
-                let renamed_or_copied = line.starts_with("2 ");
-                let field_count = if renamed_or_copied { 10 } else { 9 };
-                let parts: Vec<&str> = line.splitn(field_count, ' ').collect();
-                if parts.len() != field_count || parts[field_count - 1].is_empty() {
-                    return Err("invalid Git status path record".to_owned());
-                }
-                let xy = parts[1];
-                if xy.len() != 2 || !xy.is_ascii() {
-                    return Err("invalid Git XY status".to_owned());
-                }
-                let path = parts[field_count - 1].to_owned();
-                if renamed_or_copied && records.next().is_none_or(str::is_empty) {
-                    return Err("missing Git rename/copy source path".to_owned());
-                }
-                files.insert(
-                    path.clone(),
-                    ProjectGitFileStatus {
-                        relative_path: path,
-                        staged: parse_change_kind(xy.as_bytes()[0] as char),
-                        unstaged: parse_change_kind(xy.as_bytes()[1] as char),
-                        untracked: false,
-                    },
-                );
-            }
+            files.insert(file.relative_path.clone(), file);
         }
 
         let history = load_empty_tree_oid(&root.0).and_then(|empty_tree_oid| {
@@ -3104,6 +3117,39 @@ fn load_empty_tree_oid(root: &str) -> Result<String, String> {
     validate_pinned_oid(oid)
         .map_err(|error| format!("git returned an invalid empty-tree identity: {error}"))?;
     Ok(oid.to_owned())
+}
+
+fn parse_tracked_change<'a>(
+    line: &'a str,
+    records: &mut impl Iterator<Item = &'a str>,
+) -> Result<(ProjectGitFileStatus, Option<&'a str>), String> {
+    let renamed_or_copied = line.starts_with("2 ");
+    let field_count = if renamed_or_copied { 10 } else { 9 };
+    let parts: Vec<&str> = line.splitn(field_count, ' ').collect();
+    if parts.len() != field_count || parts[field_count - 1].is_empty() {
+        return Err("invalid Git status path record".to_owned());
+    }
+    let xy = parts[1];
+    if xy.len() != 2 || !xy.is_ascii() {
+        return Err("invalid Git XY status".to_owned());
+    }
+    let source = if renamed_or_copied {
+        Some(
+            records
+                .next()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| "missing Git rename/copy source path".to_owned())?,
+        )
+    } else {
+        None
+    };
+    let file = ProjectGitFileStatus {
+        relative_path: parts[field_count - 1].to_owned(),
+        staged: parse_change_kind(xy.as_bytes()[0] as char),
+        unstaged: parse_change_kind(xy.as_bytes()[1] as char),
+        untracked: false,
+    };
+    Ok((file, source))
 }
 
 fn parse_unmerged_status_line(line: &str) -> Result<ProjectGitFileStatus, String> {
@@ -4159,6 +4205,9 @@ pub(crate) fn stage_hunk(
         return Err("project_stage_hunk hunk_id must not be empty".to_owned());
     }
 
+    // git apply expects repository-relative patch headers even when invoked
+    // in a subdirectory. Only the client-facing path and hunk ID are scoped.
+    let prefix = git_project_prefix(&path.root.0)?;
     let raw = run_git_mode(
         &path.root.0,
         &[
@@ -4166,6 +4215,8 @@ pub(crate) fn stage_hunk(
             "--numstat",
             "-z",
             "--patch",
+            "--no-relative",
+            git_diff_context_arg(DiffContextMode::Hunks),
             "--",
             &path.relative_path,
         ],
@@ -4174,7 +4225,7 @@ pub(crate) fn stage_hunk(
     let parsed = parse_raw_git_diff(&raw)?;
     let Some(file) = parsed
         .iter()
-        .find(|file| file.relative_path == path.relative_path)
+        .find(|file| file.relative_path.strip_prefix(&prefix) == Some(path.relative_path.as_str()))
     else {
         return Err(format!(
             "No unstaged diff exists for '{}'",
@@ -4186,7 +4237,7 @@ pub(crate) fn stage_hunk(
         .hunks
         .iter()
         .enumerate()
-        .find(|(index, _)| build_hunk_id(&file.relative_path, *index) == hunk_id)
+        .find(|(index, _)| build_hunk_id(&path.relative_path, *index) == hunk_id)
     else {
         return Err(format!(
             "Unknown hunk id '{}' for '{}'",
@@ -4215,26 +4266,80 @@ pub(crate) fn stage_hunk(
     Ok(())
 }
 
+// Index operations must account for both sides of a rename and for
+// gitlinks even when a user's diff settings hide them.
+fn staged_paths(root: &str) -> Result<String, String> {
+    run_git_mode(
+        root,
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=none",
+            "-z",
+        ],
+        GitAccessMode::ReadOnly,
+    )
+}
+
 pub(crate) fn unstage_file(project: &Project, path: &ProjectPath) -> Result<(), String> {
     validate_project_path(project, path)?;
-    let result = run_git_mode(
+    // Resolve the same rename pair shown by status, before restricting the
+    // pathspec. Filtering status by the destination hides its source.
+    let prefix = git_project_prefix(&path.root.0)?;
+    let status = run_git_mode(
         &path.root.0,
-        &["restore", "--staged", "--", &path.relative_path],
-        GitAccessMode::Mutating,
-    );
-    match result {
-        Ok(_) => Ok(()),
-        Err(err) if err.contains("bad default revision") || err.contains("unknown revision") => {
-            // Empty repo with no HEAD: restore --staged fails. Use rm --cached.
-            run_git_mode(
-                &path.root.0,
-                &["rm", "--cached", "--", &path.relative_path],
-                GitAccessMode::Mutating,
-            )?;
-            Ok(())
+        &["status", "--porcelain=v2", "-z", "--untracked-files=no"],
+        GitAccessMode::ReadOnly,
+    )?;
+    let mut records = status.split_terminator('\0');
+    while let Some(line) = records.next() {
+        if !line.starts_with("1 ") && !line.starts_with("2 ") {
+            continue;
         }
-        Err(err) => Err(err),
+        let (file, source) = parse_tracked_change(line, &mut records)?;
+        let dest = file.relative_path.strip_prefix(&prefix);
+        let source = source.and_then(|name| name.strip_prefix(&prefix));
+        let renamed = file.staged == Some(ProjectGitChangeKind::Renamed);
+        let target = Some(path.relative_path.as_str());
+        if renamed && source == target && dest.is_none() {
+            return Err("Cannot unstage a rename to outside this project root".to_owned());
+        }
+        if dest != target || file.staged.is_none() {
+            continue;
+        }
+        let mut targets = vec![path.relative_path.as_str()];
+        if renamed {
+            targets.push(source.ok_or("Cannot unstage a rename from outside this project root")?);
+        }
+
+        // Even a literal Git pathspec recurses through a directory. Restoring
+        // a file over a staged subtree (or vice versa) loses other decisions.
+        for name in staged_paths(&path.root.0)?.split_terminator('\0') {
+            let Some(name) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if !targets.contains(&name)
+                && targets.iter().any(|target| {
+                    Path::new(name).starts_with(target) || Path::new(target).starts_with(name)
+                })
+            {
+                return Err(
+                    "Cannot unstage this file without also unstaging other paths".to_owned(),
+                );
+            }
+        }
+
+        // A path-limited reset uses the empty tree before the first commit
+        // and leaves working files untouched.
+        let mut args = vec!["reset", "--quiet", "--"];
+        args.extend(targets);
+        run_git_mode(&path.root.0, &args, GitAccessMode::Mutating)?;
+        return Ok(());
     }
+    Err("This file is not staged in the project root".to_owned())
 }
 
 pub(crate) fn discard_file(project: &Project, path: &ProjectPath) -> Result<(), String> {
@@ -4269,6 +4374,19 @@ pub(crate) fn commit(
     message: &str,
 ) -> Result<String, String> {
     validate_root(project, root)?;
+    // A commit takes the whole index. Do not commit entries outside the
+    // project's scoped status, including one side of a cross-root rename.
+    let prefix = git_project_prefix(&root.0)?;
+    if !prefix.is_empty()
+        && staged_paths(&root.0)?
+            .split_terminator('\0')
+            .any(|name| !name.starts_with(&prefix))
+    {
+        return Err(
+            "Files outside this project root are staged. Commit from the repository root."
+                .to_owned(),
+        );
+    }
     run_git_mode(&root.0, &["commit", "-m", message], GitAccessMode::Mutating)?;
     let hash = run_git_mode(&root.0, &["rev-parse", "HEAD"], GitAccessMode::ReadOnly)?;
     Ok(hash.trim().to_owned())
