@@ -1496,11 +1496,13 @@ fn diff_label(root: &ProjectRootPath, path: &str, revision: &ProjectDiffRevision
     } else {
         ""
     };
-    let mut label = format!(
-        "Diff: {kind}{}/{}",
-        root_display_name(root),
-        path.rsplit('/').next().unwrap_or(path)
-    );
+    let root = root_display_name(root);
+    let mut label = if path.ends_with('/') {
+        format!("Diff: {kind}{path} · {root}")
+    } else {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        format!("Diff: {kind}{root}/{name}")
+    };
     if let ProjectDiffRevision::CommittedRange { base_oid, tip_oid } = revision {
         label.push_str(&format!(
             " · {}…{}",
@@ -1698,8 +1700,8 @@ fn GitFileRow(
     // Filename leads the row; the parent directory renders
     // dimmed after it so long paths truncate from the
     // directory, never the filename.
-    let (dir, name) = match path.rsplit_once('/') {
-        Some((d, n)) => (Some(d.to_owned()), n.to_owned()),
+    let (dir, name) = match path.trim_end_matches('/').rsplit_once('/') {
+        Some((d, _)) => (Some(d.to_owned()), path[d.len() + 1..].to_owned()),
         None => (None, path.clone()),
     };
 
@@ -4533,7 +4535,10 @@ mod wasm_tests {
     #[wasm_bindgen_test]
     async fn ordinary_diff_click_still_opens_in_focused_pane() {
         let container = make_container();
-        let holder = mount_side_open_panel(container.clone(), 900.0);
+        record_bridge();
+        let holder = mount_git_panel_surface(container.clone(), false, vec![changed_root()], true);
+        next_tick().await;
+        click(&query(&container, ".dock-tab[aria-label=Git]").unwrap());
         next_tick().await;
 
         row_button(&container).click();
@@ -4545,6 +4550,44 @@ mod wasm_tests {
         assert_eq!(occurrences.len(), 1);
         assert_eq!(occurrences[0].0, PaneId::Primary);
         assert!(!state.center_zone.with_untracked(CenterZoneState::is_split));
+
+        let mut root = root_with_unstaged("/projects/a-long-common-workspace-name");
+        root.files = ["one/new/", "two/new/"]
+            .map(|path| ProjectGitFileStatus {
+                relative_path: path.to_owned(),
+                staged: None,
+                unstaged: None,
+                untracked: true,
+            })
+            .to_vec();
+        state.git_status.update(|statuses| {
+            statuses.insert(key.project_id.clone(), vec![root]);
+        });
+        next_tick().await;
+        let folders = query_all(&container, ".gp-file-btn");
+        assert_eq!(folders.len(), 2);
+        for row in folders {
+            assert_eq!(query(&row, ".gp-file-name").unwrap().inner_text(), "new/");
+            row.click();
+            next_tick().await;
+        }
+        for folder in ["one/new/", "two/new/"] {
+            let tab = query_all(&container, ".tab")
+                .into_iter()
+                .find(|tab| tab.title().contains(folder))
+                .expect("folder diff tab");
+            assert!(tab.title().contains("a-long-common-workspace-name"));
+            let label = query(&tab, ".tab-label").unwrap();
+            let visible: String = label
+                .inner_text()
+                .chars()
+                .take(legible_chars(&label))
+                .collect();
+            assert!(
+                visible.contains(folder),
+                "directory must be legible: {visible}"
+            );
+        }
     }
 
     /// No draft review ⇒ the git panel shows no review status row: there is
