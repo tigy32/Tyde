@@ -4,8 +4,8 @@ use std::sync::Arc;
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
-use crate::line_source::{FileLines, LineSource};
-use crate::state::AppState;
+use crate::line_source::LineSource;
+use crate::state::{AppState, TabId, TabScrollState};
 
 // ── Search data ────────────────────────────────────────────────────────
 
@@ -20,9 +20,7 @@ pub struct SearchResults {
     pub ranges_by_line: HashMap<usize, Vec<(usize, usize)>>,
 }
 
-/// Shared search state provided via Leptos context. Created by the parent
-/// view (DiffView / FileView) and consumed by both the `FindBar` component
-/// and the line-rendering code that applies highlight classes.
+/// A tab owns the input, even when an update replaces the rows it searches.
 #[derive(Clone)]
 pub struct FindState {
     pub query: RwSignal<String>,
@@ -31,26 +29,13 @@ pub struct FindState {
     pub use_regex: RwSignal<bool>,
     pub active_index: RwSignal<i32>,
     pub results: Memo<Arc<SearchResults>>,
+    source: RwSignal<Option<Signal<LineSource>>>,
+    reveal_requested: RwSignal<bool>,
 }
 
 impl FindState {
-    /// Build a new `FindState` whose `results` memo searches over the
-    /// supplied line source whenever the query or toggle signals change.
-    ///
-    /// Pass any `LineSource` flavor: `LineSource::File(FileLines)` for
-    /// the file viewer (zero per-line allocation; lines are sliced from
-    /// an `Arc<str>` of the whole file), or `LineSource::Owned` for the
-    /// diff viewer (which builds its searchable line list eagerly).
-    pub fn new(lines: LineSource) -> Self {
-        Self::from_source_fn(move || lines.clone())
-    }
-
-    /// Build a `FindState` over a line source that can change while the view
-    /// stays mounted — the diff viewer's, which grows when the user reveals
-    /// context around a hunk. `source` is called inside the results memo, so
-    /// any signal it reads re-runs the search and keeps every row's flat
-    /// search index pointing at the line it actually renders.
-    pub fn from_source_fn(source: impl Fn() -> LineSource + Send + Sync + 'static) -> Self {
+    pub fn new(open: RwSignal<bool>) -> Self {
+        let source = RwSignal::new(None::<Signal<LineSource>>);
         let query = RwSignal::new(String::new());
         let case_sensitive = RwSignal::new(false);
         let whole_word = RwSignal::new(false);
@@ -58,11 +43,17 @@ impl FindState {
         let active_index = RwSignal::new(-1i32);
 
         let results = Memo::new(move |_| {
+            if !open.get() || query.with(|text| text.trim().is_empty()) {
+                return Arc::new(SearchResults::default());
+            }
+            let Some(lines) = source.get() else {
+                return Arc::new(SearchResults::default());
+            };
             let q = query.get();
             let cs = case_sensitive.get();
             let ww = whole_word.get();
             let rx = use_regex.get();
-            Arc::new(match compute_matches(&source(), &q, cs, ww, rx) {
+            Arc::new(match compute_matches(&lines.get(), &q, cs, ww, rx) {
                 Ok(matches) => matches,
                 Err(error) => SearchResults {
                     error: Some(error),
@@ -78,40 +69,87 @@ impl FindState {
             use_regex,
             active_index,
             results,
+            source,
+            reveal_requested: RwSignal::new(false),
         }
     }
 
-    /// Convenience for the file viewer: build from a whole-file string.
-    pub fn from_file(content: &str) -> (Self, FileLines) {
-        let f = FileLines::new(content);
-        (Self::new(LineSource::File(f.clone())), f)
+    pub fn bind(&self, lines: Signal<LineSource>, reveal: impl Fn(usize) -> bool + 'static) {
+        let source = self.source;
+        source.set(Some(lines));
+        on_cleanup(move || {
+            if source.try_get_untracked() == Some(Some(lines)) {
+                source.set(None);
+            }
+        });
+
+        // Only user actions request a reveal. Keep a request made during
+        // loading until the body has published its virtual scroll extent.
+        let request = self.reveal_requested;
+        let active = self.active_index;
+        let results = self.results;
+        Effect::new(move |_| {
+            if !request.get() {
+                return;
+            }
+            if let Ok(index) = usize::try_from(active.get_untracked())
+                && let Some(&line) = results.get_untracked().match_lines.get(index)
+                && !reveal(line)
+            {
+                return;
+            }
+            *request.write_untracked() = false;
+        });
+    }
+
+    pub fn has_source(&self) -> bool {
+        self.source.with(Option::is_some)
+    }
+
+    fn query_changed(&self) {
+        self.active_index.set(0);
+        self.reveal_requested.set(true);
     }
 }
 
-// ── FindBar component ──────────────────────────────────────────────────
-
-/// The search toolbar rendered inside a file or diff view. Reads and
-/// writes `FindState` from Leptos context.
 #[component]
-pub fn FindBar(reveal: Callback<usize>) -> impl IntoView {
-    let state = expect_context::<AppState>();
-    let find = expect_context::<FindState>();
+pub fn FindBar(find: FindState, #[prop(optional)] hidden: Signal<bool>) -> impl IntoView {
+    let open = expect_context::<AppState>().find_bar_open;
+    view! {
+        <Show when=move || open.get() && !hidden.get()>
+            <FindInput find=find.clone() />
+        </Show>
+    }
+}
 
+#[component]
+fn FindInput(find: FindState) -> impl IntoView {
+    let state = expect_context::<AppState>();
     let input_ref = NodeRef::<leptos::html::Input>::new();
+    let request = find.reveal_requested;
+    on_cleanup(move || {
+        request.try_set(false);
+    });
 
     // Focus the input whenever the bar opens.
     Effect::new(move |_| {
         if state.find_bar_open.get()
             && let Some(el) = input_ref.get()
         {
-            let _ = el.focus();
-            el.select();
+            if let Err(error) = el.focus() {
+                web_sys::console::error_2(&"Could not focus Find".into(), &error);
+            } else {
+                el.select();
+            }
         }
     });
 
     // Reset active index when results change.
     let find_for_effect = find.clone();
     Effect::new(move |_| {
+        if !find_for_effect.has_source() {
+            return;
+        }
         let r = find_for_effect.results.get();
         if r.match_lines.is_empty() {
             find_for_effect.active_index.set(-1);
@@ -123,25 +161,12 @@ pub fn FindBar(reveal: Callback<usize>) -> impl IntoView {
         }
     });
 
-    // Scroll to the active match whenever it changes.
-    let find_for_scroll = find.clone();
-    Effect::new(move |_| {
-        let idx = find_for_scroll.active_index.get();
-        if idx < 0 {
-            return;
-        }
-        let results = find_for_scroll.results.get();
-        let Some(&line_idx) = results.match_lines.get(idx as usize) else {
-            return;
-        };
-        reveal.run(line_idx);
-    });
-
     let on_input = {
         let find = find.clone();
         move |ev: leptos::ev::Event| {
             let val = event_target_value(&ev);
             find.query.set(val);
+            find.query_changed();
         }
     };
 
@@ -164,15 +189,24 @@ pub fn FindBar(reveal: Callback<usize>) -> impl IntoView {
 
     let toggle_case = {
         let find = find.clone();
-        move |_| find.case_sensitive.update(|v| *v = !*v)
+        move |_| {
+            find.case_sensitive.update(|v| *v = !*v);
+            find.query_changed();
+        }
     };
     let toggle_word = {
         let find = find.clone();
-        move |_| find.whole_word.update(|v| *v = !*v)
+        move |_| {
+            find.whole_word.update(|v| *v = !*v);
+            find.query_changed();
+        }
     };
     let toggle_regex = {
         let find = find.clone();
-        move |_| find.use_regex.update(|v| *v = !*v)
+        move |_| {
+            find.use_regex.update(|v| *v = !*v);
+            find.query_changed();
+        }
     };
 
     let on_prev = {
@@ -230,7 +264,9 @@ pub fn FindBar(reveal: Callback<usize>) -> impl IntoView {
             let results = find.results.get();
             let total = results.match_lines.len();
             let idx = find.active_index.get();
-            if total == 0 {
+            if !find.has_source() {
+                String::new()
+            } else if total == 0 {
                 let q = find.query.get();
                 if q.trim().is_empty() {
                     String::new()
@@ -387,6 +423,7 @@ fn navigate(find: &FindState, direction: i32) {
         (idx + direction + total) % total
     };
     find.active_index.set(next);
+    find.reveal_requested.set(true);
 }
 
 fn close_find(state: &AppState, find: &FindState) {
@@ -403,14 +440,23 @@ pub fn reveal_match(
     line_height: f64,
     line_top: f64,
     match_index: usize,
-) {
+    tab_id: Option<TabId>,
+) -> bool {
     let height = f64::from(port.client_height());
     if height == 0.0 {
-        return;
+        return false;
     }
+    // A refresh can replace this port before the browser dispatches scroll.
+    let state = expect_context::<AppState>();
+    let publish = move |top: i32| {
+        scroll_top.set(f64::from(top));
+        if let Some(id) = tab_id {
+            state.save_tab_scroll_state(id, TabScrollState { scroll_top: top });
+        }
+    };
     let target = line_top + (line_height - height) / 2.0;
     port.set_scroll_top(target.round() as i32);
-    scroll_top.set(f64::from(port.scroll_top()));
+    publish(port.scroll_top());
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         leptos::task::tick().await;
         let selector = format!("[data-find-idx='{match_index}']");
@@ -420,10 +466,11 @@ pub fn reveal_match(
             let shift = (rect.top() + rect.bottom() - viewport.top() - viewport.bottom()) / 2.0;
             if shift.abs() >= 0.5 {
                 port.set_scroll_top(port.scroll_top() + shift.round() as i32);
-                scroll_top.set(f64::from(port.scroll_top()));
+                publish(port.scroll_top());
             }
         }
     });
+    true
 }
 
 fn compute_matches(

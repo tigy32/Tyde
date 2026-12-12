@@ -82,9 +82,7 @@ pub(crate) struct DragSelection {
     is_active: bool,
 }
 
-/// The five review-mode decoration callbacks `DiffView` accepts. Bundled
-/// so both the standalone workbench and the normal diff tab build them the
-/// same way and spread them into `DiffView`'s props.
+/// Review hooks shared by file and diff views.
 #[derive(Clone)]
 pub(crate) struct ReviewDecorationFns {
     pub(crate) gutter_pointer_down: GutterPointerDownFn,

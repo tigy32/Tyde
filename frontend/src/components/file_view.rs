@@ -139,9 +139,21 @@ pub fn FileView(tab_id: TabId, key: FileResourceKey) -> impl IntoView {
     });
 
     let key_for_loaded = key.clone();
-    let markdown_rendered = RwSignal::new(true);
+    let is_markdown = std::path::Path::new(&key.path.relative_path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["md", "markdown", "mdown", "mkd", "mkdn"]
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        });
+    let markdown_rendered = RwSignal::new(is_markdown);
+    let find_state = FindState::new(state.find_bar_open);
+    let find_visible = find_state.clone();
+    let hide_find = Signal::derive(move || markdown_rendered.get() || !find_visible.has_source());
     view! {
         <div class="file-view">
+            <FindBar find=find_state.clone() hidden=hide_find />
             <Show
                 when=move || loaded_version.get().is_some()
                 fallback=move || view! { <div class="panel-empty">"No file open"</div> }
@@ -151,13 +163,16 @@ pub fn FileView(tab_id: TabId, key: FileResourceKey) -> impl IntoView {
                     key=|version| *version
                     children={
                         let key_for_loaded = key_for_loaded.clone();
+                        let find_state = find_state.clone();
                         move |(version, _)| {
                             view! {
                                 <FileViewLoaded
                                     tab_id=tab_id
                                     key=key_for_loaded.clone()
                                     version=version
+                                    is_markdown=is_markdown
                                     markdown_rendered=markdown_rendered
+                                    find_state=find_state.clone()
                                 />
                             }
                         }
@@ -168,7 +183,7 @@ pub fn FileView(tab_id: TabId, key: FileResourceKey) -> impl IntoView {
     }
 }
 
-/// Per-tab file body. All heavy setup (line table, find state,
+/// Per-tab file body. All heavy setup (line table, search source,
 /// virtualization signals, async syntect task) runs once per rendered file
 /// version. Reads contents untracked from `open_files`; the parent keys this
 /// component by `version`, so a same-resource reload remounts with fresh
@@ -178,7 +193,9 @@ fn FileViewLoaded(
     tab_id: TabId,
     key: FileResourceKey,
     version: ProjectFileVersion,
+    is_markdown: bool,
     markdown_rendered: RwSignal<bool>,
+    find_state: FindState,
 ) -> impl IntoView {
     let state = expect_context::<AppState>();
     let composer = RwSignal::new(None::<ComposerState>);
@@ -263,6 +280,7 @@ fn FileViewLoaded(
             preview_error: Some("Preview data was not provided by this host.".to_owned()),
         })
     });
+    let searchable = !f.is_binary && f.contents.is_some();
     let content = if f.is_binary {
         "(binary file)".to_owned()
     } else {
@@ -270,15 +288,7 @@ fn FileViewLoaded(
     };
     let is_binary = f.is_binary;
     let binary_key = key.clone();
-    let is_markdown = !is_binary
-        && std::path::Path::new(&f.path.relative_path)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                ["md", "markdown", "mdown", "mkd", "mkdn"]
-                    .iter()
-                    .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-            });
+    let is_markdown = is_markdown && searchable;
     let show_rendered = Memo::new(move |_| is_markdown && markdown_rendered.get());
     let markdown_html = is_markdown.then(|| crate::markdown::render_markdown(&content));
 
@@ -296,7 +306,7 @@ fn FileViewLoaded(
     let perf_key = format!("file:{}", f.path.relative_path);
     crate::perf::log_phase("file_open", "mount", &perf_key, "");
     let lines_t0 = crate::perf::now_ms();
-    let (find_state, lines) = FindState::from_file(&content);
+    let lines = FileLines::new(&content);
     let total = lines.len();
     let lines_dt = crate::perf::now_ms() - lines_t0;
     crate::perf::log_phase(
@@ -305,7 +315,6 @@ fn FileViewLoaded(
         &perf_key,
         &format!(" lines={total} took={lines_dt:.1}ms"),
     );
-    provide_context(find_state.clone());
 
     // Async syntax highlighting. We do *zero* sync syntect work on
     // mount — even tokenizing 40 lines of Rust costs ~700ms in
@@ -514,26 +523,36 @@ fn FileViewLoaded(
     // one-shot consumption of a goto request — see below).
     let geometry_measured = RwSignal::new(false);
 
-    // Skip the saved-scroll restore when a goto already seeded the scroll.
+    // The first extent uses estimated row heights and may clamp a saved
+    // position near EOF. Restore once the measured extent is in the DOM.
     let restored_initial_scroll = std::rc::Rc::new(std::cell::Cell::new(initial_goto.is_some()));
-    let restored_initial_scroll_for_effect = restored_initial_scroll.clone();
-    let pre_ref_for_restore = pre_ref;
+    let restored_for_effect = restored_initial_scroll.clone();
     let state_for_restore = state.clone();
     Effect::new(move |_| {
-        if show_rendered.get() || restored_initial_scroll_for_effect.get() {
+        if show_rendered.get()
+            || restored_for_effect.get()
+            || (total != 0 && !geometry_measured.get())
+        {
             return;
         }
         let Some(saved) = initial_scroll_state else {
             return;
         };
-        let Some(el) = pre_ref_for_restore.get() else {
+        let Some(el) = pre_ref.get() else {
             return;
         };
-        restored_initial_scroll_for_effect.set(true);
-        el.set_scroll_top(saved.scroll_top);
-        scroll_top.set(el.scroll_top() as f64);
-        let element: web_sys::Element = el.clone().unchecked_into();
-        state_for_restore.save_tab_scroll_state(tab_id, tab_scroll_state_from_element(&element));
+        let restored = restored_for_effect.clone();
+        let state = state_for_restore.clone();
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            leptos::task::tick().await;
+            if restored.replace(true) {
+                return;
+            }
+            el.set_scroll_top(saved.scroll_top);
+            scroll_top.set(el.scroll_top() as f64);
+            let element: web_sys::Element = el.unchecked_into();
+            state.save_tab_scroll_state(tab_id, tab_scroll_state_from_element(&element));
+        });
     });
 
     type GeometryObserver = Option<(web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>)>;
@@ -581,7 +600,7 @@ fn FileViewLoaded(
                 if lh > 0.0 && (line_height.get_untracked() - lh).abs() > 0.5 {
                     line_height.set(lh);
                 }
-                if !measure_logged.get() {
+                if lh > 0.0 && vh > 0.0 && !measure_logged.get() {
                     measure_logged.set(true);
                     // Signal the goto re-snap Effect that the real line height is
                     // now known so it can correct + consume the request.
@@ -678,6 +697,7 @@ fn FileViewLoaded(
     // so the user can freely scroll afterwards without this Effect fighting them.
     let pre_ref_for_goto = pre_ref;
     let state_for_goto_scroll = state.clone();
+    let restored_for_goto = restored_initial_scroll.clone();
     Effect::new(move |_| {
         if show_rendered.get() {
             return;
@@ -690,6 +710,7 @@ fn FileViewLoaded(
         let Some(el) = pre_ref_for_goto.get() else {
             return;
         };
+        restored_for_goto.set(true);
         let target = (line.saturating_sub(1) as f64) * lh;
         el.set_scroll_top(target as i32);
         scroll_top.set(el.scroll_top() as f64);
@@ -882,7 +903,9 @@ fn FileViewLoaded(
             return (0, total);
         }
         let lh = line_height.get();
-        let st = scroll_top.get();
+        // A saved offset beyond the estimated height must still render
+        // rows for the first measurement, even after the file shrinks.
+        let st = scroll_top.get().min(total as f64 * lh);
         let vh = viewport_height.get();
         let start_f = ((st - OVERSCAN_LINES * lh) / lh).floor().max(0.0);
         let end_f = ((st + vh + OVERSCAN_LINES * lh) / lh)
@@ -891,17 +914,34 @@ fn FileViewLoaded(
         (start_f as usize, end_f as usize)
     });
 
-    let reveal = Callback::new(move |index: usize| {
-        if let Some(port) = pre_ref.get() {
-            reveal_match(
-                port.unchecked_into(),
-                scroll_top,
-                line_height.get(),
-                index as f64 * line_height.get(),
-                index,
-            );
+    let reveal = move |index: usize| {
+        let Some(port) = pre_ref.get() else {
+            return false;
+        };
+        if !geometry_measured.get() {
+            return false;
         }
-    });
+        viewport_height.track();
+        let height = line_height.get_untracked();
+        let revealed = reveal_match(
+            port.unchecked_into(),
+            scroll_top,
+            height,
+            index as f64 * height,
+            index,
+            Some(tab_id),
+        );
+        if revealed {
+            restored_initial_scroll.set(true);
+        }
+        revealed
+    };
+    if searchable {
+        find_state.bind(
+            Signal::stored(crate::line_source::LineSource::File(lines.clone())),
+            reveal,
+        );
+    }
     let find_bar_open = state.find_bar_open;
     let center_zone = state.center_zone;
     Effect::new(move |_| {
@@ -1143,13 +1183,6 @@ fn FileViewLoaded(
                                             {message}
                                         </div>
                                     })
-                            }}
-                            {move || {
-                                if find_bar_open.get() && !show_rendered.get() {
-                                    Some(view! { <FindBar reveal=reveal /> })
-                                } else {
-                                    None
-                                }
                             }}
                             {markdown_html.map(|html| view! {
                                 <div
@@ -2278,10 +2311,27 @@ mod wasm_tests {
             r#"
             (function() {
                 window.__test_send_calls = [];
+                const sent = new EventTarget();
+                const counts = new Map();
+                window.__test_send_calls.after = (kind, n) => new Promise(resolve => {
+                    function ready() {
+                        if (counts.get(kind) >= n) {
+                            sent.removeEventListener(kind, ready);
+                            resolve();
+                        }
+                    }
+                    sent.addEventListener(kind, ready);
+                    ready();
+                });
                 window.__TAURI__ = window.__TAURI__ || {};
                 window.__TAURI__.core = window.__TAURI__.core || {};
                 window.__TAURI__.core.invoke = function(cmd, args) {
                     window.__test_send_calls.push([cmd, JSON.stringify(args || {})]);
+                    if (cmd === "send_host_line") {
+                        const kind = JSON.parse(args.line).kind;
+                        counts.set(kind, (counts.get(kind) || 0) + 1);
+                        sent.dispatchEvent(new Event(kind));
+                    }
                     return Promise.resolve();
                 };
                 window.__TAURI__.event = window.__TAURI__.event || {};
@@ -2529,14 +2579,36 @@ mod wasm_tests {
         let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
     }
 
-    async fn wait_ms(ms: i32) {
-        let promise = js_sys::Promise::new(&mut |resolve, _reject| {
-            web_sys::window()
-                .unwrap()
-                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
-                .unwrap();
-        });
-        let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+    async fn wait_for_row(pre: &web_sys::Element, selector: &str) {
+        let found = js_sys::Function::new_with_args(
+            "pre, selector",
+            r#"return new Promise(resolve => {
+                const ready = () => pre.querySelector(selector);
+                const observer = new MutationObserver(() => {
+                    if (ready()) { observer.disconnect(); resolve(); }
+                });
+                observer.observe(pre, {childList: true, subtree: true, attributes: true});
+                if (ready()) { observer.disconnect(); resolve(); }
+            });"#,
+        )
+        .call2(&wasm_bindgen::JsValue::NULL, pre.as_ref(), &selector.into())
+        .unwrap()
+        .dyn_into::<js_sys::Promise>()
+        .unwrap();
+        wasm_bindgen_futures::JsFuture::from(found).await.unwrap();
+    }
+
+    async fn after_frame(kind: &str, count: u32) {
+        let after = js_sys::eval("window.__test_send_calls.after")
+            .unwrap()
+            .dyn_into::<js_sys::Function>()
+            .unwrap();
+        let sent = after
+            .call2(&wasm_bindgen::JsValue::NULL, &kind.into(), &count.into())
+            .unwrap()
+            .dyn_into::<js_sys::Promise>()
+            .unwrap();
+        wasm_bindgen_futures::JsFuture::from(sent).await.unwrap();
     }
 
     #[wasm_bindgen_test]
@@ -3278,6 +3350,41 @@ mod wasm_tests {
         assert_eq!(row.text_content().unwrap_or_default(), "old contents");
 
         let state = captured.borrow().clone().unwrap();
+        state.find_bar_open.set(true);
+        next_tick().await;
+        let find_input = || {
+            container
+                .query_selector("[aria-label='Find']")
+                .unwrap()
+                .unwrap()
+                .dyn_into::<web_sys::HtmlInputElement>()
+                .unwrap()
+        };
+        let count = || {
+            container
+                .query_selector(".find-count")
+                .unwrap()
+                .unwrap()
+                .text_content()
+                .unwrap()
+        };
+        container
+            .query_selector("[aria-label='Regex']")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<HtmlElement>()
+            .unwrap()
+            .click();
+        let field = find_input();
+        field.set_value("n.w");
+        field
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        next_tick().await;
+        assert_eq!(count(), "0/0");
+        field.focus().unwrap();
+        field.set_selection_range(1, 2).unwrap();
+
         state.code_intel_focus.set(Some(FileFocus {
             tab: TabId(20_040),
             key: file_key(path.clone()),
@@ -3296,9 +3403,13 @@ mod wasm_tests {
             );
         });
 
-        for _ in 0..5 {
-            next_tick().await;
-        }
+        next_tick().await;
+        let refreshed = find_input();
+        assert!(refreshed.matches(":focus").unwrap());
+        assert_eq!(refreshed.value(), "n.w");
+        assert_eq!(refreshed.selection_start().unwrap(), Some(1));
+        assert_eq!(refreshed.selection_end().unwrap(), Some(2));
+        assert_eq!(count(), "1/1");
         let row = container
             .query_selector(".file-line-code")
             .unwrap()
@@ -3316,6 +3427,55 @@ mod wasm_tests {
                 version: ProjectFileVersion(2),
             }),
             "same-path remount must advance keyboard code-intel focus to the rendered version"
+        );
+
+        refreshed.set_value("file");
+        refreshed
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        state.find_bar_open.set(false);
+        next_tick().await;
+        state.open_files.update(|files| {
+            let file = files.get_mut(&file_key(path.clone())).unwrap();
+            file.version = ProjectFileVersion(3);
+            file.contents = Some("new file".to_owned());
+        });
+        next_tick().await;
+        assert!(
+            container
+                .query_selector(".find-hit-active,.find-hit")
+                .unwrap()
+                .is_none()
+        );
+        state.find_bar_open.set(true);
+        next_tick().await;
+        assert_eq!(count(), "1/1");
+        state.open_files.update(|files| {
+            let file = files.get_mut(&file_key(path)).unwrap();
+            file.is_binary = true;
+            file.contents = Some(serde_json::to_string(&ProjectBinaryFilePayload {
+                mime_type: "image/png".to_owned(),
+                size_bytes: 68,
+                data_base64: Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_owned()),
+                preview_error: None,
+            }).unwrap());
+            file.version = ProjectFileVersion(4);
+        });
+        next_tick().await;
+        let preview = container
+            .query_selector("[aria-label='Binary file preview'] img")
+            .unwrap()
+            .expect("image preview on text to binary refresh");
+        let image = preview.dyn_into::<web_sys::HtmlImageElement>().unwrap();
+        wasm_bindgen_futures::JsFuture::from(image.decode())
+            .await
+            .unwrap();
+        assert_eq!((image.natural_width(), image.natural_height()), (1, 1));
+        assert!(
+            container
+                .query_selector("[aria-label='Find']")
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -3398,7 +3558,7 @@ mod wasm_tests {
         }
         let (state, primary, secondary, resource_key) =
             captured.borrow().clone().expect("captured state");
-        wait_ms(VISIBLE_RANGE_DEBOUNCE_MS + 50).await;
+        after_frame("code_intel_set_visible_range", 2).await;
         let visible_routes = recorded_code_intel_routes("code_intel_set_visible_range");
         assert!(
             visible_routes.len() >= 2,
@@ -3413,6 +3573,28 @@ mod wasm_tests {
                 )
         }));
 
+        state.find_bar_open.set(true);
+        next_tick().await;
+        let field = |pane: &str| {
+            container
+                .query_selector(&format!("#{pane}-file [aria-label='Find']"))
+                .unwrap()
+                .unwrap()
+                .dyn_into::<web_sys::HtmlInputElement>()
+                .unwrap()
+        };
+        let first = field("primary");
+        let second = field("secondary");
+        for (input, query) in [(&first, "line 0"), (&second, "original line 0")] {
+            input.set_value(query);
+            input
+                .dispatch_event(&web_sys::Event::new("input").unwrap())
+                .unwrap();
+        }
+        next_tick().await;
+        first.set_selection_range(1, 3).unwrap();
+        second.focus().unwrap();
+        second.set_selection_range(0, 8).unwrap();
         state.open_files.update(|files| {
             files.insert(
                 resource_key.clone(),
@@ -3425,9 +3607,32 @@ mod wasm_tests {
                 },
             );
         });
-        for _ in 0..5 {
-            next_tick().await;
+        next_tick().await;
+        for (pane, value, start, end) in [
+            ("primary", "line 0", 1, 3),
+            ("secondary", "original line 0", 0, 8),
+        ] {
+            let input = field(pane);
+            assert_eq!(input.value(), value);
+            assert_eq!(input.selection_start().unwrap(), Some(start));
+            assert_eq!(input.selection_end().unwrap(), Some(end));
         }
+        let active = container
+            .owner_document()
+            .unwrap()
+            .active_element()
+            .unwrap();
+        assert!(field("secondary").matches(":focus").unwrap());
+        let typing = active.dyn_into::<web_sys::HtmlInputElement>().unwrap();
+        typing.set_range_text("updated").unwrap();
+        typing
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        next_tick().await;
+        assert_eq!(field("secondary").value(), "updated line 0");
+        assert_eq!(field("primary").value(), "line 0");
+        state.find_bar_open.set(false);
+        next_tick().await;
         for selector in ["#primary-file", "#secondary-file"] {
             let text = container
                 .query_selector(selector)
@@ -3443,7 +3648,7 @@ mod wasm_tests {
         }
 
         mousemove_code_utf16_col_in(&container, "#secondary-file .file-line-code", 0);
-        wait_ms(HOVER_DEBOUNCE_MS + 50).await;
+        after_frame("code_intel_hover", 1).await;
         let secondary_hover = state
             .code_intel_hover
             .get_untracked()
@@ -3452,7 +3657,7 @@ mod wasm_tests {
         assert_eq!(secondary_hover.key, resource_key);
 
         mousemove_code_utf16_col_in(&container, "#primary-file .file-line-code", 0);
-        wait_ms(HOVER_DEBOUNCE_MS + 50).await;
+        after_frame("code_intel_hover", 2).await;
         let primary_hover = state
             .code_intel_hover
             .get_untracked()
@@ -3652,7 +3857,7 @@ mod wasm_tests {
             }
         });
         next_tick().await;
-        wait_ms(VISIBLE_RANGE_DEBOUNCE_MS + 50).await;
+        after_frame("code_intel_set_visible_range", 2).await;
 
         let text = |selector: &str| {
             container
@@ -3703,7 +3908,7 @@ mod wasm_tests {
         assert!(!text("#project-b-file").contains("alpha"));
 
         mousemove_code_utf16_col_in(&container, "#project-a-file .file-line-code", 0);
-        wait_ms(HOVER_DEBOUNCE_MS + 50).await;
+        after_frame("code_intel_hover", 1).await;
         let hover_a = state
             .code_intel_hover
             .get_untracked()
@@ -3711,7 +3916,7 @@ mod wasm_tests {
         assert_eq!((hover_a.tab, hover_a.key), (tab_a, key_a.clone()));
 
         mousemove_code_utf16_col_in(&container, "#project-b-file .file-line-code", 0);
-        wait_ms(HOVER_DEBOUNCE_MS + 50).await;
+        after_frame("code_intel_hover", 2).await;
         let hover_b = state
             .code_intel_hover
             .get_untracked()
@@ -4178,24 +4383,7 @@ mod wasm_tests {
         pre.dispatch_event(&web_sys::Event::new("scroll").unwrap())
             .unwrap();
         next_tick().await;
-        let highlighted = js_sys::Function::new_with_args(
-            "pre",
-            r#"return new Promise(resolve => {
-                const ready = () => pre.querySelector("[data-find-idx='4999'] code span[style]");
-                const observer = new MutationObserver(() => {
-                    if (ready()) { observer.disconnect(); resolve(); }
-                });
-                observer.observe(pre, {childList: true, subtree: true});
-                if (ready()) { observer.disconnect(); resolve(); }
-            });"#,
-        )
-        .call1(&wasm_bindgen::JsValue::NULL, pre.as_ref())
-        .unwrap()
-        .dyn_into::<js_sys::Promise>()
-        .unwrap();
-        wasm_bindgen_futures::JsFuture::from(highlighted)
-            .await
-            .unwrap();
+        wait_for_row(&pre, "[data-find-idx='4999'] code span[style]").await;
         assert_populated_file_view(&pre, total_lines);
         pre.set_scroll_top(45_000);
         pre.dispatch_event(&web_sys::Event::new("scroll").unwrap())
@@ -4497,8 +4685,10 @@ mod wasm_tests {
 
         let container = make_container();
         let mount_path = path.clone();
+        let files = StoredValue::new(None);
         let _handle = mount_to(container.clone(), move || {
             let state = AppState::new();
+            files.set_value(Some(state.open_files));
             state.find_bar_open.set(true);
             let file_path = mount_path.clone();
             state.open_files.update(|files| {
@@ -4598,6 +4788,73 @@ mod wasm_tests {
             let viewport = port.get_bounding_client_rect();
             assert!(rect.top() >= viewport.top() && rect.bottom() <= viewport.bottom());
         }
+
+        let row_height = port
+            .query_selector(".find-hit-active")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<HtmlElement>()
+            .unwrap()
+            .offset_height();
+        port.set_scroll_top(4750 * row_height);
+        port.dispatch_event(&web_sys::Event::new("scroll").unwrap())
+            .unwrap();
+        next_tick().await;
+        files.get_value().unwrap().update(|open| {
+            let file = open.get_mut(&file_key(path.clone())).unwrap();
+            file.version = ProjectFileVersion(2);
+            file.contents.as_mut().unwrap().push_str("\nappended");
+        });
+        next_tick().await;
+        let refreshed = container
+            .query_selector(".file-view-content")
+            .unwrap()
+            .unwrap();
+        let row = refreshed
+            .query_selector("[data-find-idx='4751']")
+            .unwrap()
+            .expect("a passive refresh must not navigate back to hit 40");
+        let rect = row.get_bounding_client_rect();
+        let viewport = refreshed.get_bounding_client_rect();
+        assert!(rect.top() >= viewport.top() && rect.bottom() <= viewport.bottom());
+        container
+            .query_selector("[aria-label='Next match']")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<HtmlElement>()
+            .unwrap()
+            .click();
+        // Replace the body after publication but before a native scroll
+        // event. The user must still be reading the newly selected hit.
+        wait_for_row(&refreshed, ".find-hit-active").await;
+        assert_eq!(
+            refreshed
+                .query_selector(".find-hit-active")
+                .unwrap()
+                .unwrap()
+                .text_content()
+                .unwrap(),
+            "hit 4600"
+        );
+        files.get_value().unwrap().update(|open| {
+            let file = open.get_mut(&file_key(path)).unwrap();
+            file.version = ProjectFileVersion(3);
+            file.contents.as_mut().unwrap().push_str("\nmore");
+        });
+        next_tick().await;
+        let port = container
+            .query_selector(".file-view-content")
+            .unwrap()
+            .unwrap();
+        let hit = port.query_selector(".find-hit-active").unwrap().unwrap();
+        assert_eq!(hit.text_content().unwrap(), "hit 4600");
+        let rect = hit.get_bounding_client_rect();
+        let viewport = port.get_bounding_client_rect();
+        assert!(
+            rect.height() > 0.0
+                && rect.top() >= viewport.top()
+                && rect.bottom() <= viewport.bottom()
+        );
     }
 
     /// The byte-offset-under-caret computation over a **real rendered DOM** with
@@ -5339,7 +5596,7 @@ mod wasm_tests {
         next_tick().await;
         let state = captured.borrow().clone().unwrap();
         mousemove_code_utf16_col(&container, 3);
-        wait_ms(HOVER_DEBOUNCE_MS + 50).await;
+        after_frame("code_intel_hover", 1).await;
         next_tick().await;
 
         let hover_id = state

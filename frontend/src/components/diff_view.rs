@@ -321,11 +321,7 @@ pub fn DiffView(
     /// payload's files filtered to `path` if non-empty.
     #[prop(optional)]
     frozen_payload: Option<Memo<Option<Vec<ProjectGitDiffPayload>>>>,
-    #[prop(optional)] on_gutter_pointer_down: Option<GutterPointerDownFn>,
-    #[prop(optional)] line_extra_class: Option<LineExtraClassFn>,
-    #[prop(optional)] gutter_action_for_file_header: Option<GutterActionFileHeaderFn>,
-    #[prop(optional)] decoration_below_line: Option<DecorationLineFn>,
-    #[prop(optional)] decoration_below_file_header: Option<DecorationFileHeaderFn>,
+    #[prop(optional)] decorations: Signal<DiffDecorations>,
 ) -> impl IntoView {
     let state = expect_context::<AppState>();
 
@@ -333,14 +329,6 @@ pub fn DiffView(
     // a review's frozen snapshot and wants the chrome that doesn't apply
     // (LAYOUT toggle, CONTEXT toggle, scope badge) suppressed.
     let review_mode = frozen_payload.is_some();
-
-    let decorations = DiffDecorations {
-        gutter_pointer_down: on_gutter_pointer_down,
-        line_extra_class,
-        gutter_action_for_file_header,
-        decoration_below_line,
-        decoration_below_file_header,
-    };
 
     // Live diffs are keyed by the tab's explicit project identity (+ root,
     // scope, path). `None` only in frozen-payload mode, which reads the
@@ -518,11 +506,12 @@ pub fn DiffView(
             .with(|errors| errors.get(key).cloned())
     };
     let content_revision = revision.clone();
+    let find_state = FindState::new(state.find_bar_open);
     view! {
         <div class="diff-view">
             {(!review_mode).then(|| view! { <DiffToolbar /> })}
+            <FindBar find=find_state.clone() />
             {move || {
-                let decorations = decorations.clone();
                 if let Some(message) = diff_error() {
                     return view! {
                         <div class="diff-empty" role="alert" data-test="diff-request-error">
@@ -538,9 +527,10 @@ pub fn DiffView(
                     }.into_any(),
                     Some(dv) => view! {
                         <DiffContent
+                            find_state=find_state.clone()
                             tab_id=tab_id
                             diff=dv
-                            decorations=decorations
+                            decorations=decorations.get()
                             host_id=content_host_id.clone()
                             project_id=content_project_id.clone()
                             revision=content_revision.clone()
@@ -659,77 +649,51 @@ pub fn ReviewableDiffView(
     // record loss / reconnect.
     crate::components::review_view::subscribe_review_reactive(&state, draft);
 
-    // The tab's own identity, forwarded to `DiffView` so the live diff body
-    // and any context-mode refetch stay bound to this project (not the review
-    // host, and not the active project).
-    let dv_host = host_id.clone();
-    let dv_project = project_id.clone();
-    let dv_revision = revision.clone();
+    let review_revision = revision.clone();
+    let decorations = Signal::derive(move || {
+        let Some((review_host, review_id)) = draft.get() else {
+            return DiffDecorations::default();
+        };
+        let hooks = build_review_decorations(
+            composer,
+            drag_selection,
+            review_id,
+            review_host,
+            is_draft,
+            match scope {
+                ProjectDiffScope::Unstaged => protocol::ReviewTarget::UnstagedDiff,
+                ProjectDiffScope::Staged => protocol::ReviewTarget::StagedDiff,
+                ProjectDiffScope::Uncommitted => match &review_revision {
+                    ProjectDiffRevision::CommittedRange { base_oid, tip_oid } => {
+                        protocol::ReviewTarget::CommittedDiff {
+                            base_oid: base_oid.clone(),
+                            tip_oid: tip_oid.clone(),
+                        }
+                    }
+                    ProjectDiffRevision::WorkingTree => unreachable!(),
+                },
+            },
+        );
+        DiffDecorations {
+            gutter_pointer_down: Some(hooks.gutter_pointer_down),
+            line_extra_class: Some(hooks.line_extra_class),
+            gutter_action_for_file_header: Some(hooks.gutter_action_for_file_header),
+            decoration_below_line: Some(hooks.decoration_below_line),
+            decoration_below_file_header: Some(hooks.decoration_below_file_header),
+        }
+    });
     view! {
         <div class="reviewable-diff">
-            {move || {
-                let root = root.clone();
-                let path = path.clone();
-                let dv_host = dv_host.clone();
-                let dv_project = dv_project.clone();
-                let revision = dv_revision.clone();
-                match draft.get() {
-                    // `review_host` is the *review's* host (used for comment
-                    // actions); the DiffView still keys off the *tab's*
-                    // `dv_host`/`dv_project` identity.
-                    Some((review_host, review_id)) => {
-                        let decorations = build_review_decorations(
-                            composer,
-                            drag_selection,
-                            review_id,
-                            review_host,
-                            is_draft,
-                            match scope {
-                                ProjectDiffScope::Unstaged => protocol::ReviewTarget::UnstagedDiff,
-                                ProjectDiffScope::Staged => protocol::ReviewTarget::StagedDiff,
-                                ProjectDiffScope::Uncommitted => match &revision {
-                                    ProjectDiffRevision::CommittedRange { base_oid, tip_oid } => {
-                                        protocol::ReviewTarget::CommittedDiff {
-                                            base_oid: base_oid.clone(),
-                                            tip_oid: tip_oid.clone(),
-                                        }
-                                    }
-                                    ProjectDiffRevision::WorkingTree => unreachable!(),
-                                },
-                            },
-                        );
-                        view! {
-                            <DiffView
-                                tab_id=tab_id
-                                host_id=dv_host
-                                project_id=dv_project
-                                root=root
-                                scope=scope
-                                revision=revision
-                                path=path
-                                on_gutter_pointer_down=decorations.gutter_pointer_down
-                                line_extra_class=decorations.line_extra_class
-                                gutter_action_for_file_header=decorations.gutter_action_for_file_header
-                                decoration_below_line=decorations.decoration_below_line
-                                decoration_below_file_header=decorations.decoration_below_file_header
-                            />
-                        }
-                        .into_any()
-                    }
-                    None => view! {
-                        <DiffView
-                            tab_id=tab_id
-                            host_id=dv_host
-                            project_id=dv_project
-                            root=root
-                            scope=scope
-                            revision=revision
-                            path=path
-                        />
-                    }
-                    .into_any(),
-                }
-            }}
+            <DiffView
+                tab_id=tab_id
+                host_id=host_id
+                project_id=project_id
+                root=root
+                scope=scope
+                revision=revision
+                path=path
+                decorations=decorations
+            />
         </div>
     }
     .into_any()
@@ -1356,6 +1320,7 @@ fn maybe_request_diff_hover(
 
 #[component]
 fn DiffContent(
+    find_state: FindState,
     tab_id: Option<TabId>,
     diff: DiffViewState,
     decorations: DiffDecorations,
@@ -1470,26 +1435,35 @@ fn DiffContent(
         ))
     });
     let windowed = Memo::new(move |_| layout.get().windowed);
-    let reveal = Callback::new(move |index: usize| {
-        let Some(port) = scroll_ref.get() else { return };
-        let Some(&(file, row)) = layout.get_untracked().search_rows.get(index) else {
-            return;
+    let restored_initial_scroll = std::rc::Rc::new(std::cell::Cell::new(false));
+    let restored_for_find = restored_initial_scroll.clone();
+    let layout_published = RwSignal::new(false);
+    let reveal = move |index: usize| {
+        if !layout_published.get() {
+            return false;
+        }
+        let Some(port) = scroll_ref.get() else {
+            return false;
         };
-        // Wait for the first measurement only. Tracking later height changes
-        // (e.g. a thread leaving the window) would undo a manual scroll.
-        let Some(top) = untrack(|| scroll_ctx.file_top(file)) else {
-            scroll_ctx.file_tops.track();
-            return;
+        let (file, row) = layout.get_untracked().search_rows[index];
+        let Some(top) = scroll_ctx.file_top(file) else {
+            return false;
         };
+        viewport_height.track();
         let height = line_height.get_untracked();
-        reveal_match(
+        let revealed = reveal_match(
             port.unchecked_into(),
             scroll_top,
             height,
             top + row as f64 * height,
             index,
+            tab_id,
         );
-    });
+        if revealed {
+            restored_for_find.set(true);
+        }
+        revealed
+    };
     let per_file_expand: Memo<Arc<std::collections::HashMap<String, FileExpandUi>>> =
         Memo::new(move |_| {
             Arc::new(
@@ -1586,9 +1560,10 @@ fn DiffContent(
         }
         Arc::new(lines)
     });
-    let find_state = FindState::from_source_fn(move || {
-        crate::line_source::LineSource::Owned(search_lines.get())
-    });
+    find_state.bind(
+        Signal::derive(move || crate::line_source::LineSource::Owned(search_lines.get())),
+        reveal,
+    );
     provide_context(find_state);
 
     let prep_dt = crate::perf::now_ms() - mount_t0;
@@ -1605,7 +1580,6 @@ fn DiffContent(
         &format!(" lines={total_lines} took={prep_dt:.1}ms"),
     );
 
-    let restored_initial_scroll = std::rc::Rc::new(std::cell::Cell::new(false));
     let restored_initial_scroll_for_effect = restored_initial_scroll.clone();
     let scroll_ref_for_restore = scroll_ref;
     let state_for_restore = state.clone();
@@ -1723,9 +1697,15 @@ fn DiffContent(
         line_height.track();
         viewport_height.track();
         window_body_ref.track();
+        if !geometry_measured.get() {
+            return;
+        }
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             leptos::task::tick().await;
             scroll_ctx.measure_body();
+            if !layout_published.get_untracked() {
+                layout_published.set(true);
+            }
         });
     });
 
@@ -2002,13 +1982,6 @@ fn DiffContent(
                         </div>
                     })
                 })
-            }}
-            {move || {
-                if state.find_bar_open.get() {
-                    Some(view! { <FindBar reveal=reveal /> })
-                } else {
-                    None
-                }
             }}
             <div
                 // Reactive *class*, not style: `install_scrollport_width_observer`
@@ -5798,8 +5771,10 @@ mod wasm_tests {
             let mount_root = root.clone();
             let mount_path = path.clone();
             let mount_diff = diff.clone();
+            let contents = StoredValue::new(None);
             let handle = mount_to(container.clone(), move || {
                 let state = AppState::new();
+                contents.set_value(Some(state.diff_contents));
                 state.find_bar_open.set(true);
                 state.diff_view_mode.set(mode);
                 state.diff_contents.update(|d| {
@@ -5886,6 +5861,19 @@ mod wasm_tests {
                     .text_content()
                     .unwrap(),
                 added
+            );
+            contents.get_value().unwrap().update(|diffs| {
+                let file = &mut diffs.values_mut().next().unwrap().files[0];
+                file.hunks[0].lines[1].text = "updated // def".to_owned();
+            });
+            next_tick().await;
+            let highlights: String = query_all(&container, ".find-inline-match")
+                .into_iter()
+                .filter_map(|el| el.text_content())
+                .collect();
+            assert_eq!(
+                highlights, "def",
+                "a refresh re-runs the current regex against the new diff"
             );
             drop(handle);
             container.remove();
@@ -8198,10 +8186,12 @@ mod wasm_tests {
 
         let container = make_container();
         let mount_root = root.clone();
-        let mount_path = "big.rs".to_owned();
+        let mount_path = String::new();
+        let contents = StoredValue::new(None);
         let _handle = mount_to(container.clone(), move || {
             let state = AppState::new();
             state.find_bar_open.set(true);
+            contents.set_value(Some(state.diff_contents));
             state.diff_contents.update(|d| {
                 d.insert(
                     crate::state::DiffKey::new(
@@ -8211,7 +8201,13 @@ mod wasm_tests {
                         scope,
                         mount_path.clone(),
                     ),
-                    diff.clone(),
+                    DiffViewState::for_request(
+                        None,
+                        mount_root.clone(),
+                        scope,
+                        None,
+                        DiffContextMode::Hunks,
+                    ),
                 );
             });
             provide_context(state);
@@ -8222,12 +8218,33 @@ mod wasm_tests {
                     root=mount_root.clone()
                     scope=scope
                     path=mount_path.clone()
-                    on_gutter_pointer_down=pointer_down.clone()
-                    decoration_below_line=line_decoration.clone()
+                    decorations=Signal::stored(DiffDecorations {
+                        gutter_pointer_down: Some(pointer_down.clone()),
+                        decoration_below_line: Some(line_decoration.clone()),
+                        ..Default::default()
+                    })
                 />
             }
         });
         next_tick().await;
+        assert!(container.inner_text().contains("Loading diff"));
+
+        let input = container
+            .query_selector("[aria-label='Find']")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<web_sys::HtmlInputElement>()
+            .unwrap();
+        input.set_value("line 1777");
+        input
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        next_tick().await;
+        contents.get_value().unwrap().update(|diffs| {
+            *diffs.values_mut().next().unwrap() = diff;
+        });
+        next_tick().await;
+        next_frame().await;
         next_tick().await;
 
         let rendered = container.query_selector_all(".diff-line").unwrap().length() as usize;
@@ -8274,19 +8291,6 @@ mod wasm_tests {
             .expect("canonical gutter should be clickable when callback set");
         let _ = canonical_gutter;
 
-        let input = container
-            .query_selector("[aria-label='Find']")
-            .unwrap()
-            .unwrap()
-            .dyn_into::<web_sys::HtmlInputElement>()
-            .unwrap();
-        input.set_value("line 1777");
-        input
-            .dispatch_event(&web_sys::Event::new("input").unwrap())
-            .unwrap();
-        next_tick().await;
-        next_frame().await;
-        next_tick().await;
         let hit = container
             .query_selector(".find-hit-active")
             .unwrap()
@@ -9220,8 +9224,11 @@ mod wasm_tests {
     async fn submitted_record_with_stale_draft_summary_drops_overlay() {
         ensure_styles_loaded();
         let container = make_container();
+        let reviews = StoredValue::new(None);
         let handle = mount_to(container.clone(), move || {
             let state = AppState::new();
+            state.find_bar_open.set(true);
+            reviews.set_value(Some(state.reviews));
             state
                 .active_project
                 .set(Some(crate::state::ActiveProjectRef {
@@ -9242,15 +9249,13 @@ mod wasm_tests {
                 );
             });
             // Stale Draft summary built while the review is still Draft...
-            let mut review = draft_review("src/foo.rs", 2, "should be hidden");
+            let review = draft_review("src/foo.rs", 2, "should be hidden");
             state.review_summaries.update(|m| {
                 m.insert(
                     protocol::ProjectId("proj-1".to_owned()),
                     vec![summary_for(&review)],
                 );
             });
-            // ...but the live full record has already been Submitted.
-            review.status = protocol::ReviewStatus::Submitted { submitted_at_ms: 1 };
             state.reviews.update(|m| {
                 m.insert(review.id.clone(), review);
             });
@@ -9270,6 +9275,45 @@ mod wasm_tests {
         next_tick().await;
         next_tick().await;
 
+        assert!(
+            container
+                .text_content()
+                .unwrap()
+                .contains("should be hidden")
+        );
+        click_in(&container, "[aria-label='Regex']");
+        let input = container
+            .query_selector("[aria-label='Find']")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<web_sys::HtmlInputElement>()
+            .unwrap();
+        input.set_value("let . =");
+        input
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        next_tick().await;
+        click_in(&container, "[aria-label='Next match']");
+        input.focus().unwrap();
+        input.set_selection_range(4, 5).unwrap();
+        reviews.get_value().unwrap().update(|live| {
+            live.values_mut().next().unwrap().status =
+                protocol::ReviewStatus::Submitted { submitted_at_ms: 1 };
+        });
+        next_tick().await;
+        assert!(input.matches(":focus").unwrap());
+        assert_eq!(input.value(), "let . =");
+        assert_eq!(input.selection_start().unwrap(), Some(4));
+        assert_eq!(input.selection_end().unwrap(), Some(5));
+        assert_eq!(
+            container
+                .query_selector(".find-count")
+                .unwrap()
+                .unwrap()
+                .text_content()
+                .unwrap(),
+            "2/2"
+        );
         let text = container.text_content().unwrap_or_default();
         assert!(
             !text.contains("should be hidden"),
