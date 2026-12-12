@@ -3709,6 +3709,8 @@ where
 
     'outer: for root in &roots {
         let root_path = Path::new(&root.0);
+        #[cfg(feature = "test-support")]
+        scan_test_support::run(root_path, scan_test_support::ScanPoint::SearchStarted);
         let respect_ignore = !payload.include_ignored;
         let mut builder = WalkBuilder::new(root_path);
         builder
@@ -4406,6 +4408,7 @@ pub mod scan_test_support {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum ScanPoint {
         ActorStarting,
+        SearchStarted,
         Metadata,
         ReadDirectory,
         FileRefreshSettled,

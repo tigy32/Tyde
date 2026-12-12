@@ -50,9 +50,16 @@ pub fn SearchPanel() -> impl IntoView {
             let my_gen = debounce_gen.get_untracked().wrapping_add(1);
             debounce_gen.set(my_gen);
             let state = state.clone();
+            let project = state.active_project_ref_untracked();
+            let search_id = state.search_state.with_untracked(|s| s.active_search_id);
             set_timeout(
                 move || {
-                    if debounce_gen.get_untracked() == my_gen {
+                    if debounce_gen.try_get_untracked() == Some(my_gen)
+                        && state.active_project_ref_untracked() == project
+                        && state
+                            .search_state
+                            .with_untracked(|s| s.active_search_id == search_id)
+                    {
                         start_project_search(&state);
                     }
                 },
@@ -138,6 +145,16 @@ pub fn SearchPanel() -> impl IntoView {
 
     // Per-file collapse state (keyed by the rendered path string).
     let collapsed: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
+    Effect::new(move |_| {
+        state.active_project.track();
+        collapsed.update(HashSet::clear);
+    });
+
+    let folder = Memo::new(move |_| state.search_state.with(|search| search.folder.clone()));
+    let clear_scope = Callback::new({
+        let state = state.clone();
+        move |()| crate::actions::open_search_panel(&state)
+    });
 
     let results_view = {
         let state = state.clone();
@@ -163,6 +180,18 @@ pub fn SearchPanel() -> impl IntoView {
                     on:keydown=on_keydown
                     aria-label="Search project"
                 />
+                {move || folder.get().map(|path| {
+                    let label = format!("{}/{}", crate::state::root_display_name(&path.root), path.relative_path);
+                    let title = format!("Search entire project instead of {label}");
+                    let clear = format!("Clear folder filter: {label}");
+                    view! {
+                        <button type="button" class="find-toggle-btn search-scope"
+                                title=title aria-label=clear
+                                on:click=move |_| clear_scope.run(())>
+                            <span>{label}</span>"×"
+                        </button>
+                    }
+                })}
                 <div class="search-toggles">
                     <button
                         type="button"
@@ -679,6 +708,134 @@ mod wasm_tests {
             "ordinary search navigation must target the focused exact-project occurrence"
         );
         assert_ne!(current_tab, other_tab);
+
+        use protocol::{Envelope, FrameKind, ProjectSearchPayload, StreamPath};
+        let _bridge = crate::wasm_test_support::TauriBridgeGuard::install();
+        let requests = js_sys::eval(
+            r#"(() => {
+            const searches = [];
+            window.__TAURI__.core.invoke = async (cmd, args) => {
+                if (cmd === 'send_host_line' && JSON.parse(args.line).kind === 'project_search')
+                    searches.push(args.line);
+            };
+            return searches;
+        })()"#,
+        )
+        .unwrap()
+        .dyn_into::<js_sys::Array>()
+        .unwrap();
+        let request = |i| -> ProjectSearchPayload {
+            let line = requests.get(i).as_string().expect("search sent");
+            let env: Envelope = serde_json::from_str(&line).unwrap();
+            env.parse_payload().unwrap()
+        };
+        crate::dispatch::clear_host_seqs("host");
+        let stream = StreamPath("/project/current".to_owned());
+        let deliver = |seq, search_id, name| {
+            let frame = Envelope::from_payload(
+                stream.clone(),
+                FrameKind::ProjectSearchResults,
+                seq,
+                &protocol::ProjectSearchResultsPayload {
+                    search_id,
+                    file: file_result(name, &[(1, "needle", (0, 6))], false),
+                },
+            )
+            .unwrap();
+            crate::dispatch::dispatch_envelope(&state, "host", frame);
+        };
+        crate::actions::search_in_folder(&state, path.root.clone(), "src".to_owned());
+        next_tick().await;
+        let scoped = request(0);
+        assert_eq!(scoped.query, "needle");
+        assert_eq!(scoped.roots, [path.root.clone()]);
+        assert_eq!(scoped.path_prefix.as_deref(), Some("src"));
+        deliver(0, scoped.search_id, "src/a.rs");
+        next_tick().await;
+        let filter = container
+            .query_selector("button[aria-label^='Clear folder filter']")
+            .unwrap()
+            .unwrap()
+            .dyn_into::<HtmlElement>()
+            .unwrap();
+        assert!(filter.inner_text().contains("test-root/src"));
+        assert!(container.inner_text().contains("1 result in 1 file"));
+        filter.click();
+        next_tick().await;
+        let all = request(1);
+        assert_eq!(all.query, scoped.query);
+        assert!(all.roots.is_empty() && all.path_prefix.is_none());
+        assert!(!container.inner_text().contains("test-root/src"));
+        deliver(1, scoped.search_id, "src/stale.rs");
+        deliver(2, all.search_id, "src/a.rs");
+        deliver(3, all.search_id, "outside.rs");
+        next_tick().await;
+        assert_eq!(query_count(&container, ".search-match-row"), 2);
+        assert!(container.inner_text().contains("2 results in 2 files"));
+        assert!(container.inner_text().contains("outside.rs"));
+
+        state.switch_active_project(None);
+        next_tick().await;
+        assert_eq!(query_count(&container, ".search-match-row"), 0);
+        assert_eq!(
+            container
+                .query_selector("input")
+                .unwrap()
+                .unwrap()
+                .dyn_into::<web_sys::HtmlInputElement>()
+                .unwrap()
+                .value(),
+            ""
+        );
+        state.switch_active_project(Some(ActiveProjectRef {
+            host_id: "host".to_owned(),
+            project_id: ProjectId("other".to_owned()),
+        }));
+        state.search_state.update(|s| s.query = "needle".to_owned());
+        crate::actions::search_in_folder(&state, path.root, "src".to_owned());
+        next_tick().await;
+        crate::actions::open_search_panel(&state);
+        next_tick().await;
+        let other = request(3);
+        assert!(other.roots.is_empty() && other.path_prefix.is_none());
+        deliver(4, all.search_id, "outside.rs");
+        next_tick().await;
+        assert_eq!(query_count(&container, ".search-match-row"), 0);
+        assert!(!container.inner_text().contains("test-root/src"));
+
+        let reject = |seq, id: u64| {
+            let frame = Envelope::from_payload(
+                StreamPath("/host/host".to_owned()),
+                FrameKind::CommandError,
+                seq,
+                &protocol::CommandErrorPayload {
+                    workbench_reason: None,
+                    context: None,
+                    request_id: Some(id.to_string()),
+                    stream: StreamPath("/project/other".to_owned()),
+                    request_kind: FrameKind::ProjectSearch,
+                    operation: "project_search".to_owned(),
+                    code: protocol::CommandErrorCode::InvalidInput,
+                    message: "Search unavailable".to_owned(),
+                    fatal: false,
+                },
+            )
+            .unwrap();
+            crate::dispatch::dispatch_envelope(&state, "host", frame);
+        };
+        reject(0, request(2).search_id);
+        next_tick().await;
+        assert!(container.inner_text().contains("Searching…"));
+        reject(1, other.search_id);
+        next_tick().await;
+        assert!(container.inner_text().contains("Error: Search unavailable"));
+
+        js_sys::eval("window.__TAURI__.core.invoke = async () => { throw 'Disconnected'; }")
+            .unwrap();
+        crate::actions::start_project_search(&state);
+        next_tick().await;
+        assert!(container.inner_text().contains("Disconnected"));
+        assert!(!container.inner_text().contains("Searching…"));
     }
 
     /// Splits are created by dragging tabs: a search result row is a plain

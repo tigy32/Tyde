@@ -2166,12 +2166,7 @@ pub struct ProjectSearchUiState {
     pub whole_word: bool,
     pub use_regex: bool,
     pub include_ignored: bool,
-    /// When set, the search is scoped to this root-relative folder prefix
-    /// (driven by the "search in folder" action).
-    pub path_prefix: Option<String>,
-    /// When non-empty, only these roots are searched (paired with
-    /// `path_prefix` for "search in folder").
-    pub roots: Vec<ProjectRootPath>,
+    pub folder: Option<ProjectPath>,
     /// The `search_id` of the most recently issued search. Incoming result /
     /// complete frames are ignored unless they carry this id.
     pub active_search_id: u64,
@@ -6074,6 +6069,20 @@ impl AppState {
             .is_some()
     }
 
+    pub fn fail_project_search(&self, project: &ActiveProjectRef, id: u64, message: String) {
+        if self
+            .active_project
+            .with_untracked(|active| active.as_ref() == Some(project))
+        {
+            self.search_state.update(|search| {
+                if search.in_flight && search.active_search_id == id {
+                    search.in_flight = false;
+                    search.error = Some(message);
+                }
+            });
+        }
+    }
+
     pub fn active_project_ref_untracked(&self) -> Option<ActiveProjectRef> {
         self.active_project.get_untracked()
     }
@@ -6927,6 +6936,16 @@ impl AppState {
         if current == next {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        if self.search_state.with_untracked(|search| search.in_flight) {
+            crate::actions::cancel_project_search(self);
+        }
+        self.search_state.update(|search| {
+            *search = ProjectSearchUiState {
+                active_search_id: search.active_search_id,
+                ..Default::default()
+            };
+        });
         let _diagnostic = crate::perf::UiSpan::transition(
             crate::perf::UiTransition::ProjectSwitch,
             usize::from(next.is_some()),

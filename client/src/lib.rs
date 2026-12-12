@@ -2010,6 +2010,14 @@ impl Connection {
                     let _: ProjectGitStatusPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;
                 }
+                FrameKind::ProjectSearchResults => {
+                    let _: protocol::ProjectSearchResultsPayload =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                }
+                FrameKind::ProjectSearchComplete => {
+                    let _: protocol::ProjectSearchCompletePayload =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                }
                 FrameKind::CodeIntelOverview => {
                     let _: CodeIntelOverviewPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;

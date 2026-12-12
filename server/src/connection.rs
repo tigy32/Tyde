@@ -969,11 +969,7 @@ async fn app_loop(resources: AppLoopResources) -> Result<(), FrameError> {
                 let request_context = command_error_context(&envelope);
                 let request_stream = envelope.stream.clone();
                 let request_kind = envelope.kind;
-                let request_id = envelope
-                    .payload
-                    .get("request_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned);
+                let request_id = command_request_id(&envelope);
                 if origin.is_mobile() && is_terminal_control_command(request_kind)
                 {
                     let error = AppError::invalid(
@@ -1102,11 +1098,7 @@ async fn route_request(
     let request_context = command_error_context(&envelope);
     let request_stream = envelope.stream.clone();
     let request_kind = envelope.kind;
-    let request_id = envelope
-        .payload
-        .get("request_id")
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned);
+    let request_id = command_request_id(&envelope);
     let Err(error) = route_client_envelope(host, host_stream, output, origin, envelope).await
     else {
         return false;
@@ -1158,6 +1150,23 @@ fn is_high_volume_code_intel_frame(kind: FrameKind) -> bool {
             | FrameKind::CodeIntelReferencesResults
             | FrameKind::CodeIntelReferencesComplete
     )
+}
+
+// Admission and routing errors are terminal for a search; no completion
+// event follows them. Echo its typed ID using the command error's ID field.
+fn command_request_id(envelope: &Envelope) -> Option<String> {
+    if envelope.kind == FrameKind::ProjectSearch {
+        return envelope
+            .payload
+            .get("search_id")?
+            .as_u64()
+            .map(|id| id.to_string());
+    }
+    envelope
+        .payload
+        .get("request_id")?
+        .as_str()
+        .map(ToOwned::to_owned)
 }
 
 fn command_error_context(envelope: &Envelope) -> Option<protocol::CommandErrorContext> {

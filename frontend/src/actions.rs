@@ -1409,8 +1409,8 @@ pub fn start_project_search(state: &AppState) {
             whole_word: s.whole_word,
             use_regex: s.use_regex,
             include_ignored: s.include_ignored,
-            roots: s.roots.clone(),
-            path_prefix: s.path_prefix.clone(),
+            roots: s.folder.iter().map(|path| path.root.clone()).collect(),
+            path_prefix: s.folder.as_ref().map(|path| path.relative_path.clone()),
             max_results: None,
         });
     });
@@ -1419,11 +1419,17 @@ pub fn start_project_search(state: &AppState) {
         return;
     };
 
+    let state = state.clone();
     spawn_local(async move {
-        if let Err(error) =
-            send_frame(&host_id, project_stream, FrameKind::ProjectSearch, &payload).await
+        if let Err(error) = crate::send::send_frame_unreported(
+            &host_id,
+            project_stream,
+            FrameKind::ProjectSearch,
+            &payload,
+        )
+        .await
         {
-            log::error!("failed to send ProjectSearch: {error}");
+            state.fail_project_search(&active_project, payload.search_id, error);
         }
     });
 }
@@ -1438,10 +1444,12 @@ pub fn cancel_project_search(state: &AppState) {
     let Some(active_project) = state.active_project_ref_untracked() else {
         return;
     };
-    let cancelled_id = state.search_state.with_untracked(|s| s.active_search_id);
-    if cancelled_id == 0 {
+    let Some(cancelled_id) = state
+        .search_state
+        .with_untracked(|s| s.in_flight.then_some(s.active_search_id))
+    else {
         return;
-    }
+    };
     state.search_state.update(|s| {
         // Advance the active id so the cancelled search's late frames are
         // ignored; the next real search advances it again.
@@ -1469,25 +1477,27 @@ pub fn cancel_project_search(state: &AppState) {
 
 /// Reveal and focus the Search panel in the left dock (Cmd/Ctrl+Shift+F).
 pub fn open_search_panel(state: &AppState) {
+    reveal_search(state, None);
+}
+
+pub fn search_in_folder(state: &AppState, root: ProjectRootPath, relative_path: String) {
+    reveal_search(
+        state,
+        Some(ProjectPath {
+            root,
+            relative_path,
+        }),
+    );
+}
+
+fn reveal_search(state: &AppState, folder: Option<ProjectPath>) {
     state.settings_open.set(false);
     state.activate_sidebar_tab(SidebarTab::Search);
     state
         .search_focus_seq
         .update(|seq| *seq = seq.wrapping_add(1));
-}
-
-/// Scope the Search panel to a folder and reveal it. Prefills the root + path
-/// prefix; re-runs the search immediately if a query is already present.
-pub fn search_in_folder(state: &AppState, root: ProjectRootPath, relative_path: String) {
-    state.search_state.update(|s| {
-        s.path_prefix = Some(relative_path);
-        s.roots = vec![root];
-    });
-    open_search_panel(state);
-    if state
-        .search_state
-        .with_untracked(|s| !s.query.trim().is_empty())
-    {
+    if state.search_state.with_untracked(|s| s.folder != folder) {
+        state.search_state.update(|s| s.folder = folder);
         start_project_search(state);
     }
 }

@@ -3239,6 +3239,98 @@ async fn project_recovers_from_filesystem_and_git_failures_without_reconnecting(
 }
 
 #[tokio::test]
+async fn clients_search_and_cancel_the_same_project_independently() {
+    let mut fixture = Fixture::new().await;
+    let repo = init_git_repo("search", &[("a.txt", "needle\n")]);
+    let project = create_project(
+        &mut fixture.client,
+        "Shared search",
+        vec![repo.path().to_str().unwrap().to_owned()],
+    )
+    .await;
+    expect_project_bootstrap(&mut fixture.client, "first search client").await;
+    let mut other = fixture.connect().await;
+    expect_project_bootstrap(&mut other, "second search client").await;
+    let (entered, reached) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let _gate = fixture.on_project_scan(
+        repo.path().to_owned(),
+        server::ScanPoint::SearchStarted,
+        move || {
+            entered.send(()).unwrap();
+            held.recv().unwrap();
+        },
+    );
+    let mut search = protocol::ProjectSearchPayload {
+        search_id: 1,
+        query: "needle".to_owned(),
+        case_sensitive: false,
+        whole_word: false,
+        use_regex: false,
+        include_ignored: false,
+        roots: vec![],
+        path_prefix: None,
+        max_results: None,
+    };
+    fixture::send_project_payload(
+        &mut fixture.client,
+        &project.id,
+        FrameKind::ProjectSearch,
+        &search,
+    )
+    .await;
+    reached.await.unwrap();
+    fixture::send_project_payload(&mut other, &project.id, FrameKind::ProjectSearch, &search).await;
+    expect_project_response(
+        &mut other,
+        FrameKind::ProjectSearchResults,
+        "independent result",
+    )
+    .await;
+    expect_project_response(
+        &mut other,
+        FrameKind::ProjectSearchComplete,
+        "independent completion",
+    )
+    .await;
+    fixture::send_project_payload(
+        &mut other,
+        &project.id,
+        FrameKind::ProjectSearchCancel,
+        &protocol::ProjectSearchCancelPayload { search_id: 1 },
+    )
+    .await;
+    // A rejected request in the same operations lane acknowledges that
+    // cancellation was processed before we resume the first walk.
+    search.search_id = 2;
+    search.query.clear();
+    fixture::send_project_payload(&mut other, &project.id, FrameKind::ProjectSearch, &search).await;
+    let error = expect_command_error(&mut other, "rejected search").await;
+    assert_eq!(error.request_kind, FrameKind::ProjectSearch);
+    assert_eq!(error.request_id.as_deref(), Some("2"));
+    release.send(()).unwrap();
+    let result: protocol::ProjectSearchResultsPayload = expect_project_response(
+        &mut fixture.client,
+        FrameKind::ProjectSearchResults,
+        "original result",
+    )
+    .await
+    .parse_payload()
+    .unwrap();
+    assert_eq!(result.file.path.relative_path, "a.txt");
+    let complete: protocol::ProjectSearchCompletePayload = expect_project_response(
+        &mut fixture.client,
+        FrameKind::ProjectSearchComplete,
+        "original completion",
+    )
+    .await
+    .parse_payload()
+    .unwrap();
+    assert_eq!(complete.total_matches, 1);
+    assert!(!complete.cancelled);
+}
+
+#[tokio::test]
 async fn project_read_file_accepts_absolute_path_with_line_suffix() {
     let mut fixture = Fixture::new().await;
     let repo = init_git_repo(

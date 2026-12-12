@@ -1097,11 +1097,9 @@ pub(crate) struct HostState {
     project_watcher: crate::project_watch::SharedProjectWatcher,
     terminal_streams: HashMap<(StreamPath, TerminalId), TerminalHandle>,
     browse_streams: HashMap<(StreamPath, StreamPath), Stream>,
-    /// Per-project "active search id". Each project-wide search stores its
-    /// `search_id` here before spawning its walk; the walk polls this atomic
-    /// and aborts as soon as the value no longer matches (a superseding search
-    /// or an explicit cancel changed it).
-    project_search_ids: HashMap<ProjectId, Arc<AtomicU64>>,
+    /// Search IDs are local to a client. Superseding a walk must never
+    /// cancel another connection's walk on the same project.
+    project_search_ids: HashMap<(StreamPath, ProjectId), Arc<AtomicU64>>,
     /// Per-project thin code-intelligence router. Maps each `CodeIntel*` frame
     /// to the owning root's `CodeIntelService` actor (lazily spawned). Holds no
     /// provider state itself. See `server/src/code_intel/`.
@@ -4467,6 +4465,13 @@ impl HostHandle {
                     .with(move |state| {
                         let path = &path;
 
+                        state.project_search_ids.retain(|(owner, _), slot| {
+                            if owner == path {
+                                slot.store(0, Ordering::SeqCst);
+                                return false;
+                            }
+                            true
+                        });
                         state.host_streams.remove(path);
                         state.agent_visibility.remove_host_stream(path);
                         if !state
@@ -18196,7 +18201,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
     /// task that streams one `ProjectSearchResults` frame per matching file and
     /// a final `ProjectSearchComplete` frame, so the serial connection loop is
     /// never blocked. A newer search (or a matching cancel) for the same
-    /// project supersedes any in-flight walk.
+    /// project and connection supersedes its in-flight walk.
     pub(crate) async fn search_project_files(
         &self,
         connection_host_stream: &StreamPath,
@@ -18221,23 +18226,19 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
         };
         let project = load_project(&project_store, &project_id, OPERATION).await?;
 
-        // Register this search as the active one for the project and grab the
-        // shared atomic the walk will poll for cancellation.
         let search_id = payload.search_id;
-        let active = {
-            {
-                self.state
-                    .with(move |state| {
-                        let slot = state
-                            .project_search_ids
-                            .entry(project_id.clone())
-                            .or_insert_with(|| Arc::new(AtomicU64::new(0)));
-                        slot.store(search_id, Ordering::SeqCst);
-                        Arc::clone(slot)
-                    })
-                    .await
-            }
-        };
+        let key = (connection_host_stream.clone(), project_id);
+        let active = self
+            .state
+            .with(move |state| {
+                let slot = state
+                    .project_search_ids
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0)));
+                slot.store(search_id, Ordering::SeqCst);
+                Arc::clone(slot)
+            })
+            .await;
 
         let output = project_output_stream.clone();
         tokio::task::spawn_blocking(move || {
@@ -18292,30 +18293,27 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
         Ok(())
     }
 
-    /// Cancel an in-flight project search if `search_id` is still the active
-    /// one for the project. Newer searches are left untouched.
     pub(crate) async fn cancel_project_search(
         &self,
+        connection_host_stream: &StreamPath,
         project_id: ProjectId,
         payload: ProjectSearchCancelPayload,
     ) -> AppResult<()> {
-        {
-            self.state
-                .with(move |state| {
-                    if let Some(slot) = state.project_search_ids.get(&project_id) {
-                        // Only clear if it still points at the search being cancelled, so a
-                        // newer search that already replaced it keeps running.
-                        let _ = slot.compare_exchange(
-                            payload.search_id,
-                            0,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        );
-                    }
-                    Ok(())
-                })
-                .await
-        }
+        let key = (connection_host_stream.clone(), project_id);
+        self.state
+            .with(move |state| {
+                if let Some(slot) = state.project_search_ids.get(&key) {
+                    // A late cancellation must not stop a superseding walk.
+                    let _ = slot.compare_exchange(
+                        payload.search_id,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// Subscribe a file for code intelligence. We resolve the file's current

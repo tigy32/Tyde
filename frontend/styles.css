@@ -14602,6 +14602,20 @@ select.review-send-target {
     gap: 4px;
 }
 
+.search-scope {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    align-self: flex-start;
+}
+
+.search-scope span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .search-summary {
     padding: 6px 8px;
     color: var(--text-secondary);

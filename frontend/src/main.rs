@@ -40,6 +40,39 @@ mod wasm_test_support {
         leptos::mount::mount_to(parent, view)
     }
 
+    pub struct TauriBridgeGuard {
+        existed: bool,
+        value: wasm_bindgen::JsValue,
+    }
+
+    impl TauriBridgeGuard {
+        pub fn install() -> Self {
+            let window = web_sys::window().expect("window");
+            let key = wasm_bindgen::JsValue::from_str("__TAURI__");
+            let existed = js_sys::Reflect::has(&window, &key).unwrap();
+            let value = js_sys::Reflect::get(&window, &key).unwrap();
+            js_sys::eval(
+                "window.__TAURI__ = { core: { invoke: function() { return Promise.resolve(null); } } };",
+            )
+            .expect("install Tauri command bridge");
+            Self { existed, value }
+        }
+    }
+
+    impl Drop for TauriBridgeGuard {
+        fn drop(&mut self) {
+            use wasm_bindgen::JsCast;
+            let window = web_sys::window().expect("window");
+            let key = wasm_bindgen::JsValue::from_str("__TAURI__");
+            if self.existed {
+                let _ = js_sys::Reflect::set(&window, &key, &self.value);
+            } else {
+                let target: &js_sys::Object = window.unchecked_ref();
+                let _ = js_sys::Reflect::delete_property(target, &key);
+            }
+        }
+    }
+
     pub struct ScopedRoot(web_sys::HtmlElement);
 
     impl ScopedRoot {

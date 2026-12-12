@@ -631,6 +631,17 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                     }
                     return;
                 }
+                if payload.request_kind == FrameKind::ProjectSearch
+                    && let Some(project_id) = resolve_project_id(&payload.stream)
+                    && let Some(id) = payload.request_id.as_deref().and_then(|id| id.parse().ok())
+                {
+                    let project = ActiveProjectRef {
+                        host_id: host_id.to_owned(),
+                        project_id,
+                    };
+                    state.fail_project_search(&project, id, payload.message);
+                    return;
+                }
                 let message = format!(
                     "{} failed on {}: {}",
                     payload.operation, payload.stream, payload.message
@@ -2402,11 +2413,14 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
             }
         }
         FrameKind::ProjectSearchResults => {
+            if !active_search_stream(state, host_id, &envelope.stream) {
+                return;
+            }
             match envelope.parse_payload::<ProjectSearchResultsPayload>() {
                 Ok(payload) => {
                     state.search_state.update(|s| {
                         // Ignore results from a superseded / cancelled search.
-                        if payload.search_id != s.active_search_id {
+                        if !s.in_flight || payload.search_id != s.active_search_id {
                             return;
                         }
                         s.total_matches += payload.file.matches.len() as u32;
@@ -2424,10 +2438,13 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
             }
         }
         FrameKind::ProjectSearchComplete => {
+            if !active_search_stream(state, host_id, &envelope.stream) {
+                return;
+            }
             match envelope.parse_payload::<ProjectSearchCompletePayload>() {
                 Ok(payload) => {
                     state.search_state.update(|s| {
-                        if payload.search_id != s.active_search_id {
+                        if !s.in_flight || payload.search_id != s.active_search_id {
                             return;
                         }
                         s.in_flight = false;
@@ -4659,6 +4676,15 @@ fn dispatch_browse_error(
     dialog.error.set(Some(payload));
     dialog.loading.set(false);
     dialog.awaiting_submission.set(false);
+}
+
+fn active_search_stream(state: &AppState, host_id: &str, stream: &StreamPath) -> bool {
+    state.active_project.with_untracked(|project| {
+        project.as_ref().is_some_and(|project| {
+            project.host_id == host_id
+                && resolve_project_id(stream).as_ref() == Some(&project.project_id)
+        })
+    })
 }
 
 fn resolve_project_id(stream: &StreamPath) -> Option<ProjectId> {

@@ -1181,7 +1181,8 @@ pub(crate) async fn route_client_envelope(
             FrameKind::ProjectSearchCancel => {
                 let payload: ProjectSearchCancelPayload =
                     parse_payload(&envelope, "project_search_cancel")?;
-                host.cancel_project_search(project_id, payload).await?;
+                host.cancel_project_search(connection_host_stream, project_id, payload)
+                    .await?;
             }
             FrameKind::CodeIntelSubscribeFile => {
                 let payload: CodeIntelSubscribeFilePayload =
