@@ -3277,6 +3277,29 @@ async fn project_read_file_accepts_absolute_path_with_line_suffix() {
         file_contents.contents.as_deref(),
         Some("fn main() { println!(\"hi\"); }\n")
     );
+
+    for name in [
+        "report#1.txt",
+        "space%20name.txt",
+        #[cfg(unix)]
+        "notes:12",
+        #[cfg(unix)]
+        "how?.txt",
+    ] {
+        write_file(&repo.path().join(name), "literal name\n");
+        let path = ProjectPath {
+            root: ProjectRootPath(project_root(&project, 0)),
+            relative_path: name.to_owned(),
+        };
+        fixture
+            .client
+            .project_read_file(&project.id, ProjectReadFilePayload { path: path.clone() })
+            .await
+            .unwrap();
+        let contents = expect_project_file_contents(&mut fixture.client, "literal path").await;
+        assert_eq!(contents.path, path);
+        assert_eq!(contents.contents.as_deref(), Some("literal name\n"));
+    }
 }
 
 #[tokio::test]

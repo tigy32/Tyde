@@ -4532,6 +4532,11 @@ fn validate_project_path(project: &Project, path: &ProjectPath) -> Result<(), St
 }
 
 fn normalize_read_path(project: &Project, path: ProjectPath) -> Result<ProjectPath, String> {
+    // Project-relative paths are literal keys shared with the file list and
+    // subscriptions. Only absolute references and file URLs have link syntax.
+    if Path::new(&path.relative_path).is_relative() && !path.relative_path.starts_with("file://") {
+        return Ok(path);
+    }
     let normalized_relative_path = normalize_file_reference(&path.relative_path)?;
 
     if let Some(path) = project_path_from_absolute(project, &normalized_relative_path) {
