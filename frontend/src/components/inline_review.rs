@@ -401,8 +401,8 @@ pub(crate) fn CommentCard(
         let target_state = state_for_delete.clone();
         let body_preview = {
             let trimmed = comment_body_for_del.trim();
-            if trimmed.len() > 80 {
-                format!("{}\u{2026}", &trimmed[..80])
+            if let Some((end, _)) = trimmed.char_indices().nth(80) {
+                format!("{}\u{2026}", &trimmed[..end])
             } else {
                 trimmed.to_owned()
             }
@@ -1606,6 +1606,40 @@ mod wasm_tests {
             composer.get_untracked().is_none(),
             "server-owned regular-file revision must confirm the matching path/anchor composer"
         );
+    }
+
+    #[wasm_bindgen_test]
+    async fn deleting_a_unicode_comment_previews_whole_characters_before_confirmation() {
+        let _bridge = TauriBridgeGuard::install();
+        let preview = js_sys::eval(
+            r#"new Promise(resolve => {
+                window.__TAURI__.core.invoke = (command, args) => {
+                    if (command === 'plugin:dialog|message') resolve(args.message);
+                    return Promise.resolve('Cancel');
+                };
+            })"#,
+        )
+        .unwrap()
+        .dyn_into::<js_sys::Promise>()
+        .unwrap();
+        let container = make_container();
+        let _handle = mount_to(container.clone(), move || {
+            provide_context(AppState::new());
+            let mut comment = user_comment("preview");
+            comment.body = format!("{}🙂more", "a".repeat(79));
+            view! {
+                <CommentCard
+                    comment=comment
+                    host_id="h1".to_owned()
+                    review_id=ReviewId("rev-1".to_owned())
+                    is_draft=Memo::new(move |_| true)
+                />
+            }
+        });
+        next_tick().await;
+        click_selector(&container, ".review-delete-btn");
+        let message = wasm_bindgen_futures::JsFuture::from(preview).await.unwrap();
+        assert!(message.as_string().unwrap().ends_with("🙂…”"));
     }
 
     #[wasm_bindgen_test]
