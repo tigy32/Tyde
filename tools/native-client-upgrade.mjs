@@ -183,6 +183,13 @@ try {
     // Only fixture connections belong on the publisher's TLS event stream.
     if(req.url!=='tycode.dev:443'&&![...targets.keys()].some(host=>req.url===`${host}:443`)){
       console.error('Native test proxy rejected a non-fixture tunnel');
+      // CONNECT transfers the socket to us even when Chromium abandons
+      // a background tunnel before reading the rejection.
+      socket.once('error',error=>{
+        if(error.code!=='ECONNRESET'&&error.code!=='EPIPE')throw error;
+        console.error('Native test proxy peer closed a rejected tunnel');
+        socket.destroy();
+      });
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');return;
     }
     const upstream=connect({host:'127.0.0.1',port:publisher.address().port},()=>{

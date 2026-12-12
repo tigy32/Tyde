@@ -1896,6 +1896,7 @@ pub fn CenterZone() -> impl IntoView {
 #[cfg(all(test, target_arch = "wasm32"))]
 mod wasm_tests {
     use super::*;
+    use crate::app::install_tab_lru_effect;
     use crate::components::command_palette::CommandId;
     use crate::state::{FileResourceKey, OpenFile, TAB_LRU_CAPACITY};
     use crate::wasm_test_support::ScopedRoot;
@@ -1969,22 +1970,6 @@ mod wasm_tests {
             .unwrap();
         document.body().unwrap().append_child(&container).unwrap();
         ScopedRoot::new(container.dyn_into::<HtmlElement>().unwrap(), "center-zone")
-    }
-
-    /// Mirror of the tab-LRU tracker `App` installs (see `app.rs`, "Tab LRU
-    /// tracker"). `CenterZone` reads `tab_lru` but never writes it, so a
-    /// component-level mount must install the same Effect for tab activation
-    /// to move the mounted-view set the way it does in the running app.
-    fn install_tab_lru_effect(state: &AppState) {
-        let state_for_memo = state.clone();
-        let active_tab_memo: Memo<Option<TabId>> =
-            Memo::new(move |_| state_for_memo.center_zone.with(|cz| cz.active_tab_id()));
-        let state_for_lru = state.clone();
-        Effect::new(move |_| {
-            if let Some(active) = active_tab_memo.get() {
-                state_for_lru.bump_tab_lru(active);
-            }
-        });
     }
 
     async fn next_tick() {

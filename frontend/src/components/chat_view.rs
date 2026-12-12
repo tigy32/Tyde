@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use leptos::prelude::*;
-use leptos::tachys::reactive_graph::{OwnedView, OwnedViewState};
+use leptos::tachys::reactive_graph::{OwnedView, OwnedViewState, RenderEffectState};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
@@ -1103,7 +1103,11 @@ fn mount_transcript_rows<V, I>(
         }
         mounted
     });
-    StoredValue::new_local(effect);
+    // A bare RenderEffect leaves the row map in its queued task until the
+    // next poll. Drop the rows synchronously with their owner, as <For> does,
+    // so queued card renders can't outlive their signals.
+    let rows = LocalStorage::wrap(RenderEffectState::from(effect));
+    on_cleanup(move || drop(rows));
 }
 
 /// First mounted transcript row. Rows above it stay unrendered until the
@@ -5171,84 +5175,74 @@ mod wasm_tests {
     }
 
     #[wasm_bindgen_test]
-    async fn appending_a_message_preserves_existing_row_identity() {
-        let agent_id = AgentId("agent-1".to_owned());
-        let host_id = "host-a".to_owned();
+    async fn tool_cards_render_after_append_agent_switch_and_tab_close() {
+        use crate::components::agents_panel::AgentsPanel;
+        use crate::components::center_zone::CenterZone;
+        use crate::components::tool_card::test_utils::succeeded_completion;
+        use protocol::{ToolExecutionResult, ToolRequest, ToolRequestType};
 
-        // Bind a separate handle to the state so we can mutate it after mount.
-        let state_handle: std::rc::Rc<std::cell::RefCell<Option<AppState>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(None));
-        let setup_handle = state_handle.clone();
-
+        ensure_styles_loaded();
         let container = make_container();
-        let agent_id_for_mount = agent_id.clone();
-        let host_id_for_mount = host_id.clone();
-        let _handle = mount_to(container.clone(), move || {
-            let state = AppState::new();
-            let bound = ActiveAgentRef {
-                host_id: host_id_for_mount.clone(),
-                agent_id: agent_id_for_mount.clone(),
-            };
-            // ChatView reads its own `agent_ref` Signal prop directly; we
-            // don't need to populate the global `active_agent` Memo for the
-            // test to exercise the keyed-list behaviour.
-            state.chat_rows.update(|m| {
-                m.insert(
-                    agent_id_for_mount.clone(),
-                    vec![
-                        ChatRowHandle::new(mk_user_msg("first")),
-                        ChatRowHandle::new(mk_user_msg("second")),
-                        ChatRowHandle::new(mk_user_msg("third")),
-                    ],
-                );
-            });
-            *setup_handle.borrow_mut() = Some(state.clone());
-            provide_context(state);
-            let agent_ref_signal = Signal::derive(move || Some(bound.clone()));
-            let is_active_signal: Signal<bool> = Signal::derive(|| true);
-            view! { <ChatView tab_id=TabId(10_001) agent_ref=agent_ref_signal is_active=is_active_signal /> }
+        let owner = Owner::new();
+        let state = owner.with(AppState::new);
+        let agents = ["alpha", "bravo", "charlie"].map(|id| make_target_agent("local", id, None));
+        let agent_id = agents[0].agent_id.clone();
+        state.agents.set(agents.into());
+        let mut reply = mk_user_msg("third");
+        reply.message.sender = MessageSender::Assistant {
+            agent: "Agent".to_owned(),
+        };
+        let result = succeeded_completion("search", ToolExecutionResult::WebSearch);
+        reply.tool_requests.push(crate::state::ToolRequestEntry {
+            presentation: Default::default(),
+            tool_name: "web_search".to_owned(),
+            request: ToolRequest {
+                tool_call_id: "search".to_owned(),
+                tool_name: "web_search".to_owned(),
+                tool_type: ToolRequestType::WebSearch {
+                    query: "Leptos".to_owned(),
+                },
+            },
+            result: Some(result),
         });
-
+        for entry in [mk_user_msg("first"), mk_user_msg("second"), reply] {
+            state.push_chat_entry(agent_id.clone(), entry);
+        }
+        let mounted_state = state.clone();
+        let handle = mount_to(container.clone(), move || {
+            crate::app::install_tab_lru_effect(&mounted_state);
+            provide_context(mounted_state);
+            view! { <AgentsPanel /> <CenterZone /> }
+        });
+        let click = |selector: &str| {
+            query(&container, selector)
+                .unwrap()
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+                .click();
+        };
+        let select = |id: &str| click(&format!("[data-agent-id='{id}'] .agent-card"));
+        next_tick().await;
+        select("alpha");
         next_tick().await;
 
         let rows_before = message_rows(&container);
-        assert_eq!(
-            rows_before.len(),
-            3,
-            "expected 3 rendered rows pre-append, got {}",
-            rows_before.len()
-        );
-        let row0_before: Element = rows_before[0].clone();
-        let row2_before: Element = rows_before[2].clone();
-
-        let state = state_handle
-            .borrow()
-            .as_ref()
-            .cloned()
-            .expect("state captured");
+        assert_eq!(rows_before.len(), 3);
+        let status = || query(&container, ".tool-status-text").unwrap();
+        let completed = status();
+        assert_eq!(completed.text_content().as_deref(), Some("Done"));
         state.push_chat_entry(agent_id.clone(), mk_user_msg("fourth"));
 
         next_tick().await;
 
         let rows_after = message_rows(&container);
-        assert_eq!(
-            rows_after.len(),
-            4,
-            "expected 4 rendered rows post-append, got {}",
-            rows_after.len()
-        );
+        assert_eq!(rows_after.len(), 4);
 
-        // Row identity for the existing rows must survive — proves the keyed
-        // `<For>` actually keyed (and didn't rebuild the list).
         assert!(
-            row0_before.is_same_node(Some(&rows_after[0])),
-            "row 0 was remounted on append — keyed <For> failed"
+            rows_after.starts_with(&rows_before),
+            "existing rows changed"
         );
-        assert!(
-            row2_before.is_same_node(Some(&rows_after[2])),
-            "row 2 was remounted on append — keyed <For> failed"
-        );
-        // Row 3 is the freshly mounted tail.
+        assert!(completed.is_same_node(Some(&status())));
         assert!(
             rows_after[3]
                 .text_content()
@@ -5256,6 +5250,45 @@ mod wasm_tests {
                 .contains("fourth"),
             "newly appended row should display the appended content"
         );
+
+        // Switching agents can tear down a transcript without closing its
+        // tab. After an append, tool renders can run ahead of the row list.
+        let errors = std::rc::Rc::new(std::cell::Cell::new(0));
+        let listeners = ["error", "unhandledrejection"].map(|event| {
+            let observed = errors.clone();
+            window_event_listener_untyped(event, move |_| observed.set(observed.get() + 1))
+        });
+        select("bravo");
+        next_tick().await;
+        assert!(completed.is_connected());
+        select("charlie");
+        next_tick().await;
+        let alpha_tab = "[role='tab'][aria-label='alpha']";
+        assert!(query(&container, alpha_tab).is_some());
+        assert!(!completed.is_connected());
+        assert!(message_rows(&container).is_empty());
+
+        click(alpha_tab);
+        next_tick().await;
+        assert_eq!(message_rows(&container).len(), 4);
+        assert_eq!(status().text_content().as_deref(), Some("Done"));
+        state.push_chat_entry(agent_id, mk_user_msg("fifth"));
+        next_tick().await;
+        click(&format!("{alpha_tab} .tab-close"));
+        next_tick().await;
+        for listener in listeners {
+            listener.remove();
+        }
+        assert_eq!(errors.get(), 0, "browser exceptions on chat teardown");
+        assert!(query(&container, alpha_tab).is_none());
+        assert!(message_rows(&container).is_empty());
+
+        select("alpha");
+        next_tick().await;
+        assert_eq!(message_rows(&container).len(), 5);
+        assert_eq!(status().text_content().as_deref(), Some("Done"));
+        drop(handle);
+        container.remove();
     }
 
     #[wasm_bindgen_test]

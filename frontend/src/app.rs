@@ -796,6 +796,20 @@ fn decode_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+// Only an active-tab change should update the hot set, not every rename or
+// draft upgrade. Both panes' visible tabs are pinned by mounted_tab_ids.
+pub(crate) fn install_tab_lru_effect(state: &AppState) {
+    let center_zone = state.center_zone;
+    let active_tab: Memo<Option<TabId>> =
+        Memo::new(move |_| center_zone.with(|cz| cz.active_tab_id()));
+    let state = state.clone();
+    Effect::new(move |_| {
+        if let Some(active) = active_tab.get() {
+            state.bump_tab_lru(active);
+        }
+    });
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let state = AppState::new();
@@ -926,31 +940,7 @@ pub fn App() -> impl IntoView {
         });
     });
 
-    // Tab LRU tracker. Whenever the active tab changes, push it to the front
-    // of `tab_lru`. Any tab that falls outside `TAB_LRU_CAPACITY` will
-    // unmount on the next `<For>` re-render in `CenterZone`. This is the
-    // mechanism that keeps "many tabs open" cheap: only the active tab plus
-    // a small hot set has live components, regardless of how many tabs the
-    // user has on the strip.
-    //
-    // Implemented as a `Memo` so the Effect only re-fires when the active
-    // tab id actually changes — not on every unrelated `center_zone`
-    // mutation (rename, replace_active payload upgrade, etc.). Without
-    // this gate, every tab-strip rename would re-touch `tab_lru` and
-    // cascade-rerender every TabMount that subscribes to it.
-    //
-    // Both panes' active tabs are pinned by `AppState::mounted_tab_ids`, so a
-    // tab switch in one pane can never unmount the other pane's content — the
-    // LRU only decides which *inactive* tabs stay warm.
-    let state_for_lru_memo = state.clone();
-    let active_tab_memo: Memo<Option<TabId>> =
-        Memo::new(move |_| state_for_lru_memo.center_zone.with(|cz| cz.active_tab_id()));
-    let state_for_lru = state.clone();
-    Effect::new(move |_| {
-        if let Some(active) = active_tab_memo.get() {
-            state_for_lru.bump_tab_lru(active);
-        }
-    });
+    install_tab_lru_effect(&state);
 
     let state_for_keys = state.clone();
     let state_for_keyup = state.clone();
