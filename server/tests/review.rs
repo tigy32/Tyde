@@ -4645,6 +4645,8 @@ async fn mixed_source_comments_keep_identity_and_file_revision() {
     let notes = repo.join(notes_relative);
     let original_notes = "first ````` note\t\u{1b}\nsecond 雪 note\u{7}\nthird note\n";
     fs::write(&notes, original_notes).expect("write review file");
+    #[cfg(unix)]
+    fs::write(repo.join(" "), original_notes).expect("write single-space file");
     fs::write(repo.join("nul.txt"), b"text\0still utf8\n").expect("write NUL file");
     let outside = root.path().join("outside.txt");
     fs::write(&outside, "not project content\n").expect("write outside file");
@@ -4865,6 +4867,44 @@ async fn mixed_source_comments_keep_identity_and_file_revision() {
             end_line: 2,
         },
     };
+
+    #[cfg(unix)]
+    {
+        let location = ReviewLocation {
+            relative_path: " ".to_owned(),
+            ..regular.clone()
+        };
+        client
+            .review_action(
+                &review_id,
+                ReviewActionPayload::AddComment {
+                    location,
+                    body: "Literal name".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let ReviewEventPayload::CommentUpsert { comment } =
+            expect_review_delta(&mut client, "comment on single-space file").await
+        else {
+            panic!("expected comment on literal file name");
+        };
+        assert_eq!(comment.location.relative_path, " ");
+        let id = comment.id;
+        client
+            .review_action(
+                &review_id,
+                ReviewActionPayload::DeleteComment {
+                    comment_id: id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            expect_review_delta(&mut client, "remove literal-file comment").await,
+            ReviewEventPayload::CommentDelete { comment_id } if comment_id == id
+        ));
+    }
 
     let mut accepted = Vec::new();
     for (location, body) in [

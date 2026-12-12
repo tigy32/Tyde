@@ -242,7 +242,11 @@ fn FileViewLoaded(
             });
         });
     }
-    let path_display = format!("{}/{}", f.path.root.0, f.path.relative_path);
+    let path_display = format!(
+        "{}/{}",
+        f.path.root.0,
+        crate::state::visible_file_path(&f.path.relative_path)
+    );
     let review_root = f.path.root.clone();
     let review_path = f.path.relative_path.clone();
     let header_button_root = review_root.clone();
@@ -1035,7 +1039,7 @@ fn FileViewLoaded(
 
     view! {
                             <div class="file-view-header">
-                                <span class="file-view-path">{path_display.clone()}</span>
+                                <span class="file-view-path" title=path_display.clone()>{path_display.clone()}</span>
                                 {is_markdown.then(|| view! {
                                     <div class="file-view-mode" role="group" aria-label="Markdown view">
                                         <button

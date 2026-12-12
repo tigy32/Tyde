@@ -741,12 +741,7 @@ pub fn open_project_path_for(
         .open_files
         .with_untracked(|files| files.contains_key(&key))
     {
-        let label = path
-            .relative_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&path.relative_path)
-            .to_owned();
+        let label = file_label(state, &key);
         return state.open_tab_in(destination, TabContent::File { key }, label, true);
     }
     if state.host_stream_untracked(&host_id).is_none() {
@@ -852,7 +847,7 @@ fn open_project_path_in_mode(
             }
             return None;
         }
-        let label = file_label(state, &path);
+        let label = file_label(state, &key);
         let tab = state.open_tab_in(destination, TabContent::File { key }, label, true);
         if let Some(tab) = tab
             && let Some(navigation) = navigation
@@ -887,19 +882,25 @@ fn open_project_path_in_mode(
     None
 }
 
-fn file_label(state: &AppState, path: &ProjectPath) -> String {
+pub(crate) fn file_label(state: &AppState, key: &FileResourceKey) -> String {
+    let path = &key.path;
     let base = path
         .relative_path
         .rsplit('/')
         .next()
         .unwrap_or(&path.relative_path);
-    if state
-        .active_project_info_untracked()
-        .is_some_and(|project| project.project.root_paths().len() > 1)
-    {
-        format!("{base} · {}", crate::state::root_display_name(&path.root))
+    let label = crate::state::visible_file_path(base);
+    let multi_root = state.projects.with_untracked(|projects| {
+        projects.iter().any(|project| {
+            project.host_id == key.host_id
+                && project.project.id == key.project_id
+                && project.project.root_paths().len() > 1
+        })
+    });
+    if multi_root {
+        format!("{label} · {}", crate::state::root_display_name(&path.root))
     } else {
-        base.to_string()
+        label
     }
 }
 

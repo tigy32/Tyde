@@ -2452,7 +2452,7 @@ fn resolve_regular_file_path(
             )
         })?;
     let relative = Path::new(&location.relative_path);
-    if !relative.is_relative() || location.relative_path.trim().is_empty() {
+    if !relative.is_relative() || location.relative_path.is_empty() {
         return Err(format!(
             "project relative path must be relative: {}",
             location.relative_path

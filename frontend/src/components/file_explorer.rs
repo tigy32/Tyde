@@ -741,7 +741,7 @@ fn DirectoryEntry(
 ) -> AnyView {
     let root = entry.path.root;
     let dir_path = entry.path.relative_path;
-    let name = dir_path.rsplit('/').next().unwrap_or(&dir_path).to_owned();
+    let name = crate::state::visible_file_path(dir_path.rsplit('/').next().unwrap_or(&dir_path));
     if entry.kind != ProjectFileKind::Directory {
         return view! { <FileRow root=root relative_path=dir_path name=name indent=depth*16 /> }
             .into_any();
@@ -1155,6 +1155,7 @@ mod wasm_tests {
             peer.is_connected(),
             "a fixture must not delete another owner's root"
         );
+        let _bridge = FileViewBridge::install();
         let state = mount_explorer_with_files(container.clone(), &["main.rs"]);
         next_tick().await;
 
@@ -1188,6 +1189,81 @@ mod wasm_tests {
                 .with_untracked(|center_zone| center_zone.is_split()),
             "an ordinary open never creates a split"
         );
+
+        let tabs = make_container();
+        let tabs_state = (*state).clone();
+        let tabs_mount = mount_to(tabs.clone(), move || {
+            provide_context(tabs_state);
+            view! { <crate::components::center_zone::CenterZone /> }
+        });
+        crate::dispatch::clear_host_seqs(HOST);
+        let names = [(" ", r"\x20"), ("  ", r"\x20\x20")];
+        publish_page(
+            &state,
+            HOST,
+            0,
+            &directory_page(
+                "",
+                names
+                    .map(|(name, _)| ProjectFileEntry {
+                        relative_path: name.to_owned(),
+                        kind: ProjectFileKind::File,
+                        op: protocol::FileEntryOp::Add,
+                    })
+                    .to_vec(),
+            ),
+        );
+        next_tick().await;
+        for (seq, (name, label)) in (1..).zip(names) {
+            file_rows(&container)
+                .into_iter()
+                .find(|row| {
+                    row.query_selector(".fe-name")
+                        .unwrap()
+                        .unwrap()
+                        .text_content()
+                        .as_deref()
+                        == Some(label)
+                })
+                .expect("escaped file name")
+                .click();
+            next_tick().await;
+            crate::dispatch::dispatch_envelope(
+                &state,
+                HOST,
+                protocol::Envelope::from_payload(
+                    StreamPath(format!("/project/{PROJECT}")),
+                    FrameKind::ProjectFileContents,
+                    seq,
+                    &protocol::ProjectFileContentsPayload {
+                        path: file_key(name).path,
+                        version: protocol::ProjectFileVersion(1),
+                        contents: Some("literal name".to_owned()),
+                        is_binary: false,
+                        missing: false,
+                        binary: None,
+                    },
+                )
+                .unwrap(),
+            );
+            next_tick().await;
+            let tab = tabs
+                .query_selector(".tab[aria-selected=true]")
+                .unwrap()
+                .expect("new file tab");
+            assert_eq!(tab.get_attribute("title").as_deref(), Some(label));
+            assert_eq!(tab.get_attribute("aria-label").as_deref(), Some(label));
+            assert_eq!(
+                tab.query_selector(".tab-label")
+                    .unwrap()
+                    .unwrap()
+                    .text_content()
+                    .as_deref(),
+                Some(label)
+            );
+        }
+        crate::dispatch::clear_host_seqs(HOST);
+        drop(tabs_mount);
 
         // The retained gate counted this abandoned parent in CenterZone, whose
         // panic then left a fixed overlay covering every diff pointer fixture.

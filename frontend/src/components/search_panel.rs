@@ -181,7 +181,7 @@ pub fn SearchPanel() -> impl IntoView {
                     aria-label="Search project"
                 />
                 {move || folder.get().map(|path| {
-                    let label = format!("{}/{}", crate::state::root_display_name(&path.root), path.relative_path);
+                    let label = format!("{}/{}", crate::state::root_display_name(&path.root), crate::state::visible_file_path(&path.relative_path));
                     let title = format!("Search entire project instead of {label}");
                     let clear = format!("Clear folder filter: {label}");
                     view! {
@@ -260,7 +260,7 @@ fn file_group(
     file: protocol::ProjectSearchFileResult,
 ) -> impl IntoView {
     let key = path_key(&file.path);
-    let display_name = file.path.relative_path.clone();
+    let display_name = crate::state::visible_file_path(&file.path.relative_path);
     let match_count = file.matches.len();
     let truncated = file.truncated;
 

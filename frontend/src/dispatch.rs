@@ -40,8 +40,7 @@ use crate::state::{
     NativeSettingsSaveState, OpenFile, OrchestrationRecord, PaneId, PendingFileOpen, ProjectInfo,
     ProjectReferencesMode, ProjectReferencesUiState, ReviewActionTarget, SessionHistoryState,
     SessionInfo, StreamingState, StreamingToolRequest, TabContent, TabId, TerminalInfo, ToolCallId,
-    ToolRequestEntry, WorkflowPanelError, reduce_diff_response, root_display_name,
-    sort_project_infos,
+    ToolRequestEntry, WorkflowPanelError, reduce_diff_response, sort_project_infos,
 };
 use settings_model::{HostBootstrapPayload, HostSettingsPayload};
 
@@ -2300,20 +2299,6 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                         &perf_key,
                         &format!(" bytes={bytes} binary={}", payload.is_binary),
                     );
-                    let base_label = path
-                        .relative_path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&path.relative_path)
-                        .to_string();
-                    let multi_root = state
-                        .active_project_info_untracked()
-                        .is_some_and(|project| project.project.root_paths().len() > 1);
-                    let label = if multi_root {
-                        format!("{base_label} · {}", root_display_name(&path.root))
-                    } else {
-                        base_label
-                    };
                     let version = payload.version;
                     let mut same_version_changed = false;
                     state.open_files.update(|files| {
@@ -2391,6 +2376,7 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                             destination,
                             navigation,
                         }) => {
+                            let label = crate::actions::file_label(state, &key);
                             if let Some(tab) = state.open_tab_in(
                                 destination.pane(),
                                 TabContent::File { key },

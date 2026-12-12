@@ -1327,10 +1327,10 @@ const SNIPPET_CONTEXT: u32 = 2;
 const SNIPPET_MAX_LINES: usize = 14;
 
 fn anchor_label(location: &ReviewLocation) -> String {
-    let relative_path = &location.relative_path;
+    let relative_path = crate::state::visible_file_path(&location.relative_path);
     let source = location.target.label();
     match &location.anchor {
-        ReviewAnchor::File => format!("{relative_path} \u{00b7} {source} \u{00b7} file"),
+        ReviewAnchor::File => format!("{relative_path} \u{00b7} {source}"),
         ReviewAnchor::Hunk { .. } => format!("{relative_path} \u{00b7} {source} \u{00b7} hunk"),
         ReviewAnchor::LineRange {
             side,
@@ -1521,7 +1521,11 @@ fn open_review_location(
             revision: revision.clone(),
             path: path.clone(),
         },
-        format!("{} ({})", path, location.target.label()),
+        format!(
+            "{} ({})",
+            crate::state::visible_file_path(&path),
+            location.target.label()
+        ),
         true,
     );
     let context_mode = state.diff_context_mode.get_untracked();
@@ -2408,7 +2412,7 @@ fn ReviewRounds(review: Review) -> impl IntoView {
                                         let reason = dispositions.get(&finding.id.0).cloned();
                                         view! {
                                             <div class="review-round-finding">
-                                                <small>{format!("{} · {}", finding.location.relative_path, finding.state.status_label())}</small>
+                                                <small>{format!("{} · {}", crate::state::visible_file_path(&finding.location.relative_path), finding.state.status_label())}</small>
                                                 <p>{finding.body}</p>
                                                 {reason.map(|reason| view! { <p class="review-round-note">"Agent response: "{reason}</p> })}
                                             </div>
@@ -3487,6 +3491,7 @@ pub(crate) mod wasm_tests {
         let mut staged = comment_at_line(2, "staged");
         staged.location.target = protocol::ReviewTarget::StagedDiff;
         review.comments.push(staged);
+        let id = review.id.clone();
         let holder = mount_comments_surface(container.clone(), review, false);
 
         next_tick().await;
@@ -3547,6 +3552,64 @@ pub(crate) mod wasm_tests {
             })
         });
         assert!(opened, "a staged comment must navigate to its staged diff");
+
+        let names = [(" ", r"\x20"), ("  ", r"\x20\x20"), (r"\x20", r"\\x20")];
+        state.reviews.update(|reviews| {
+            let comments = &mut reviews.get_mut(&id).unwrap().comments;
+            for (path, label) in names {
+                for target in [
+                    protocol::ReviewTarget::RegularFile {
+                        revision: "current".to_owned(),
+                    },
+                    protocol::ReviewTarget::StagedDiff,
+                ] {
+                    let mut comment = comment_at_line(1, &format!("{label} {}", target.label()));
+                    comment.location.relative_path = path.to_owned();
+                    comment.location.target = target;
+                    comment.location.anchor = ReviewAnchor::File;
+                    comments.push(comment);
+                }
+            }
+        });
+        let tabs = make_container();
+        let tabs_mount = mount_to(tabs.clone(), move || {
+            provide_context(state);
+            view! { <crate::components::center_zone::CenterZone /> }
+        });
+        next_tick().await;
+        let entries = container
+            .query_selector_all(".review-comments-entry-label")
+            .unwrap();
+        let links: Vec<_> = (0..entries.length())
+            .map(|index| {
+                entries
+                    .item(index)
+                    .unwrap()
+                    .dyn_into::<HtmlElement>()
+                    .unwrap()
+            })
+            .collect();
+        for (_, label) in names {
+            assert!(
+                links
+                    .iter()
+                    .any(|link| link.inner_text() == format!("{label} · file"))
+            );
+            links
+                .iter()
+                .find(|link| link.inner_text() == format!("{label} · staged"))
+                .expect("distinct staged source link")
+                .click();
+            next_tick().await;
+            let tab = tabs
+                .query_selector(".tab[aria-selected=true] .tab-label")
+                .unwrap()
+                .expect("staged diff tab")
+                .dyn_into::<HtmlElement>()
+                .unwrap();
+            assert_eq!(tab.inner_text(), format!("{label} (staged)"));
+        }
+        drop(tabs_mount);
     }
 
     #[wasm_bindgen_test]
