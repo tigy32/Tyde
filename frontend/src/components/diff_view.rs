@@ -5509,13 +5509,6 @@ fn render_tokens(tokens: &LineTokens) -> impl IntoView + use<> {
 /// `find_bar`; byte offsets correspond to the concatenated text of all
 /// `tokens[i].text` (which equals `text`).
 ///
-/// Safety/robustness:
-/// - Each slice index is snapped to the nearest UTF-8 char boundary at-or-before,
-///   guarding against `find_bar` ranges that may currently come from JS UTF-16
-///   `lastIndex` offsets (TODO upstream: convert JS offsets to Rust byte
-///   offsets at source).
-/// - Overlapping find ranges are tolerated: the running cursor `p` keeps each
-///   byte appearing at most once.
 fn render_tokens_with_find(
     text: &str,
     tokens: &LineTokens,
@@ -5533,8 +5526,8 @@ fn render_tokens_with_find(
         for &(rs, re) in find_ranges {
             // Clamp to current cursor (`p`) so overlapping ranges don't
             // duplicate bytes, and to the token bounds.
-            let s = snap_char_boundary(text, rs.max(p).max(tok_start));
-            let e = snap_char_boundary(text, re.min(tok_end));
+            let s = rs.max(p);
+            let e = re.min(tok_end);
             if s >= e {
                 continue;
             }
@@ -5554,18 +5547,6 @@ fn render_tokens_with_find(
         byte_pos = tok_end;
     }
     view! { <span class="diff-text">{fragments}</span> }
-}
-
-/// Round `idx` down to the nearest valid UTF-8 char boundary in `text`.
-/// Idempotent on already-aligned indices and on `text.len()`.
-fn snap_char_boundary(text: &str, mut idx: usize) -> usize {
-    if idx >= text.len() {
-        return text.len();
-    }
-    while idx > 0 && !text.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
@@ -5724,7 +5705,7 @@ mod wasm_tests {
         let scope = ProjectDiffScope::Unstaged;
         let path = "copy.rs".to_owned();
         let removed = "    let old = 1;";
-        let added = "    let new = 2;";
+        let added = "    let new = 2; // é🙂 abcdefgh";
         let file = ProjectGitDiffFile {
             relative_path: path.clone(),
             change_kind: None,
@@ -5768,6 +5749,7 @@ mod wasm_tests {
             let mount_diff = diff.clone();
             let handle = mount_to(container.clone(), move || {
                 let state = AppState::new();
+                state.find_bar_open.set(true);
                 state.diff_view_mode.set(mode);
                 state.diff_contents.update(|d| {
                     d.insert(
@@ -5822,6 +5804,38 @@ mod wasm_tests {
                 assert_eq!(content, marker, "{mode:?}: {selector} marker is visible");
             }
 
+            click_in(&container, "[aria-label='Regex']");
+            let input = container
+                .query_selector("[aria-label='Find']")
+                .unwrap()
+                .unwrap()
+                .dyn_into::<web_sys::HtmlInputElement>()
+                .unwrap();
+            for query in ["(", "(?:é🙂|def)"] {
+                input.set_value(query);
+                input
+                    .dispatch_event(&web_sys::Event::new("input").unwrap())
+                    .unwrap();
+                next_tick().await;
+                assert_eq!(
+                    input.get_attribute("aria-invalid").as_deref(),
+                    Some(if query == "(" { "true" } else { "false" })
+                );
+            }
+            let highlights: String = query_all(&container, ".find-inline-match")
+                .into_iter()
+                .filter_map(|el| el.text_content())
+                .collect();
+            assert_eq!(highlights, "é🙂def");
+            assert_eq!(
+                container
+                    .query_selector(".diff-line-added")
+                    .unwrap()
+                    .unwrap()
+                    .text_content()
+                    .unwrap(),
+                added
+            );
             drop(handle);
             container.remove();
         }

@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
 use crate::line_source::{FileLines, LineSource};
 use crate::state::AppState;
@@ -10,6 +11,7 @@ use crate::state::AppState;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchResults {
+    pub error: Option<String>,
     /// Ordered list of line indices that contain matches.
     pub match_lines: Vec<usize>,
     /// Quick membership test.
@@ -28,8 +30,7 @@ pub struct FindState {
     pub whole_word: RwSignal<bool>,
     pub use_regex: RwSignal<bool>,
     pub active_index: RwSignal<i32>,
-    pub error: RwSignal<Option<String>>,
-    pub results: Memo<SearchResults>,
+    pub results: Memo<Arc<SearchResults>>,
 }
 
 impl FindState {
@@ -55,15 +56,19 @@ impl FindState {
         let whole_word = RwSignal::new(false);
         let use_regex = RwSignal::new(false);
         let active_index = RwSignal::new(-1i32);
-        let error = RwSignal::new(None::<String>);
 
-        let error_w = error;
         let results = Memo::new(move |_| {
             let q = query.get();
             let cs = case_sensitive.get();
             let ww = whole_word.get();
             let rx = use_regex.get();
-            compute_matches(&source(), &q, cs, ww, rx, error_w)
+            Arc::new(match compute_matches(&source(), &q, cs, ww, rx) {
+                Ok(matches) => matches,
+                Err(error) => SearchResults {
+                    error: Some(error),
+                    ..Default::default()
+                },
+            })
         });
 
         Self {
@@ -72,7 +77,6 @@ impl FindState {
             whole_word,
             use_regex,
             active_index,
-            error,
             results,
         }
     }
@@ -220,8 +224,7 @@ pub fn FindBar() -> impl IntoView {
     let count_text = {
         let find = find.clone();
         move || {
-            let err = find.error.get();
-            if err.is_some() {
+            if find.results.get().error.is_some() {
                 return "ERR".to_string();
             }
             let results = find.results.get();
@@ -245,7 +248,7 @@ pub fn FindBar() -> impl IntoView {
     let count_class = {
         let find = find.clone();
         move || {
-            if find.error.get().is_some() {
+            if find.results.get().error.is_some() {
                 "find-count find-count-error"
             } else {
                 "find-count"
@@ -255,7 +258,7 @@ pub fn FindBar() -> impl IntoView {
 
     let nav_disabled = {
         let find = find.clone();
-        move || find.error.get().is_some() || find.results.get().match_lines.is_empty()
+        move || find.results.get().match_lines.is_empty()
     };
 
     view! {
@@ -269,6 +272,7 @@ pub fn FindBar() -> impl IntoView {
                 on:input=on_input
                 on:keydown=on_keydown
                 aria-label="Find"
+                aria-invalid=move || find.results.get().error.is_some().to_string()
             />
             <button
                 type="button"
@@ -297,7 +301,7 @@ pub fn FindBar() -> impl IntoView {
             >
                 ".*"
             </button>
-            <span class=count_class>{count_text}</span>
+            <span class=count_class title=move || find.results.get().error.clone()>{count_text}</span>
             <button
                 type="button"
                 class="find-nav-btn"
@@ -389,7 +393,6 @@ fn close_find(state: &AppState, find: &FindState) {
     state.find_bar_open.set(false);
     find.query.set(String::new());
     find.active_index.set(-1);
-    find.error.set(None);
 }
 
 fn scroll_to_find_line(line_index: usize) {
@@ -422,37 +425,32 @@ fn compute_matches(
     case_sensitive: bool,
     whole_word: bool,
     use_regex: bool,
-    error_signal: RwSignal<Option<String>>,
-) -> SearchResults {
+) -> Result<SearchResults, String> {
     let query = query.trim();
     if query.is_empty() {
-        error_signal.set(None);
-        return SearchResults::default();
+        return Ok(SearchResults::default());
     }
-
-    let regex = match build_js_regex(query, case_sensitive, whole_word, use_regex) {
-        Ok(re) => {
-            error_signal.set(None);
-            re
-        }
-        Err(msg) => {
-            error_signal.set(Some(msg));
-            return SearchResults::default();
-        }
-    };
-
+    let regex = build_js_regex(query, case_sensitive, whole_word, use_regex)?;
     let mut result = SearchResults::default();
     let n = lines.len();
     for i in 0..n {
         let line = lines.line(i);
-        let ranges = find_ranges_in_line(line, &regex);
+        let ranges = find_ranges_in_line(line, &regex)?;
         if !ranges.is_empty() {
             result.match_lines.push(i);
             result.match_set.insert(i);
             result.ranges_by_line.insert(i, ranges);
         }
     }
-    result
+    Ok(result)
+}
+
+#[wasm_bindgen]
+extern "C" {
+    // js_sys::RegExp::new is not a catching binding. Incomplete patterns
+    // are ordinary input while the user types.
+    #[wasm_bindgen(catch, js_name = RegExp)]
+    fn compile_regex(pattern: &str, flags: &str) -> Result<js_sys::RegExp, JsValue>;
 }
 
 fn build_js_regex(
@@ -473,23 +471,9 @@ fn build_js_regex(
         pattern
     };
 
-    let flags = if case_sensitive { "g" } else { "gi" };
-
-    // Validate by trying to construct. JS RegExp constructor doesn't throw
-    // for most patterns but we check via a test call.
-    let re = js_sys::RegExp::new(&pattern, flags);
-    // Try a test exec to surface syntax errors in the pattern.
-    let test_result = re.exec("");
-    // If the pattern itself is syntactically invalid, JS silently returns
-    // null from exec — we can't easily distinguish between "no match" and
-    // "invalid". However, the RegExp constructor in JS only throws for
-    // truly malformed patterns (unbalanced parens, etc.), which
-    // `js_sys::RegExp::new` handles by returning a RegExp that always
-    // matches empty or throws on use. We rely on the fact that most
-    // user-facing patterns are fine; truly broken ones will simply match
-    // nothing.
-    let _ = test_result;
-    Ok(re)
+    let flags = if case_sensitive { "gu" } else { "giu" };
+    compile_regex(&pattern, flags)
+        .map_err(|error| error.unchecked_into::<js_sys::Error>().message().into())
 }
 
 fn escape_regex(s: &str) -> String {
@@ -506,31 +490,30 @@ fn escape_regex(s: &str) -> String {
     out
 }
 
-fn find_ranges_in_line(line: &str, regex: &js_sys::RegExp) -> Vec<(usize, usize)> {
+fn find_ranges_in_line(line: &str, regex: &js_sys::RegExp) -> Result<Vec<(usize, usize)>, String> {
     let mut ranges = Vec::new();
-    // Reset lastIndex for global regex.
-    regex.set_last_index(0);
-    let js_line = wasm_bindgen::JsValue::from_str(line);
-    loop {
-        let result = regex.exec(&js_line.as_string().unwrap_or_default());
-        let Some(arr) = result else { break };
-        let matched = arr.get(0).as_string().unwrap_or_default();
-        let start_js = regex.last_index() as usize - matched.len();
-        let end_js = regex.last_index() as usize;
-        if end_js <= start_js {
-            // Zero-length match: advance to avoid infinite loop.
-            regex.set_last_index(regex.last_index() + 1);
-            if regex.last_index() as usize > line.len() {
-                break;
-            }
-            continue;
+    // matchAll advances past empty matches by Unicode code point. Walk the
+    // source once alongside its ordered UTF-16 offsets to recover byte ranges.
+    let mut chars = line.chars();
+    let mut units = 0;
+    let mut byte = 0;
+    let mut byte_offset = |target: u32| {
+        while units < target {
+            let ch = chars.next().ok_or("Match outside line")?;
+            units += ch.len_utf16() as u32;
+            byte += ch.len_utf8();
         }
-        // JS regex operates on UTF-16 code units but our line string is
-        // UTF-8. For ASCII content (the vast majority of code) these
-        // coincide. For full correctness we would need a code-unit →
-        // byte-offset mapping, but that is a rare edge case and the
-        // overhead is not worth it for a search highlight.
-        ranges.push((start_js, end_js));
+        Ok::<usize, String>(byte)
+    };
+    for hit in js_sys::JsString::from(line).match_all(regex) {
+        let hit = hit
+            .map_err(|error| String::from(error.unchecked_into::<js_sys::Error>().message()))?
+            .unchecked_into::<js_sys::RegExpMatchArray>();
+        let length = hit.get(0).ok_or("Missing match text")?.length();
+        if length > 0 {
+            let start = hit.index();
+            ranges.push((byte_offset(start)?, byte_offset(start + length)?));
+        }
     }
-    ranges
+    Ok(ranges)
 }
