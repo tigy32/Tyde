@@ -3239,6 +3239,102 @@ async fn project_recovers_from_filesystem_and_git_failures_without_reconnecting(
 }
 
 #[tokio::test]
+async fn folder_search_highlights_matches_beyond_the_line_preview_limit() {
+    let mut fixture = Fixture::new().await;
+    let text = format!(
+        "first\n{}needle needle{}\n",
+        "界".repeat(800),
+        "🙂".repeat(600)
+    );
+    let repo = init_git_repo(
+        "search",
+        &[
+            ("src/a.txt", &text),
+            ("b.txt", "needle\n"),
+            ("src/edges.txt", "é\nboundary\r\n"),
+        ],
+    );
+    let project = create_project(
+        &mut fixture.client,
+        "Search",
+        vec![repo.path().to_str().unwrap().to_owned()],
+    )
+    .await;
+    expect_project_bootstrap(&mut fixture.client, "search bootstrap").await;
+    for (search_id, query, prefix) in [
+        (1, "needle", "src"),
+        (2, "(?-u:.)", "src/edges.txt"),
+        (3, r"boundary\r$", "src/edges.txt"),
+        (4, "(?-u:)", "src/edges.txt"),
+    ] {
+        fixture::send_project_payload(
+            &mut fixture.client,
+            &project.id,
+            FrameKind::ProjectSearch,
+            &protocol::ProjectSearchPayload {
+                search_id,
+                query: query.to_owned(),
+                case_sensitive: false,
+                whole_word: false,
+                use_regex: search_id != 1,
+                include_ignored: false,
+                roots: project.root_paths(),
+                path_prefix: Some(prefix.to_owned()),
+                max_results: None,
+            },
+        )
+        .await;
+        let result: protocol::ProjectSearchResultsPayload = expect_project_response(
+            &mut fixture.client,
+            FrameKind::ProjectSearchResults,
+            "matching file",
+        )
+        .await
+        .parse_payload()
+        .unwrap();
+        assert_eq!(result.search_id, search_id);
+        if search_id == 1 {
+            assert_eq!(result.file.path.relative_path, "src/a.txt");
+            let line = &result.file.matches[0];
+            assert_eq!(line.line_number, 2);
+            assert!(line.line_text.len() <= 2000);
+            assert_eq!(line.ranges.len(), 2);
+            for &(start, end) in &line.ranges {
+                assert_eq!(&line.line_text[start as usize..end as usize], "needle");
+            }
+        } else {
+            assert_eq!(result.file.path.relative_path, "src/edges.txt");
+            let line = &result.file.matches[0];
+            match search_id {
+                2 => {
+                    assert_eq!(line.line_text, "é");
+                    assert_eq!(line.ranges, [(0, 2)]);
+                }
+                3 => {
+                    assert_eq!(line.line_text, "boundary");
+                    assert_eq!(line.ranges, [(0, 8)]);
+                }
+                _ => {
+                    assert!(!line.ranges.is_empty());
+                    assert!(line.ranges.iter().all(|(start, end)| start == end));
+                }
+            }
+        }
+        let complete: protocol::ProjectSearchCompletePayload = expect_project_response(
+            &mut fixture.client,
+            FrameKind::ProjectSearchComplete,
+            "folder search complete",
+        )
+        .await
+        .parse_payload()
+        .unwrap();
+        assert_eq!(complete.search_id, search_id);
+        assert_eq!(complete.total_files, 1);
+        assert_eq!(complete.total_matches as usize, result.file.matches.len());
+    }
+}
+
+#[tokio::test]
 async fn clients_search_and_cancel_the_same_project_independently() {
     let mut fixture = Fixture::new().await;
     let repo = init_git_repo("search", &[("a.txt", "needle\n")]);

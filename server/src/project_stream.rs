@@ -3620,9 +3620,7 @@ const MAX_SEARCH_FILES: usize = 1000;
 const MAX_SEARCH_MATCHES: usize = 10_000;
 /// Maximum matches reported for any single file.
 const MAX_MATCHES_PER_FILE: usize = 1000;
-/// Matching line text longer than this (in bytes) is truncated before being
-/// sent. Match ranges are computed against the truncated text so they always
-/// stay in bounds.
+/// Byte budget for the displayed line, including omission markers.
 const MAX_SEARCH_LINE_BYTES: usize = 2000;
 
 /// Final totals for a completed (or aborted) search walk.
@@ -3846,23 +3844,72 @@ impl grep_searcher::Sink for SearchMatchCollector<'_> {
         }
 
         let line_number = mat.line_number().unwrap_or(0) as u32;
-        let mut raw = mat.bytes();
-        if let Some(stripped) = raw.strip_suffix(b"\n") {
-            raw = stripped;
-        }
-        if let Some(stripped) = raw.strip_suffix(b"\r") {
-            raw = stripped;
-        }
-        // Send the line as lossy UTF-8, then compute match ranges against the
-        // bytes we actually send so client-side slicing is always consistent.
-        let line_text = truncate_to_bytes(&String::from_utf8_lossy(raw), MAX_SEARCH_LINE_BYTES);
-        let mut ranges = Vec::new();
+        // grep's LF terminator leaves CR in the haystack. Match exactly
+        // those bytes, then project the hit onto the displayed line.
+        let raw = mat.bytes().strip_suffix(b"\n").unwrap_or(mat.bytes());
+        let display = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let text = String::from_utf8_lossy(display);
+        let mut chunks = display.utf8_chunks().peekable();
+        let mut consumed = 0;
+        let mut written = 0;
+        let mut display_offset = |byte: usize| {
+            if matches!(text, std::borrow::Cow::Borrowed(_)) {
+                return byte.min(text.len());
+            }
+            // Each invalid sequence (at most three bytes) becomes one
+            // three-byte replacement character in the lossy display text.
+            while let Some(chunk) = chunks.peek() {
+                let len = chunk.valid().len() + chunk.invalid().len();
+                if byte < consumed + len {
+                    return written + (byte - consumed);
+                }
+                consumed += len;
+                written += chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 };
+                chunks.next();
+            }
+            written
+        };
+        let mut start = 0;
+        let mut end = text.len();
+        let mut prefix = "";
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
         self.matcher
-            .find_iter(line_text.as_bytes(), |found| {
-                ranges.push((found.start() as u32, found.end() as u32));
+            .find_iter(raw, |found| {
+                let left = text.floor_char_boundary(display_offset(found.start()));
+                let right = if found.is_empty() {
+                    left
+                } else {
+                    text.ceil_char_boundary(display_offset(found.end()))
+                };
+                if ranges.is_empty() && text.len() > MAX_SEARCH_LINE_BYTES {
+                    // Keep the first hit close to the left edge of a narrow dock.
+                    let budget = MAX_SEARCH_LINE_BYTES - 2 * "…".len();
+                    let context = budget.saturating_sub(right - left).min(8);
+                    start = text.ceil_char_boundary(left.saturating_sub(context));
+                    if start > 0 {
+                        prefix = "…";
+                    }
+                    end = text.floor_char_boundary(start + budget);
+                }
+                if left >= end && end < text.len() {
+                    return false;
+                }
+                let offset = |pos: usize| (prefix.len() + (pos - start)) as u32;
+                let range = (offset(left), offset(right.min(end)));
+                // Byte regexes can match different bytes of one character.
+                // Paint the resulting character only once.
+                if let Some(last) = ranges.last_mut()
+                    && range.0 < last.1
+                {
+                    last.1 = last.1.max(range.1);
+                } else {
+                    ranges.push(range);
+                }
                 true
             })
             .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let suffix = if end < text.len() { "…" } else { "" };
+        let line_text = format!("{prefix}{}{suffix}", &text[start..end]);
 
         self.matches.push(ProjectSearchMatch {
             line_number,
@@ -3871,18 +3918,6 @@ impl grep_searcher::Sink for SearchMatchCollector<'_> {
         });
         Ok(true)
     }
-}
-
-/// Truncate a string to at most `max_bytes` bytes without splitting a `char`.
-fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
 }
 
 pub(crate) fn read_diff(
