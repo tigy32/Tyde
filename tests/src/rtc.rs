@@ -24,7 +24,7 @@ impl AuthHandler for RelayAuth {
     }
 }
 
-pub async fn relay() -> RelayFixture {
+async fn turn_server() -> (Server, SocketAddr) {
     let conn = Arc::new(
         tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
@@ -47,6 +47,11 @@ pub async fn relay() -> RelayFixture {
     })
     .await
     .expect("start real TURN server");
+    (server, address)
+}
+
+pub async fn relay() -> RelayFixture {
+    let (server, address) = turn_server().await;
     let browser_ice = MobileIceServer {
         urls: vec![MobileTurnUrl(format!("turn:{address}?transport=udp"))],
         username: "tyde-test".to_owned(),
@@ -97,7 +102,7 @@ pub async fn relay() -> RelayFixture {
                     let acceptor = acceptor.clone();
                     let outage = connection_outage.clone();
                     connections.spawn(async move {
-                        if let Err(error) = tls_frontend(acceptor, socket, address, outage).await {
+                        if let Err(error) = tls_frontend(acceptor, socket, outage).await {
                             eprintln!("TLS TURN fixture connection ended: {error}");
                         }
                     });
@@ -175,16 +180,17 @@ impl Drop for RelayFixture {
 }
 
 // Terminate real TLS and pass unmodified TURN messages to the real relay server.
-// Each TLS connection owns its own TURN allocation tuple on the UDP side.
+// A TLS disconnect releases the proxy's UDP port without a TURN deallocation.
+// Scope the allocation table to that connection so port reuse cannot hit a stale tuple.
 async fn tls_frontend(
     acceptor: tokio_rustls::TlsAcceptor,
     socket: tokio::net::TcpStream,
-    turn: SocketAddr,
     outage: Arc<RelayOutage>,
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let tls = acceptor.accept(socket).await?;
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let (server, turn) = turn_server().await;
     udp.connect(turn).await?;
     let (mut reader, mut writer) = tokio::io::split(tls);
     let mut receive_tls = async || -> std::io::Result<()> {
@@ -223,6 +229,15 @@ async fn tls_frontend(
         }
     };
     let result: std::io::Result<((), ())> = tokio::try_join!(receive_tls(), send_tls());
+    let allocations = server
+        .get_allocations_info(None)
+        .await
+        .expect("TLS TURN allocations");
+    eprintln!(
+        "TLS TURN fixture closing: live allocations={}",
+        allocations.len()
+    );
+    server.close().await.expect("close TLS TURN server");
     result.map(|_| ())
 }
 
