@@ -2670,6 +2670,7 @@ mod wasm_tests {
             let previous_project = state.active_project.get_untracked();
             next_tick().await;
             navigate(NativeIntent::ChatDockClient)?;
+            state.draft_backend_override.set(Some(protocol::BackendKind::Claude));
             open_board()?;
             next_tick().await;
             check(projected()?.board_toolbar.is_none() && projected()?.activity_rail.is_none()
@@ -2677,6 +2678,8 @@ mod wasm_tests {
                 "Horizontal bars keep the board's web actions")?;
             navigate(NativeIntent::ChatDockShell)?;
             next_tick().await;
+            check(!crate::native::can_leave_workspace(&state),
+                "Launch options still prevent switching hosts")?;
             check(projected()?.board_toolbar == Some(true)
                 && projected()?.activity_rail.is_some_and(|rail| rail.back_label.is_some() && rail.new_chat == Some(true))
                 && find(board)?.text_content().is_some_and(|text| !text.contains("New agent") && !text.contains("Back"))
@@ -2690,6 +2693,9 @@ mod wasm_tests {
                 && state.active_project.get().is_some_and(|project| project.project_id.0 == "entry-project")
                 && !state.project_picker_open.get(),
                 "Board Compose opens a draft for the board's project without asking again")?;
+            check(state.draft_backend_override.get_untracked() == Some(protocol::BackendKind::Claude),
+                "Rotating into the Duo rail and starting a chat keeps the selected backend")?;
+            state.draft_backend_override.set(None);
             navigate(NativeIntent::Back)?;
             next_tick().await;
             check(projected()?.board_toolbar == Some(true), "Back from Compose returns to the same board")?;
@@ -2717,6 +2723,15 @@ mod wasm_tests {
             state.open_agent_chat(crate::state::ActiveAgentRef {
                 local_host_id: host_id.clone(), agent_id: protocol::AgentId("entry-project-agent".into()),
             });
+            let held = bridge::LocalSubmissionId(810_000);
+            state.hold_submission(crate::state::PendingSubmission {
+                human_input_id: protocol::HumanInputId(uuid::Uuid::new_v4().to_string()), failure_reason: None,
+                action: protocol::HumanInputAction::Send, local_submission_id: held,
+                origin: state.mint_submission_origin(), local_host_id: host_id.clone(), connection_instance_id: None,
+                spawn_payload: None, target: crate::state::SubmissionTarget::Agent(state.active_agent.get_untracked().unwrap().as_agent_ref()),
+                text: "Held message".into(), images: Vec::new(), tool_response: None,
+                state: crate::state::PendingSubmissionState::DeliveryUnknown,
+            });
             state.set_chat_input("Keep this draft".into());
             next_tick().await;
             check(projected()?.activity_rail.is_some_and(|rail| rail.back_label.is_some() && rail.new_chat == Some(false)),
@@ -2726,6 +2741,8 @@ mod wasm_tests {
                 "A stale Compose activation cannot discard edits")?;
             state.set_chat_input(String::new());
             next_tick().await;
+            check(projected()?.activity_rail.is_some_and(|rail| rail.new_chat == Some(true)),
+                "A held message does not block New Chat once the composer is empty")?;
             navigate(NativeIntent::NewChat)?;
             next_tick().await;
             check(projected()?.activity_rail.is_some_and(|rail| rail.back_label.is_some() && rail.new_chat.is_none())
@@ -2735,6 +2752,12 @@ mod wasm_tests {
             next_tick().await;
             check(state.active_agent.get_untracked().is_some_and(|agent| agent.agent_id.0 == "entry-project-agent"),
                 "Back from the new draft returns to the prior chat")?;
+            let held_text = find("[data-mobile-test='agent-pending-submissions'] [data-mobile-test='pending-submission-text']")?;
+            check(held_text.text_content().as_deref() == Some("Held message")
+                && held_text.get_bounding_client_rect().height() > 0.0
+                && find("[data-mobile-test='agent-pending-submissions'] [data-mobile-test='pending-submission-edit']:enabled")?.get_bounding_client_rect().width() > 0.0,
+                "Back shows the held message with an available Edit action")?;
+            state.retire_submission_attempt(held);
             navigate(NativeIntent::Back)?;
             navigate(NativeIntent::Home)?;
             state.active_project.set(previous_project);
@@ -3108,7 +3131,15 @@ mod wasm_tests {
             navigate(NativeIntent::Back)?;
             next_tick().await;
             navigate(NativeIntent::Agents)?;
+            state.draft_backend_override.set(Some(protocol::BackendKind::Claude));
+            navigate(NativeIntent::ChatDockClient)?;
             next_tick().await;
+            check(projected()?.activity_rail.is_none(), "Portrait uses the navigation bar")?;
+            navigate(NativeIntent::RegularLandscape)?;
+            navigate(NativeIntent::ChatDockShell)?;
+            next_tick().await;
+            check(projected()?.activity_rail.is_some_and(|rail| rail.new_chat == Some(true)),
+                "Rotating Agents with a selected backend enables New Chat in the Duo rail")?;
             navigate(NativeIntent::NewChat)?;
             next_tick().await;
             check(projected()?.modal, "Project sheet must disable system navigation")?;
@@ -3124,7 +3155,9 @@ mod wasm_tests {
             check(!projected()?.modal, "Closing the sheet restores native navigation")?;
             let composer = find("[data-mobile-test='chat-input']")?
                 .dyn_into::<web_sys::HtmlTextAreaElement>().map_err(|_| "Composer is not editable")?;
-            state.draft_backend_override.set(Some(protocol::BackendKind::Claude));
+            navigate(NativeIntent::CompactWidth)?;
+            state.native_chat_dock_owner.set(previous_dock_owner);
+            next_tick().await;
             let attach = js_sys::Function::new_with_args("root", r#"
                 return new Promise((resolve, reject) => {
                     const observer = new MutationObserver(() => {

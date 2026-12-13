@@ -322,9 +322,8 @@ pub fn install(state: AppState) {
         });
     }
     let compose_state = state.clone();
-    let compose_enabled = Memo::new(move |_| {
-        activity_rail_owned(&compose_state) && can_leave_workspace(&compose_state)
-    });
+    let compose_enabled =
+        Memo::new(move |_| activity_rail_owned(&compose_state) && can_start_chat(&compose_state));
     let projection_state = state.clone();
     Effect::new(move |_| {
         let presentation = presentation(
@@ -365,15 +364,24 @@ pub fn track_unsaved(open: impl Into<Signal<bool>>) {
 }
 
 pub fn can_leave_workspace(state: &AppState) -> bool {
-    state.chat_input.get().is_empty()
-        && state.chat_images.get().is_empty()
-        && state.pending_submissions.get().is_empty()
+    can_start_chat(state)
+        && state.pending_submissions.with(|records| records.is_empty())
         && state.draft_session_settings.get().0.is_empty()
         && state.draft_backend_override.get().is_none()
         && state.draft_custom_agent_id.get().is_none()
+        && matches!(state.voice_ui.get(), crate::voice::MobileVoiceState::Idle)
+}
+
+// Same-host New Chat retains launch options and held submissions, but replaces the composer.
+fn can_start_chat(state: &AppState) -> bool {
+    state.chat_input.with(|text| text.is_empty())
+        && state.chat_images.with(|images| images.is_empty())
         && !state.project_picker_open.get()
         && !state.session_settings_open.get()
-        && matches!(state.voice_ui.get(), crate::voice::MobileVoiceState::Idle)
+        && matches!(
+            state.voice_ui.get(),
+            crate::voice::MobileVoiceState::Idle | crate::voice::MobileVoiceState::Failed(_)
+        )
         && !state
             .native_unsaved_sources
             .with(|sources| sources.iter().any(|source| source.get()))
@@ -440,7 +448,7 @@ pub(crate) fn handle_intent(state: &AppState, intent: NativeIntent) {
         }
         NativeIntent::NewChat => {
             let rail = activity_rail_owned(state);
-            if rail && (!activity_can_compose(state) || !can_leave_workspace(state)) {
+            if rail && (!activity_can_compose(state) || !can_start_chat(state)) {
                 return;
             }
             let project = board_toolbar_target(state).or_else(|| {
