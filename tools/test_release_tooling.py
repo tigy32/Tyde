@@ -615,6 +615,38 @@ class MobileWebVerificationTests(unittest.TestCase):
         self.assertEqual(release_tool.header_content_type(headers), "application/wasm")
 
 
+class DesktopStartupTests(unittest.TestCase):
+    def test_renderer_loss_fails_even_when_shell_survives(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            binary = pathlib.Path(directory) / "tyde"
+            binary.write_text(
+                """#!/usr/bin/env python3
+import os, signal, sys
+if sys.argv[1:] == ["--version"]:
+    print("1.2.3")
+    sys.exit(0)
+ready = ["webview.lifecycle event=frontend_ready label=main generation=0",
+         "proxy router received line from host"]
+loss = "ui.diagnostic layer=native event=web_process_terminated reason=crashed first_only=true"
+events = [*ready, loss] if os.environ["PHASE"] == "after" else [loss, *ready]
+print(*events, sep="\\n", flush=True)
+signal.pause()
+""",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            for phase in ("after", "before"):
+                with self.subTest(phase=phase):
+                    result = subprocess.run(
+                        [sys.executable, str(TOOLS_DIR / "smoke_desktop_release.py"),
+                         "--binary", str(binary), "--expected-version", "v1.2.3",
+                         "--log-directory", directory],
+                        env=dict(os.environ, PHASE=phase), capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"FAIL WebKit web process terminated {phase}", result.stderr)
+
+
 class ReleaseShellTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()

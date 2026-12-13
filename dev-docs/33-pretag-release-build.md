@@ -45,6 +45,13 @@ Linux runs with Xvfb and a private D-Bus session. Windows also checks the
 private store ACL. These are real application launches, with no agent turns
 or full test suite.
 
+On Linux, a native WebKit web-process termination fails startup even when
+the desktop shell survives, including during the five-second observation
+after readiness. WebKit reports `crashed` even for an externally killed
+renderer. The smoke log prints the system-wide Linux OOM kill count before
+launch and after a termination; an increase alone does not identify the
+victim. Do not infer a WebKit fault or an OOM kill from the reason alone.
+
 The same desktop smoke is mandatory in every `release.yml` build job. On
 macOS it launches the signed `Tyde.app/Contents/MacOS/tyde` that will be
 packaged. All five build jobs must pass before update-manifest assembly,

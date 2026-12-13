@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import enum
 import os
 import pathlib
 import queue
@@ -9,11 +10,31 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 
 
 FRONTEND_READY = "webview.lifecycle event=frontend_ready label=main "
 HOST_READY = "proxy router received line from host"
+WEB_PROCESS_TERMINATED = "ui.diagnostic layer=native event=web_process_terminated "
+
+
+class StartupEvent(enum.Enum):
+    READY = enum.auto()
+    WEB_PROCESS_TERMINATED = enum.auto()
+    OUTPUT_ENDED = enum.auto()
+
+
+def log_oom_kills(phase: str) -> None:
+    if sys.platform != "linux":
+        return
+    try:
+        with open("/proc/vmstat", encoding="ascii") as counters:
+            for line in counters:
+                if line.startswith("oom_kill "):
+                    print(f"Linux system-wide OOM kills {phase}: {int(line.split()[1])}", flush=True)
+                    return
+        print("Linux vmstat has no oom_kill counter", file=sys.stderr)
+    except OSError as error:
+        print(f"Cannot read Linux vmstat: {error}", file=sys.stderr)
 
 
 def launch(binary: pathlib.Path, log_directory: pathlib.Path, shell: str | None) -> None:
@@ -25,7 +46,8 @@ def launch(binary: pathlib.Path, log_directory: pathlib.Path, shell: str | None)
     )
     if shell is not None:
         environment["SHELL"] = shell
-    output: queue.Queue[str | None] = queue.Queue()
+    output: queue.Queue[StartupEvent] = queue.Queue()
+    log_oom_kills("before launch")
     with (log_directory / "startup.log").open("w", encoding="utf-8") as log:
         process = subprocess.Popen(
             [str(binary)], cwd=binary.parent, env=environment,
@@ -35,37 +57,40 @@ def launch(binary: pathlib.Path, log_directory: pathlib.Path, shell: str | None)
         )
 
         def read_output() -> None:
+            frontend_ready = host_ready = False
             try:
                 for line in process.stdout:
                     log.write(line)
                     log.flush()
-                    output.put(line)
+                    if WEB_PROCESS_TERMINATED in line:
+                        output.put(StartupEvent.WEB_PROCESS_TERMINATED)
+                    elif not (frontend_ready and host_ready):
+                        frontend_ready |= FRONTEND_READY in line
+                        host_ready |= HOST_READY in line
+                        if frontend_ready and host_ready:
+                            output.put(StartupEvent.READY)
             finally:
-                output.put(None)
+                output.put(StartupEvent.OUTPUT_ENDED)
 
         reader = threading.Thread(target=read_output)
         reader.start()
-        deadline = time.monotonic() + 600
-        frontend_ready = False
-        host_ready = False
         try:
-            while not (frontend_ready and host_ready):
-                try:
-                    line = output.get(timeout=max(0, deadline - time.monotonic()))
-                except queue.Empty as error:
-                    raise RuntimeError("Desktop startup test hung for ten minutes") from error
-                if line is None:
-                    raise RuntimeError(
-                        f"Desktop exited before frontend and host readiness (exit {process.wait()})"
-                    )
-                frontend_ready |= FRONTEND_READY in line
-                host_ready |= HOST_READY in line
             try:
-                status = process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            else:
-                raise RuntimeError(f"Desktop exited after readiness (exit {status})")
+                event = output.get(timeout=600)
+            except queue.Empty as error:
+                raise RuntimeError("Desktop startup test hung for ten minutes") from error
+            phase = "before frontend and host readiness"
+            if event is StartupEvent.READY:
+                phase = "after readiness"
+                try:
+                    event = output.get(timeout=5)
+                except queue.Empty as error:
+                    if (status := process.poll()) is not None:
+                        raise RuntimeError(f"Desktop exited after readiness (exit {status})") from error
+            if event is StartupEvent.OUTPUT_ENDED:
+                if (status := process.poll()) is not None:
+                    raise RuntimeError(f"Desktop exited {phase} (exit {status})")
+                raise RuntimeError(f"Desktop output ended {phase} with shell still running")
         finally:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -74,6 +99,12 @@ def launch(binary: pathlib.Path, log_directory: pathlib.Path, shell: str | None)
             process.wait()
             reader.join()
             process.stdout.close()
+        # A termination already in the pipe at the survival deadline precedes EOF.
+        if event is StartupEvent.READY:
+            event = output.get_nowait()
+        if event is StartupEvent.WEB_PROCESS_TERMINATED:
+            log_oom_kills("after web process termination")
+            raise RuntimeError(f"WebKit web process terminated {phase}")
     print(f"PASS desktop frontend and local host startup ({shell or sys.platform})")
 
 
