@@ -870,6 +870,12 @@ def assemble(args, *, upload_manifest=True):
         if selected_runs[args.target] != str(restored["run_id"]):
             raise ControllerError("Selected architecture fragment run differs from restored complete checkpoint")
     verify_files(args.retained, data["outputs"])
+    return assemble_fragments(args, data, selected_runs, restored, upload_manifest=upload_manifest)
+
+
+def assemble_fragments(args, data, selected_runs, restored, *, upload_manifest, pending_assets=None):
+    if pending_assets and upload_manifest:
+        raise ControllerError("Cannot upload a preflight manifest")
     provenance(args, args.fragments_run_id)
     run_artifacts = {}
     release = draft(args)
@@ -918,21 +924,29 @@ def assemble(args, *, upload_manifest=True):
                     if asset_receipts[name]["signature"] != entry["signature"]:
                         raise ControllerError("Conflicting signatures for updater aliases")
                     continue
-                matches = [a for a in release["assets"] if a["name"] == name]
-                if len(matches) != 1:
-                    raise ControllerError("Missing or ambiguous updater release asset")
-                payload = root / name
-                payload.write_bytes(download_asset(args, matches[0]))
+                if pending_assets and target == args.target:
+                    payload = pending_assets[name]
+                    asset_id = None
+                else:
+                    matches = [a for a in release["assets"] if a["name"] == name]
+                    if len(matches) != 1:
+                        raise ControllerError("Missing or ambiguous updater release asset")
+                    payload = root / name
+                    payload.write_bytes(download_asset(args, matches[0]))
+                    asset_id = matches[0]["id"]
                 verify_update(config, payload, entry["signature"])
                 if target == args.target and digest(payload) != data["outputs"].get(f"output/artifacts/{name}"):
                     raise ControllerError("Release updater differs from retained source-bound output")
-                asset_receipts[name] = {"sha256": digest(payload), "signature": entry["signature"], "asset_id": matches[0]["id"],
+                asset_receipts[name] = {"sha256": digest(payload), "signature": entry["signature"], "asset_id": asset_id,
                                         "fragment_run_id": fragment_receipts[target]["run_id"]}
             shutil.copyfile(path, fragments / path.name)
         manifest = root / "tyde-update.json"
         update_manifest.assemble(argparse.Namespace(tag=args.tag, repository=args.repository, fragments=fragments, output=manifest))
         # Validate the entire release asset set before writing the aggregate, never publish a partial.
         candidate = draft(args)
+        if pending_assets:
+            existing = {a["name"] for a in candidate["assets"]}
+            candidate["assets"].extend({"name": n} for n in pending_assets if n not in existing)
         candidate["assets"] = [a for a in candidate["assets"] if a["name"] != "tyde-update.json"] + [{"name": "tyde-update.json"}]
         release_tool.validate_release(candidate, args.tag)
         assembly = {"repository": args.repository, "tag": args.tag,
@@ -941,6 +955,7 @@ def assemble(args, *, upload_manifest=True):
                     "fragments": fragment_receipts, "assets": asset_receipts}
         if upload_manifest:
             command(["gh", "release", "upload", args.tag, manifest, "--repo", args.repository, "--clobber"])
+        if upload_manifest or pending_assets:
             shutil.copyfile(manifest, args.retained / "tyde-update.json")
             save(args.retained / "assembly.json", assembly)
         return assembly

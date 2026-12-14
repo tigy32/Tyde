@@ -1,5 +1,5 @@
 name: Release
-run-name: Release ${{ inputs.version || github.ref_name }} @ ${{ inputs.source_sha || github.sha }}
+run-name: ${{ inputs.linux_checkpoint_run && 'Linux recovery' || inputs.linux_failure_run && 'Linux diagnostic' || 'Release' }} ${{ inputs.version || github.ref_name }} @ ${{ inputs.source_sha || github.sha }}
 
 concurrency:
   group: release-${{ inputs.version || github.ref_name }}
@@ -18,6 +18,12 @@ on:
         description: 'Expected tagged commit (required by release cadence)'
         type: string
         default: ''
+      linux_failure_run:
+        description: 'Linux x64 only: original failed Release run; diagnose without modifying the draft'
+        type: string
+      linux_checkpoint_run:
+        description: 'With linux_failure_run: explicitly import this reviewed Linux diagnostic run into the draft instead of building'
+        type: string
       publish:
         description: 'Publish after artifacts are uploaded (required before remotes can download prereleases)'
         type: boolean
@@ -30,6 +36,7 @@ permissions:
 
 jobs:
   create-release:
+    if: ${{ !inputs.linux_failure_run && !inputs.linux_checkpoint_run }}
     outputs:
       source_sha: ${{ steps.provenance.outputs.source_sha }}
     runs-on: ubuntu-latest
@@ -98,14 +105,15 @@ jobs:
 
   build:
     needs: create-release
-    env:
+    env: &desktop_env
       RELEASE_TAG: ${{ github.event.inputs.version || github.ref_name }}
       TYDE_RELEASE_TAG: ${{ github.event.inputs.version || github.ref_name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: ubuntu-22.04
+          - &linux_x64
+            platform: ubuntu-22.04
             rust-target: x86_64-unknown-linux-gnu
             server-target: x86_64-unknown-linux-musl
             tauri-args: --target x86_64-unknown-linux-gnu
@@ -120,15 +128,42 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
 
-    steps:
+    steps: &desktop_steps
       - uses: actions/checkout@v4
+        if: github.job == 'build'
         with:
           ref: ${{ env.RELEASE_TAG }}
 
-      - name: Setup Python
+      - &linux_source
+        uses: actions/checkout@v4
+        if: github.job != 'build'
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - &linux_controller
+        uses: actions/checkout@v4
+        if: github.job != 'build'
+        with:
+          ref: ${{ github.sha }}
+          path: .release-controller
+          fetch-depth: 0
+          persist-credentials: false
+      - &desktop_python
+        name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.x'
+
+      - name: Verify Linux diagnostic scope and frozen inputs
+        if: github.job == 'linux-diagnostic'
+        env: &linux_inputs
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          FAILED_RUN: ${{ inputs.linux_failure_run }}
+          CHECKPOINT_RUN: ${{ inputs.linux_checkpoint_run }}
+          REQUEST_PUBLISH: ${{ inputs.publish }}
+        run: python .release-controller/tools/linux_release.py verify
 
       - name: Verify release version matches tag
         run: python tools/check_release_version.py "${{ env.RELEASE_TAG }}"
@@ -187,6 +222,7 @@ jobs:
           workspaces: . -> target
           prefix-key: release
           cache-bin: false
+          save-if: ${{ github.job == 'build' }}
 
       # taiki-e/install-action is arch-aware (fetches aarch64 vs x86_64
       # correctly); jetli/trunk-action@v0.5.0 hardcoded the x86_64 linux tarball
@@ -265,7 +301,26 @@ jobs:
           # MSI rejects semver prerelease labels; stable Windows builds still use all bundles.
           args: ${{ matrix.tauri-args }}${{ matrix.platform == 'windows-latest' && contains(env.RELEASE_TAG, '-') && ' --bundles nsis' || '' }}
 
+      - name: Diagnose Linux renderer and require native startup
+        if: github.job == 'linux-diagnostic'
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          sudo apt-get install -y strace
+          xvfb-run --auto-servernum dbus-run-session -- python .release-controller/tools/linux_renderer.py \
+            --binary "target/${{ matrix.rust-target }}/release/tyde" --tag "$RELEASE_TAG" \
+            --output "$RUNNER_TEMP/linux-evidence"
+
+      - name: Retain sanitized renderer evidence
+        if: always() && github.job == 'linux-diagnostic'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-renderer-evidence
+          path: ${{ runner.temp }}/linux-evidence/renderer.json
+          if-no-files-found: error
+
       - name: Smoke test desktop startup
+        if: github.job == 'build'
         shell: bash
         run: |
           binary="target/${{ matrix.rust-target }}/release/tyde"
@@ -283,7 +338,7 @@ jobs:
             --log-directory "$RUNNER_TEMP/desktop-startup"
 
       - name: Retain desktop startup logs
-        if: always()
+        if: always() && github.job == 'build'
         uses: actions/upload-artifact@v4
         with:
           name: desktop-startup-${{ matrix.rust-target }}
@@ -320,7 +375,7 @@ jobs:
           "HEADLESS_ARCHIVE=$archive" >> $env:GITHUB_ENV
 
       - name: Upload headless Tyde server binary
-        if: matrix.platform != 'windows-latest'
+        if: github.job == 'build' && matrix.platform != 'windows-latest'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -381,12 +436,14 @@ jobs:
             --output "$RUNNER_TEMP/tyde-updates"
 
       - name: Upload signed desktop installers
+        if: github.job == 'build'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$RELEASE_TAG" "$RUNNER_TEMP"/tyde-updates/artifacts/* --clobber
 
       - uses: actions/upload-artifact@v4
+        if: github.job == 'build'
         with:
           name: update-${{ matrix.rust-target }}
           path: ${{ runner.temp }}/tyde-updates/update-*.json
@@ -402,7 +459,7 @@ jobs:
           done
 
       - name: Upload Linux checksums
-        if: startsWith(matrix.platform, 'ubuntu')
+        if: github.job == 'build' && startsWith(matrix.platform, 'ubuntu')
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -411,6 +468,40 @@ jobs:
           for f in "$BUNDLE_DIR"/appimage/*.sha256 "$BUNDLE_DIR"/deb/*.sha256; do
             [ -f "$f" ] && gh release upload "$RELEASE_TAG" "$f" --clobber
           done
+
+      - name: Verify and retain Linux signed checkpoint
+        if: github.job == 'linux-diagnostic'
+        env: *linux_inputs
+        run: python .release-controller/tools/linux_release.py retain
+      - uses: actions/upload-artifact@v4
+        if: github.job == 'linux-diagnostic'
+        with:
+          name: linux-x64-checkpoint
+          path: ${{ runner.temp }}/linux-checkpoint/
+          if-no-files-found: error
+          compression-level: 0
+
+  linux-diagnostic:
+    if: inputs.linux_failure_run != '' && inputs.linux_checkpoint_run == ''
+    env: *desktop_env
+    strategy:
+      matrix:
+        include:
+          - *linux_x64
+    runs-on: ${{ matrix.platform }}
+    steps: *desktop_steps
+
+  linux-recover:
+    if: inputs.linux_checkpoint_run != ''
+    runs-on: ubuntu-latest
+    env: *desktop_env
+    steps:
+      - *linux_source
+      - *linux_controller
+      - *desktop_python
+      - name: Verify and import only the reviewed Linux checkpoint
+        env: *linux_inputs
+        run: python .release-controller/tools/linux_release.py recover
 
   macos-build:
     needs: create-release
@@ -516,7 +607,7 @@ jobs:
       - update-manifest
       - deploy-mobile-web
     if: |
-      always() &&
+      always() && !inputs.linux_failure_run && !inputs.linux_checkpoint_run &&
       needs.build.result == 'success' &&
       needs.macos-build.result == 'success' &&
       needs.update-manifest.result == 'success' &&

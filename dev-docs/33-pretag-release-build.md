@@ -83,3 +83,39 @@ dispatched, delete that branch after the run (and only with separate approval):
 ```sh
 git push origin --delete <temporary-branch>
 ```
+
+## Recover a single failed Linux x86_64 startup
+
+Only for an existing beta draft whose original main-dispatched Release run
+failed Linux x64 desktop smoke and passed the other four platforms. Dispatch
+on validated, pushed main. Use the original run ID and full tagged commit:
+
+```sh
+gh workflow run release.yml --ref main -f version="$tag" -f source_sha="$sha" \
+  -f linux_failure_run="$failed_run" -f publish=false
+```
+
+This selects only the Linux diagnostic job. The application, toolchain and
+package inputs come from the tag; the controller and smoke gate come from
+main. Both a signal-traced launch and an ordinary launch must pass on the
+same release binary. Inspect `linux-renderer-evidence/renderer.json` for
+renderer exit signals, the core-dump flag, kernel fault library, matching
+kernel OOM victim and system-wide OOM counter changes. Group cleanup
+deliberately kills the renderer; a cleanup SIGKILL is not a startup crash.
+Raw traces, cores, startup output and journal lines are not uploaded.
+A successful reproduction does **not** establish the original cause.
+
+Only after reviewing that evidence and obtaining recovery approval, select
+the successful diagnostic **run ID**, not an artifact ID:
+
+```sh
+gh workflow run release.yml --ref main -f version="$tag" -f source_sha="$sha" \
+  -f linux_failure_run="$failed_run" -f linux_checkpoint_run="$diagnostic_run" -f publish=false
+```
+
+Before writing, this checks the four original fragments against the draft
+updater bytes and signatures and verifies the signed Linux checkpoint.
+It adds the missing Linux files and assembled manifest to the pinned draft
+by ID. It never rebuilds or replaces an asset.
+Neither mode deploys or publishes. The existing confirmed mobile-web
+backfill, beta verification and publication gates still apply separately.

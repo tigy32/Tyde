@@ -1076,7 +1076,7 @@ esac
 
 
 
-class MacosWorkflowParserTests(unittest.TestCase):
+class ReleaseWorkflowParserTests(unittest.TestCase):
     def test_recovery_workflow_contexts_with_real_actionlint(self):
         import platform
         import tarfile
@@ -1111,6 +1111,9 @@ class MacosWorkflowParserTests(unittest.TestCase):
                 binary.write_bytes(bundle.extractfile("actionlint").read())
             binary.chmod(0o755)
             command = [str(binary), "-shellcheck=", "-pyflakes=", "-no-color", "-"]
+            linux = (REPO_ROOT / ".github/workflows/release.yml").read_text()
+            result = subprocess.run(command, input=linux, capture_output=True, text=True, cwd=REPO_ROOT)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             workflow = (REPO_ROOT / ".github/workflows/macos-release.yml").read_text()
             result = subprocess.run(command, input=workflow, capture_output=True, text=True,
                                     cwd=REPO_ROOT)
@@ -1126,7 +1129,7 @@ class MacosWorkflowParserTests(unittest.TestCase):
             self.assertIn('context "runner" is not allowed here', result.stdout)
 
 
-class MacosControllerFlowTests(unittest.TestCase):
+class ReleaseControllerFixture(unittest.TestCase):
     """Real Git, CLI processes, HTTP artifact transport and updater cryptography.
 
     Apple CLI doubles model network and verification outcomes on non-macOS hosts;
@@ -1151,7 +1154,6 @@ class MacosControllerFlowTests(unittest.TestCase):
         self.source_state = "frozen"
         self.target = "aarch64-apple-darwin"
         self.repository = "fixture/Tyde"
-        self.tag = "v1.2.3"
         self.responses = {}
         self.downloads = {}
         self.uploads = {}
@@ -1162,6 +1164,7 @@ class MacosControllerFlowTests(unittest.TestCase):
         self.direct_release_assets = False
         self.asset_overrides = {}
         self.release_overrides = {}
+        self.replace_draft_on_download = None
         self.extra_releases = []
         self.wait_entered = threading.Event()
         self.wait_release = threading.Event()
@@ -1216,6 +1219,8 @@ class MacosControllerFlowTests(unittest.TestCase):
                     raw = json.dumps(owner.responses[key]).encode()
                 elif key in owner.downloads:
                     raw = owner.downloads[key]
+                    if owner.replace_draft_on_download == key:
+                        owner.release_overrides["id"] = 2
                 elif key.startswith("releases/assets/"):
                     raw = list(owner.uploads.values())[int(key.rsplit("/", 1)[1])]
                 elif key == "wait-event":
@@ -1314,7 +1319,9 @@ if (process.argv[2] === 'generate') {
         self.source_sha = self.git(self.controller, "rev-parse", "HEAD")
         self.git(self.controller, "tag", self.tag)
         tools = self.controller / "tools"
-        for name in ("macos_release.py", "update_manifest.py", "set_release_version.py", "check_release_version.py", "release_tool.py", "check_mobile_web_manifest.py", "merge_mobile_web_manifest.py"):
+        for name in ("linux_release.py", "linux_renderer.py", "smoke_desktop_release.py",
+                     "macos_release.py", "update_manifest.py", "set_release_version.py", "check_release_version.py",
+                     "release_tool.py", "check_mobile_web_manifest.py", "merge_mobile_web_manifest.py"):
             shutil.copyfile(TOOLS_DIR / name, tools / name)
         shutil.copytree(REPO_ROOT / "web", self.controller / "web")
         self.git(self.controller, "add", ".")
@@ -1410,6 +1417,12 @@ if name=='aws':
   sys.exit()
  raise SystemExit(35)
 if name=='curl':
+ if '--upload-file' in args:
+  path=pathlib.Path(args[args.index('--upload-file')+1])
+  if args[-1] != 'https://uploads.github.com/repos/fixture/Tyde/releases/1/assets?name='+path.name: sys.exit(36)
+  if sys.stdin.read().strip()!='Authorization: Bearer fixture': sys.exit(37)
+  request('/upload/'+path.name,path.read_bytes())
+  print('201',end=''); sys.exit()
  url=args[-1]; raw=request('/repos/fixture/Tyde/'+url.removeprefix('https://tycode.dev/'))
  if (root/'public-corruption').exists() and url.endswith('.wasm'): raw=b'corrupt'
  pathlib.Path(args[args.index('--output')+1]).write_bytes(raw)
@@ -1547,6 +1560,137 @@ else: raise SystemExit(27)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output.read_text(), f"available={str(available).lower()}\n")
         return result.stdout
+
+
+class LinuxControllerFlowTests(ReleaseControllerFixture):
+    tag = "v1.2.3-beta.4"
+
+    def test_diagnose_then_recover_only_frozen_linux_into_existing_draft(self):
+        import zipfile
+
+        version = self.tag[1:]
+        self.release_overrides["prerelease"] = True
+        target = "x86_64-unknown-linux-gnu"
+        self.responses["actions/runs/10"].update(event="workflow_dispatch", run_attempt=1,
+                                               head_sha=self.source_sha, conclusion="failure")
+        jobs = [{"name": f"build (ubuntu-22.04, {target}, ...)", "conclusion": "failure",
+                 "steps": [{"name": "Smoke test desktop startup", "conclusion": "failure"}]}]
+        for other in release_tool.update_manifest.TARGETS.keys() - {target}:
+            jobs.append({"name": f"build ({other})", "conclusion": "success"})
+        self.responses["actions/runs/10/jobs?per_page=100"] = {"total_count": 5, "jobs": jobs}
+        work = self.root / "runner-temp"
+        work.mkdir()
+        env = dict(self.env, GITHUB_REPOSITORY=self.repository, RELEASE_TAG=self.tag,
+                   GITHUB_REF="refs/heads/main", GITHUB_SHA=self.controller_sha, FAILED_RUN="10",
+                   SOURCE_SHA=self.source_sha, RUNNER_TEMP=str(work), REQUEST_PUBLISH="false",
+                   GITHUB_RUN_ID="11", GH_TOKEN="fixture")
+
+        def invoke(operation, success=True):
+            result = subprocess.run([sys.executable, self.controller / "tools/linux_release.py", operation],
+                                    cwd=self.source, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+
+        release = self.source / f"target/{target}/release"
+        release.mkdir(parents=True)
+        (release / "tyde").write_bytes(b"desktop")
+        evidence = work / "linux-evidence"
+        evidence.mkdir()
+        smoke = {"status": 0, "frontend_ready": True, "host_ready": True, "web_process_terminated": False,
+                 "kernel_query_status": 0, "kernel_webkit_oom_records": 0, "kernel_webkit_fault_records": 0}
+        renderer = {"after_group_cleanup_started": True, "signal": "SIGSEGV", "exit": None,
+                    "kernel_oom_victim": False, "kernel_fault": False, "core_dumped": False}
+        report = {"source": self.source_sha, "controller": self.controller_sha, "native": smoke,
+                  "traced": {**smoke, "renderers": [renderer]}, "binary_sha256": hashlib.sha256(b"desktop").hexdigest()}
+        files = {a["name"] for a in release_assets(self.tag)}
+        x64 = {n for n in files if "amd64" in n or "x86_64-linux" in n or n.endswith(".x86_64.rpm")}
+        server = "tyde-server-x86_64-unknown-linux-musl.zip"
+        x64.add(server)
+        member = zipfile.ZipInfo("tyde-server")
+        member.external_attr = 0o100755 << 16
+        with zipfile.ZipFile(work / server, "w") as archive:
+            archive.writestr(member, b"server")
+        artifacts = []
+        for index, (platform, (base, patterns)) in enumerate(release_tool.update_manifest.TARGETS.items()):
+            folder = work / ("tyde-updates" if platform == target else platform)
+            payloads = folder / "artifacts"
+            payloads.mkdir(parents=True)
+            entries = {}
+            for kind in patterns:
+                if kind == "app":
+                    name = f"tyde-update-{version}-{platform}.app.tar.gz"
+                elif kind == "nsis":
+                    name = f"Tyde_{version}_x64-setup.exe"
+                else:
+                    names = x64 if platform == target else files - x64
+                    name = next(n for n in names if n.lower().endswith("." + kind))
+                payload = payloads / name
+                payload.write_bytes(name.encode())
+                subprocess.run(["node", self.crypto, payload], env=self.env, check=True)
+                sig = payload.with_name(name + ".sig")
+                entry = {"url": f"https://github.com/{self.repository}/releases/download/{self.tag}/{name}",
+                         "signature": sig.read_text()}
+                sig.unlink()
+                entries[f"{base}-{kind}"] = entry
+                if kind in ("app", "nsis", "appimage"):
+                    entries[base] = entry
+                if platform != target:
+                    self.uploads[name] = payload.read_bytes()
+                    payload.unlink()
+                elif kind != "rpm":
+                    bundle = release / "bundle" / kind
+                    bundle.mkdir(parents=True)
+                    (bundle / (name + ".sha256")).write_text(f"{hashlib.sha256(payload.read_bytes()).hexdigest()}  {name}")
+            (folder / f"update-{platform}.json").write_text(json.dumps({"version": version, "platforms": entries}))
+            if platform != target:
+                item = self.seal_artifact(30 + index, folder, name=f"update-{platform}")
+                item["workflow_run"]["head_sha"] = self.source_sha
+                artifacts.append(item)
+        self.responses["actions/runs/10/artifacts?per_page=100"] = {"total_count": 4, "artifacts": artifacts}
+        for name in files - x64 - {"tyde-update.json"}:
+            self.uploads.setdefault(name, name.encode())
+        original = self.uploads.copy()
+        jobs[0]["steps"][0]["name"] = "Signing"
+        invoke("verify", False)
+        jobs[0]["steps"][0]["name"] = "Smoke test desktop startup"
+        invoke("verify")
+        (evidence / "renderer.json").write_text(json.dumps(report))
+        invoke("retain", False)
+        self.assertFalse((work / "linux-checkpoint").exists())
+        renderer["signal"] = "SIGKILL"
+        (evidence / "renderer.json").write_text(json.dumps(report))
+        invoke("retain")
+        self.assertEqual(self.uploads, original)
+        artifact = self.seal_artifact(40, work / "linux-checkpoint", run_id=11, name="linux-x64-checkpoint")
+        self.responses["actions/runs/11/artifacts?per_page=100"] = {"total_count": 1, "artifacts": [artifact]}
+        info = self.run_metadata(11)
+        info.update(event="workflow_dispatch", run_attempt=1, conclusion="failure",
+                    display_title=f"Linux diagnostic {self.tag} @ {self.source_sha}")
+        self.responses["actions/runs/11"] = info
+        shutil.rmtree(work / "linux-checkpoint")
+        env.update(GITHUB_RUN_ID="12", CHECKPOINT_RUN="11")
+        invoke("recover", False)
+        self.assertEqual(self.uploads, original)
+        info["conclusion"] = "success"
+        missing = artifacts.pop()
+        invoke("recover", False)
+        self.assertEqual(self.uploads, original)
+        artifacts.append(missing)
+        shutil.rmtree(work / "linux-checkpoint")
+        self.replace_draft_on_download = "actions/artifacts/40/zip"
+        invoke("recover", False)
+        self.assertEqual(self.release_overrides.pop("id"), 2)
+        self.assertEqual(self.uploads, original)
+        self.replace_draft_on_download = None
+        shutil.rmtree(work / "linux-checkpoint")
+        invoke("recover")
+        self.assertEqual(set(self.uploads), files)
+        self.assertEqual({n: self.uploads[n] for n in original}, original)
+        self.assertFalse(self.published)
+        self.assertIn("linux-x86_64", json.loads(self.uploads["tyde-update.json"])["platforms"])
+
+
+class MacosControllerFlowTests(ReleaseControllerFixture):
+    tag = "v1.2.3"
 
     def test_actual_frozen_git_failure_preserves_quarantine_not_a_checkpoint(self):
         import tarfile
