@@ -9122,10 +9122,12 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
     let caller_a = fixture.agent_control_caller(&parent_a.agent_id).await;
     let caller_b = fixture.agent_control_caller(&parent_b.agent_id).await;
 
+    let decision_gate = MockGateHandle::new();
     let reservation = fixture
         .reserve_next_mock_launch(
             "credential-child-a",
-            MockScript::one(MockTurn::empty_agent_control_output()),
+            MockScript::one(MockTurn::empty_agent_control_output())
+                .then(MockTurn::gated_text("decision received", &decision_gate)),
         )
         .await;
     let child_a = mcp_spawn_agent_as(
@@ -9478,6 +9480,14 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
     .await;
     assert!(replay.events.iter().any(|event| matches!(event,
         AgentBootstrapEvent::AgentStart(start) if start.tyde_permissions == protocol::AgentTydePermissions::Agent)));
+    role_client
+        .send_message(&role_stream, "request permissions".into())
+        .await
+        .unwrap();
+    fixture::next_frame_matching_on(&mut role_client, "permission turn started", |env| {
+        is_activity_change(env, &role_stream, protocol::AgentActivity::Thinking)
+    })
+    .await;
     eprintln!("Role credential flow: observer attached");
     for approve in [false, true] {
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -9524,6 +9534,10 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
         .parse_payload::<protocol::AgentTydePermissionRequestChangedPayload>()
         .unwrap();
         let pending = pending.request.expect("human decision is pending");
+        fixture::next_frame_matching_on(&mut role_client, "permission needs input", |env| {
+            is_activity_change(env, &role_stream, protocol::AgentActivity::AwaitingUser)
+        })
+        .await;
         let progress = tokio::select! {
             progress = progress_rx.recv() => progress.expect("permission wait progress remains connected"),
             _ = &mut response => panic!("Permission request completed before the human decision"),
@@ -9559,6 +9573,7 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
             "pending request reconnect",
         )
         .await;
+        assert_eq!(replay.activity, protocol::AgentActivity::AwaitingUser);
         assert!(
             replay.pending_permission_request.as_ref() == Some(&pending),
             "Reconnect restores the actionable request independently of transcript history"
@@ -9586,6 +9601,10 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
         .parse_payload::<protocol::AgentTydePermissionRequestChangedPayload>()
         .unwrap();
         assert!(settled.request.is_none());
+        fixture::next_frame_matching_on(&mut role_client, "permission wait ended", |env| {
+            is_activity_change(env, &role_stream, protocol::AgentActivity::Thinking)
+        })
+        .await;
         let ServerResult::CallToolResult(result) = (&mut response).await.unwrap() else {
             panic!("Expected permission tool result");
         };
@@ -9600,6 +9619,8 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
         );
         permission_service.cancel().await.unwrap();
     }
+    decision_gate.release_one();
+    let _ = mcp_await_agent(&caller_a, &child_a).await;
     // Return to Agent so the pre-existing role-change flow still observes both transitions.
     role_client
         .set_agent_tyde_permissions(&role_stream, protocol::AgentTydePermissions::Agent)

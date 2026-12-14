@@ -73,6 +73,7 @@ pub(crate) struct AgentStatus {
     pub pending_user_response: Option<PendingUserResponseKind>,
     /// Derived by the actor from unanswered canonical requests, not card presence.
     pub blocked_on_user_response: bool,
+    pub awaiting_permission_decision: bool,
     pub last_error: Option<String>,
     pub close_recovery_error: Option<String>,
     pub activity_counter: u64,
@@ -111,7 +112,7 @@ impl AgentStatus {
     pub fn activity(&self) -> AgentActivity {
         if self.terminated {
             AgentActivity::Idle
-        } else if self.blocked_on_user_response {
+        } else if self.blocked_on_user_response || self.awaiting_permission_decision {
             AgentActivity::AwaitingUser
         } else if self.is_active() {
             AgentActivity::Thinking
@@ -136,7 +137,7 @@ impl AgentStatus {
     }
 
     pub fn is_user_response_pending(&self) -> bool {
-        self.pending_user_response.is_some()
+        self.pending_user_response.is_some() || self.awaiting_permission_decision
     }
 
     pub fn status(&self) -> AgentControlStatus {

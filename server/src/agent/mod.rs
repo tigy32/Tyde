@@ -6946,6 +6946,7 @@ pub(crate) fn spawn_agent_actor(
                             });
                             terminalize_live_activity(
                                 LiveActivityTerminalContext {
+                                    status_handle: &status_handle,
                                     canonical_stream: &canonical_stream,
                                     event_log: &mut event_log,
                                     replay_state: &mut replay_state,
@@ -7241,7 +7242,7 @@ pub(crate) fn spawn_agent_actor(
                         && !matches!(lifecycle, ActorLifecycle::Closing)
                         && supervisor_status.is_active()
                         // Waiting on a person is not stalling.
-                        && !supervisor_status.blocked_on_user_response
+                        && supervisor_status.activity() != AgentActivity::AwaitingUser
                         && active_compaction.is_none()
                         && !compaction_blocked
                         // Detached background work is real progress that the
@@ -7327,7 +7328,7 @@ pub(crate) fn spawn_agent_actor(
                             Box::pin(async {
                                 if let Some(pending) = replay_state.pending_permission_request.take() {
                                     let _ = pending.reply.send(Err("Backend stopped for project entry".to_owned()));
-                                    broadcast_permission_request(&mut subscribers, &pending.agent_id, &replay_state).await;
+                                    broadcast_permission_request(&status_handle, &mut subscribers, &pending.agent_id, &replay_state).await;
                                 }
                                 // A stopped backend owns ending its turn, response
                                 // and tools; one that did not is lost, not patched.
@@ -7431,6 +7432,7 @@ pub(crate) fn spawn_agent_actor(
                             };
                             terminalize_live_activity(
                                 LiveActivityTerminalContext {
+                                    status_handle: &status_handle,
                                     canonical_stream: &canonical_stream,
                                     event_log: &mut event_log,
                                     replay_state: &mut replay_state,
@@ -7508,6 +7510,7 @@ pub(crate) fn spawn_agent_actor(
                             }
                             terminalize_live_activity(
                                 LiveActivityTerminalContext {
+                                    status_handle: &status_handle,
                                     canonical_stream: &canonical_stream,
                                     event_log: &mut event_log,
                                     replay_state: &mut replay_state,
@@ -7537,6 +7540,7 @@ pub(crate) fn spawn_agent_actor(
                         };
                         terminalize_live_activity(
                             LiveActivityTerminalContext {
+                                status_handle: &status_handle,
                                 canonical_stream: &canonical_stream,
                                 event_log: &mut event_log,
                                 replay_state: &mut replay_state,
@@ -7856,6 +7860,7 @@ pub(crate) fn spawn_agent_actor(
                                             };
                                             terminalize_live_activity(
                                                 LiveActivityTerminalContext {
+                                                    status_handle: &status_handle,
                                                     canonical_stream: &canonical_stream,
                                                     event_log: &mut event_log,
                                                     replay_state: &mut replay_state,
@@ -8013,6 +8018,7 @@ pub(crate) fn spawn_agent_actor(
                                     };
                                     terminalize_live_activity(
                                         LiveActivityTerminalContext {
+                                            status_handle: &status_handle,
                                             canonical_stream: &canonical_stream,
                                             event_log: &mut event_log,
                                             replay_state: &mut replay_state,
@@ -8737,6 +8743,7 @@ pub(crate) fn spawn_agent_actor(
                         backend.shutdown().await;
                         terminalize_live_activity(
                             LiveActivityTerminalContext {
+                                status_handle: &status_handle,
                                 canonical_stream: &canonical_stream,
                                 event_log: &mut event_log,
                                 replay_state: &mut replay_state,
@@ -8917,6 +8924,7 @@ pub(crate) fn spawn_agent_actor(
                                 };
                                 terminalize_live_activity(
                                     LiveActivityTerminalContext {
+                                        status_handle: &status_handle,
                                         canonical_stream: &canonical_stream,
                                         event_log: &mut event_log,
                                         replay_state: &mut replay_state,
@@ -10109,6 +10117,7 @@ pub(crate) fn spawn_agent_actor(
                                             };
                                             terminalize_live_activity(
                                                 LiveActivityTerminalContext {
+                                                    status_handle: &status_handle,
                                                     canonical_stream: &canonical_stream,
                                                     event_log: &mut event_log,
                                                     replay_state: &mut replay_state,
@@ -10753,6 +10762,7 @@ pub(crate) fn spawn_agent_actor(
                                             };
                                             terminalize_live_activity(
                                                 LiveActivityTerminalContext {
+                                                    status_handle: &status_handle,
                                                     canonical_stream: &canonical_stream,
                                                     event_log: &mut event_log,
                                                     replay_state: &mut replay_state,
@@ -12093,7 +12103,7 @@ pub(crate) fn spawn_agent_actor(
                                 let _ = reply.send(Err("The agent already has that permission mode".to_owned()));
                             } else {
                                 replay_state.pending_permission_request = Some(PendingPermissionDecision { request, agent_id: current_start.agent_id.clone(), reply });
-                                broadcast_permission_request(&mut subscribers, &current_start.agent_id, &replay_state).await;
+                                broadcast_permission_request(&status_handle, &mut subscribers, &current_start.agent_id, &replay_state).await;
                                 tracing::info!("Agent permission request awaits human decision");
                             }
                         }
@@ -12102,7 +12112,7 @@ pub(crate) fn spawn_agent_actor(
                                 let _ = reply.send(if cancelled { Ok(()) } else { Err("Permission request is no longer pending".to_owned()) });
                             } else {
                                 if let Some(pending) = replay_state.pending_permission_request.take() {
-                                    broadcast_permission_request(&mut subscribers, &current_start.agent_id, &replay_state).await;
+                                    broadcast_permission_request(&status_handle, &mut subscribers, &current_start.agent_id, &replay_state).await;
                                     let _ = pending.reply.send(Err(if cancelled { "Permission request cancelled" } else { "The user denied the permission mode change" }.to_owned()));
                                 }
                                 let _ = reply.send(Ok(()));
@@ -12121,7 +12131,7 @@ pub(crate) fn spawn_agent_actor(
                                 }, access).await
                             };
                             if result.is_ok() && let Some(pending) = replay_state.pending_permission_request.take() {
-                                broadcast_permission_request(&mut subscribers, &current_start.agent_id, &replay_state).await;
+                                broadcast_permission_request(&status_handle, &mut subscribers, &current_start.agent_id, &replay_state).await;
                                 let _ = pending.reply.send(Ok(()));
                             }
                             let _ = reply.send(result);
@@ -12444,6 +12454,7 @@ pub(crate) fn spawn_agent_actor(
                                 .await;
                             terminalize_live_activity(
                                 LiveActivityTerminalContext {
+                                    status_handle: &status_handle,
                                     canonical_stream: &canonical_stream,
                                     event_log: &mut event_log,
                                     replay_state: &mut replay_state,
@@ -12516,6 +12527,7 @@ pub(crate) fn spawn_agent_actor(
                                 backend.shutdown().await;
                             }
                             let mut terminal_context = LiveActivityTerminalContext {
+                                status_handle: &status_handle,
                                 canonical_stream: &canonical_stream,
                                 event_log: &mut event_log,
                                 replay_state: &mut replay_state,
@@ -12608,6 +12620,7 @@ pub(crate) fn spawn_agent_actor(
                                 backend.shutdown().await;
                                 terminalize_live_activity(
                                     LiveActivityTerminalContext {
+                                        status_handle: &status_handle,
                                         canonical_stream: &canonical_stream,
                                         event_log: &mut event_log,
                                         replay_state: &mut replay_state,
@@ -12688,6 +12701,7 @@ pub(crate) fn spawn_agent_actor(
                     }
                     terminalize_live_activity(
                         LiveActivityTerminalContext {
+                            status_handle: &status_handle,
                             canonical_stream: &canonical_stream,
                             event_log: &mut event_log,
                             replay_state: &mut replay_state,
@@ -13105,6 +13119,7 @@ pub(crate) fn spawn_relay_agent_actor(
                                 .expect("close requested without pending close reply");
                             terminalize_live_activity(
                                 LiveActivityTerminalContext {
+                                    status_handle: &status_handle,
                                     canonical_stream: &canonical_stream,
                                     event_log: &mut event_log,
                                     replay_state: &mut replay_state,
@@ -13328,6 +13343,7 @@ pub(crate) fn spawn_relay_agent_actor(
                             .expect("close requested without pending close reply");
                         terminalize_live_activity(
                             LiveActivityTerminalContext {
+                                status_handle: &status_handle,
                                 canonical_stream: &canonical_stream,
                                 event_log: &mut event_log,
                                 replay_state: &mut replay_state,
@@ -13587,6 +13603,7 @@ pub(crate) fn spawn_relay_agent_actor(
                                     .expect("close requested without pending close reply");
                                 terminalize_live_activity(
                                     LiveActivityTerminalContext {
+                                        status_handle: &status_handle,
                                         canonical_stream: &canonical_stream,
                                         event_log: &mut event_log,
                                         replay_state: &mut replay_state,
@@ -13678,6 +13695,7 @@ pub(crate) fn spawn_relay_agent_actor(
                     );
                     terminalize_live_activity(
                         LiveActivityTerminalContext {
+                            status_handle: &status_handle,
                             canonical_stream: &canonical_stream,
                             event_log: &mut event_log,
                             replay_state: &mut replay_state,
@@ -14153,10 +14171,15 @@ fn project_input_sender(event: &mut ChatEvent) {
 }
 
 async fn broadcast_permission_request(
+    status_handle: &registry::AgentStatusHandle,
     subscribers: &mut Vec<Stream>,
     agent_id: &AgentId,
     replay_state: &AgentReplayState,
 ) {
+    let awaiting = replay_state.pending_permission_request.is_some();
+    status_handle
+        .update(|status| status.awaiting_permission_decision = awaiting)
+        .await;
     broadcast_live_event(
         subscribers,
         FrameKind::AgentTydePermissionRequestChanged,
@@ -14764,6 +14787,7 @@ fn terminal_progress_for_live_activity(
 }
 
 struct LiveActivityTerminalContext<'a> {
+    status_handle: &'a registry::AgentStatusHandle,
     canonical_stream: &'a str,
     event_log: &'a mut AgentEventLog,
     replay_state: &'a mut AgentReplayState,
@@ -14895,7 +14919,13 @@ async fn terminalize_live_activity_unboxed(
         let _ = pending.reply.send(Err(
             "Agent stopped before the permission decision".to_owned()
         ));
-        broadcast_permission_request(subscribers, &pending.agent_id, replay_state).await;
+        broadcast_permission_request(
+            context.status_handle,
+            subscribers,
+            &pending.agent_id,
+            replay_state,
+        )
+        .await;
         tracing::info!(access = ?pending.request.access, "Stopped pending permission request");
     }
     let open_tools = open_tool_call_ids.drain().collect::<Vec<_>>();
@@ -17662,6 +17692,7 @@ async fn terminalize_closed_queue_dispatch_unboxed(context: QueueDispatchTermina
     };
     terminalize_live_activity(
         LiveActivityTerminalContext {
+            status_handle: context.status_handle,
             canonical_stream: context.canonical_stream,
             event_log: context.event_log,
             replay_state: context.replay_state,
