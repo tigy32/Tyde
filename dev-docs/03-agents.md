@@ -1545,6 +1545,10 @@ persists the role with the session and emits `AgentTydePermissionsChanged`;
 The header offers an icon-only, monochrome menu titled **Tyde permissions**.
 The sidebar renders the same role icon without policy prose or badges.
 
+All roles may install and edit skills and refresh the skill index. These
+operations are not Tyde configuration changes, even through `tyde-config`.
+Read-only restrictions still apply. Deleting a skill remains a Root action.
+
 - **Agent:** control own sub-agents, not peers or parents. Finish the task so
   the parent can read or await results instead of unsolicited status updates.
 - **Tyde Orchestrator:** control any agent and add new steering, agent presets,

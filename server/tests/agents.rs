@@ -9375,11 +9375,44 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
         json!({}),
     )
     .await;
+    let guide = mcp_success_json(&guide);
     assert_eq!(
-        mcp_success_json(&guide)["tyde_permissions"],
-        "agent",
+        guide["tyde_permissions"], "agent",
         "Parentless agent-created roots still default to ordinary Agent guidance"
     );
+    assert!(
+        guide["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("install and edit Tyde skills without Root")
+    );
+    for title in ["Outline", "Concise outline"] {
+        let saved = mcp_tool_call_as(
+            &root_config,
+            false,
+            "tyde_config_upsert_skill",
+            json!({"name": "outline", "title": title, "body": format!("# {title}")}),
+        )
+        .await;
+        assert!(!mcp_result_is_error(&saved));
+        assert_eq!(saved["result"]["content"][1]["text"], guide["guidance"]);
+        let update = expect_kind(&mut fixture.client, FrameKind::SkillNotify, "skill upsert").await;
+        assert!(matches!(
+            update.parse_payload::<protocol::SkillNotifyPayload>().unwrap(),
+            protocol::SkillNotifyPayload::Upsert { skill }
+                if skill.id.0 == "outline" && skill.title.as_deref() == Some(title)
+        ));
+    }
+    let current = mcp_success_json(
+        &mcp_tool_call_as(
+            &spawned_root_caller,
+            false,
+            "tyde_get_permissions",
+            json!({}),
+        )
+        .await,
+    );
+    assert_eq!(current, guide);
 
     // A sub-agent reports to its parent by finishing its turn: global scope is
     // neither advertised to it nor honored, so it cannot reach its parent or

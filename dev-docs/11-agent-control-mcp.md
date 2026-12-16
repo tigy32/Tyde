@@ -440,11 +440,14 @@ to Agent role guidance: control own children, do not send unsolicited updates
 to peers or parents, and report results by completing the turn. Being a root
 in the hierarchy is not the Root permission role.
 
-Tyde permissions are advisory behavior, not a security boundary. The
-configuration MCP reports the current human-assigned role and supplies its
-guidance. Orchestrator may add steering, agent presets, and review aspects;
-only Root guidance permits editing/removing existing configuration or changing
-other Tyde controls. API access outside this surface can bypass the guidance.
+Tyde permissions are advisory behavior, not a security boundary. Both MCP
+self-queries and config tool results share the current role guidance.
+Installing or editing skills (including `SKILL.md`) and refreshing the index
+are not configuration changes: any role may use `tyde_config_upsert_skill`
+and `tyde_config_refresh_skills` when available, subject to execution mode.
+Orchestrator may add steering, agent presets, and review aspects; only Root
+guidance permits deleting skills or editing/removing existing configuration.
+API access outside this surface can bypass the guidance.
 New agents never inherit an Orchestrator or Root role from their parent.
 
 #### `tyde_read_agent`

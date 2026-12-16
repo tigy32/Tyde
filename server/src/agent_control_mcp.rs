@@ -57,8 +57,10 @@ use crate::team_registry::team_preset_catalog;
 pub const AGENT_CONTROL_AGENT_ID_HEADER: &str = "x-tyde-agent-id";
 pub const AGENT_CONTROL_MCP_SERVER_NAME: &str = "tyde-agent-control";
 pub const AGENT_CONTROL_AWAIT_MCP_SERVER_NAME: &str = "tyde-agent-await";
-pub(crate) fn tyde_permissions_guidance(role: protocol::AgentTydePermissions) -> &'static str {
-    match role {
+pub(crate) const SKILL_GUIDANCE: &str = "All roles may install and edit Tyde skills without Root. Skill edits (via MCP or directly in SKILL.md) and skill index refreshes are not Tyde configuration changes. Read-only restrictions still apply.";
+
+pub(crate) fn tyde_permissions_guidance(role: protocol::AgentTydePermissions) -> String {
+    let guidance = match role {
         protocol::AgentTydePermissions::Agent => {
             "Tyde permissions: Agent. Control only your own sub-agents. Assigned team reports count as owned sub-agents. Do not message or interrupt peers or parents, coordinate their builds or commits, or change Tyde configuration. Report results by finishing your turn; your parent reads or awaits them. Human-created does not mean Orchestrator. Do not promote yourself or another agent unless the human explicitly asks."
         }
@@ -68,7 +70,8 @@ pub(crate) fn tyde_permissions_guidance(role: protocol::AgentTydePermissions) ->
         protocol::AgentTydePermissions::Root => {
             "Tyde permissions: Root. You may use any Tyde control, including creating, renaming, and removing projects and their roots, and editing and removing steering, review aspects, agent presets, and other configuration, to carry out the human's request. Read current state before changing it and report what changed. New children default to Agent; do not change their role unless the human explicitly asks."
         }
-    }
+    };
+    format!("{guidance} {SKILL_GUIDANCE}")
 }
 
 pub(crate) async fn current_permissions_response(
@@ -3113,7 +3116,7 @@ impl ServerHandler for TydeAgentControlMcpServer {
     fn get_info(&self) -> ServerInfo {
         let instructions = match self.surface {
             AgentControlMcpSurface::Control => {
-                "Tools for orchestrating direct child Tyde agents. Spawn agents, send follow-ups, read the latest visible output, inspect incremental debug events, and list or close direct children. Long-running waits are exposed by the separate tyde-agent-await MCP server. Use tyde_review on the await server to run configured advisory reviewers and return completion/counts in one call. Use ID-scoped list/read/edit/resolve tools on this server; full audit history is bounded and on demand. Completion is not approval. Review results never arrive as injected messages. Read your current Tyde permissions with tyde_get_permissions. Agent controls only its own children; Tyde Orchestrator can control any agent and add new steering or review aspects; Root can use every Tyde control. Configuration changes are only within your human-assigned role."
+                "Tools for orchestrating direct child Tyde agents. Spawn agents, send follow-ups, read the latest visible output, inspect incremental debug events, and list or close direct children. Long-running waits are exposed by the separate tyde-agent-await MCP server. Use tyde_review on the await server to run configured advisory reviewers and return completion/counts in one call. Use ID-scoped list/read/edit/resolve tools on this server; full audit history is bounded and on demand. Completion is not approval. Review results never arrive as injected messages. Before controlling Tyde, call tyde_get_permissions and follow the returned role guidance."
             }
             AgentControlMcpSurface::Await => {
                 "Long-running tools without local work timers: tyde_request_permissions waits for a human permission-mode decision; tyde_await_agents waits for direct children; tyde_await_board waits for board/lane membership changes; tyde_review runs configured advisory review and returns completion/counts in one call. Repeat its request_id to reattach after interruption. Use control tools for bounded finding details and audit history."

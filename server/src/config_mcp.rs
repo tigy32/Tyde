@@ -1,11 +1,9 @@
 //! Built-in `tyde-config` MCP server.
 //!
-//! Exposes host configuration — settings, projects, custom agents, skills, MCP servers,
-//! backend setup status, and host-wide agent lifecycle — as MCP tools. Agents
-//! receive human-assigned role guidance through this surface; roles are advisory
-//! rather than an operating-system security boundary. All mutations go through the same `HostHandle`
-//! methods the protocol handlers use, so connected clients see changes
-//! immediately via the usual notify fan-out.
+//! Exposes host configuration, skill files, backend setup status, and host-wide
+//! agent lifecycle as MCP tools. Human-assigned roles are advisory, not an
+//! operating-system security boundary. All mutations use the same `HostHandle`
+//! methods as the protocol handlers, so connected clients see changes immediately.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -42,7 +40,7 @@ use settings_model::HostExecutablePath;
 use uuid::Uuid;
 
 use crate::agent_control_mcp::{
-    BackendAccessModeInput, CostHintInput, SpawnRequestInput, do_list_agents,
+    BackendAccessModeInput, CostHintInput, SKILL_GUIDANCE, SpawnRequestInput, do_list_agents,
     do_list_launch_options, do_send_message, do_spawn_agent, parse_agent_id,
 };
 use crate::backend::setup;
@@ -1175,7 +1173,7 @@ impl TydeConfigMcpServer {
         }
     }
 
-    #[tool(description = "Refresh Tyde's filesystem skill index from ~/.tyde/skills.")]
+    #[tool(description = "Refresh Tyde's skill index from ~/.tyde/skills. Available to all roles.")]
     async fn tyde_config_refresh_skills(
         &self,
         Parameters(_input): Parameters<EmptyToolInput>,
@@ -1194,7 +1192,7 @@ impl TydeConfigMcpServer {
     }
 
     #[tool(
-        description = "Install or replace a Tyde skill by writing ~/.tyde/skills/<name>/metadata.json and SKILL.md. Default agents load all Tyde skills automatically."
+        description = "Install or edit a Tyde skill without Root. Replaces ~/.tyde/skills/<name>/metadata.json and SKILL.md. Default agents load all Tyde skills automatically."
     )]
     async fn tyde_config_upsert_skill(
         &self,
@@ -1214,7 +1212,9 @@ impl TydeConfigMcpServer {
         }
     }
 
-    #[tool(description = "Delete a Tyde skill from ~/.tyde/skills and notify clients.")]
+    #[tool(
+        description = "Delete a Tyde skill from ~/.tyde/skills and notify clients. Only Root role guidance permits deletion."
+    )]
     async fn tyde_config_delete_skill(
         &self,
         Parameters(input): Parameters<SkillIdToolInput>,
@@ -1306,10 +1306,9 @@ impl TydeConfigMcpServer {
 impl ServerHandler for TydeConfigMcpServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo {
-            instructions: Some(
-                "Tools for inspecting and configuring this Tyde host: read/change settings, create/rename/remove projects and add/remove their roots, manage custom agents, install/update/delete skills and MCP servers, check backend setup status, and create/list/message/close live agents across all projects on this host. Global agent tools are distinct from custom-agent templates; Call tyde_config_get_permissions before controlling Tyde and obey the human-assigned role: Agent controls own sub-agents, Orchestrator controls any agent and adds new steering or review aspects, Root may edit or remove anything in Tyde. Roles are behavioral guidance, not a security sandbox. Read current state before changing it, and tell the user exactly what changed."
-                    .into(),
-            ),
+            instructions: Some(format!(
+                "Manage skills, host settings, projects and roots, custom agents and MCP servers. Check backend setup and create/list/message/close live agents across projects. Global agent tools are distinct from custom-agent templates. Before controlling Tyde, call tyde_config_get_permissions and follow the returned role guidance. {SKILL_GUIDANCE} Roles are behavioral guidance, not a security sandbox. Read current state before changing it, and tell the user exactly what changed."
+            )),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
             ..Default::default()
         }
