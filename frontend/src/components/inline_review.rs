@@ -41,6 +41,31 @@ fn target_matches(left: &ReviewTarget, right: &ReviewTarget, strict: bool) -> bo
     }
 }
 
+pub(crate) fn line_label(anchor: &ReviewAnchor) -> Option<String> {
+    let ReviewAnchor::LineRange {
+        side,
+        start_line,
+        end_line,
+    } = anchor
+    else {
+        return None;
+    };
+    let side = if *side == protocol::ReviewDiffSide::Old {
+        "old "
+    } else {
+        ""
+    };
+    Some(if start_line == end_line {
+        format!("{side}line {start_line}")
+    } else {
+        format!("{side}lines {start_line}–{end_line}")
+    })
+}
+
+fn anchor_label(anchor: &ReviewAnchor) -> Option<impl IntoView + use<>> {
+    line_label(anchor).map(|label| view! { <span class="review-md-anchor">{label}</span> })
+}
+
 /// Generic thread region. Renders all comments + pending suggestions (and
 /// the inline composer when its location matches) whose `(root,
 /// relative_path)` matches and whose anchor satisfies the matcher.
@@ -464,6 +489,7 @@ pub(crate) fn CommentCard(
              }}>
             <div class="review-comment-header">
                 {pill}
+                {anchor_label(&comment.location.anchor)}
                 {stale_pill(&comment.anchor_status)}
                 {(comment_created_at > 0).then(|| {
                     let edited = comment_updated_at > comment_created_at;
@@ -782,6 +808,7 @@ pub(crate) fn SuggestionCard(
             <div class="review-comment-header">
                 <span class="review-source-pill ai-pending">"AI suggestion"</span>
                 <span class={severity_class}>{format!("{:?}", suggestion.severity)}</span>
+                {anchor_label(&suggestion.location.anchor)}
                 {stale_pill(&suggestion.anchor_status)}
             </div>
             {move || {
@@ -909,6 +936,7 @@ pub(crate) fn RejectedSuggestionCard(suggestion: ReviewSuggestedComment) -> impl
             <div class="review-comment-header">
                 <span class="review-source-pill ai-rejected">"AI (rejected)"</span>
                 <span class={severity_class}>{format!("{:?}", suggestion.severity)}</span>
+                {anchor_label(&suggestion.location.anchor)}
             </div>
             <div class="review-comment-body"
                  inner_html=crate::markdown::render_markdown(&body)>
@@ -929,6 +957,7 @@ pub(crate) fn Composer(
     let body = composer_state.body.clone();
     let submitted_baseline = composer_state.submitted_baseline.clone();
     let location = composer_state.location.clone();
+    let passage = composer_state.passage.clone();
     let host_for_send = host_id.clone();
     let review_for_send = review_id.clone();
     let location_for_send = location.clone();
@@ -997,6 +1026,20 @@ pub(crate) fn Composer(
             if body_text.is_empty() {
                 return;
             }
+            // Keep the exact selected words in the feedback, even for a
+            // one-line paragraph. Treat the selection as quoted data, never
+            // as Markdown authored by the reviewer.
+            let body_text = if let Some(text) = &passage {
+                let width = text
+                    .lines()
+                    .map(|line| line.trim_start().bytes().take_while(|&b| b == b'`').count() + 1)
+                    .fold(3, usize::max);
+                let fence = "`".repeat(width);
+                let quoted = text.replace('\n', "\n> ");
+                format!("> {fence}text\n> {quoted}\n> {fence}\n\n{body_text}")
+            } else {
+                body_text
+            };
             let rid = review_for_send.clone();
             if !try_claim_review_action(&state_for_send, &rid, &ReviewActionTarget::AddComment) {
                 return;
@@ -1055,6 +1098,15 @@ pub(crate) fn Composer(
     Effect::new(move |_| {
         if let Some(el) = textarea_ref.get() {
             let _ = el.focus();
+            if let Ok(Some(editor)) = el.closest(".md-review-doc .review-composer")
+                && let Ok(Some(port)) = el.closest(".diff-content, .file-view-markdown")
+            {
+                let bounds = editor.get_bounding_client_rect();
+                let viewport = port.get_bounding_client_rect();
+                if bounds.bottom() > viewport.bottom() || bounds.top() < viewport.top() {
+                    editor.scroll_into_view_with_bool(false);
+                }
+            }
         }
     });
     autosize_textarea(textarea_ref, body.clone());
@@ -1070,9 +1122,21 @@ pub(crate) fn Composer(
 
     let body_for_value = body.clone();
     let body_for_input = body.clone();
-    let body_for_cancel = body.clone();
     view! {
         <div class="review-composer">
+            {line_label(&location.anchor).map(|label| view! {
+                <span class="review-md-anchor">{format!("Comment on {label}")}</span>
+            })}
+            {composer_state.passage.map(|passage| view! {
+                <div class="review-md-passage">
+                    <span>{passage}</span>
+                    <button type="button" aria-label="Remove quote" on:click=move |_| {
+                        composer.update(|slot| {
+                            if let Some(c) = slot { c.passage = None; }
+                        });
+                    }>"×"</button>
+                </div>
+            })}
             <textarea
                 node_ref=textarea_ref
                 class="review-textarea"
@@ -1105,21 +1169,7 @@ pub(crate) fn Composer(
                     "Save"
                 </button>
                 <button class="review-btn review-composer-cancel"
-                        on:click=move |_| {
-                            let body_now = body_for_cancel.get_untracked();
-                            if body_now.trim().is_empty() {
-                                composer.set(None);
-                                return;
-                            }
-                            spawn_local(async move {
-                                if crate::bridge::confirm_dialog(
-                                    "Discard comment",
-                                    "You have unsaved text. Discard it?",
-                                ).await {
-                                    composer.set(None);
-                                }
-                            });
-                        }>
+                        on:click=move |_| ComposerState::replace(composer, None)>
                     "Cancel"
                 </button>
             </div>
@@ -1237,6 +1287,7 @@ mod wasm_tests {
             });
             provide_context(state.clone());
             let composer_state = ComposerState {
+                passage: None,
                 location: composer_location.clone(),
                 body: ArcRwSignal::new("draft text".to_owned()),
                 submitted_baseline: ArcRwSignal::new(Some(baseline.clone())),
@@ -1303,6 +1354,7 @@ mod wasm_tests {
         let handle = mount_to(container.clone(), move || {
             provide_context(mounted_state.clone());
             let composer_state = ComposerState {
+                passage: None,
                 location: location(),
                 body: ArcRwSignal::new("draft text".to_owned()),
                 submitted_baseline: ArcRwSignal::new(Some(Vec::new())),
@@ -1524,6 +1576,7 @@ mod wasm_tests {
             *holder_for_mount.borrow_mut() = Some(state.clone());
             provide_context(state);
             let composer_state = ComposerState {
+                passage: None,
                 location: requested_for_mount.clone(),
                 body: ArcRwSignal::new("regular draft".to_owned()),
                 submitted_baseline: ArcRwSignal::new(None),

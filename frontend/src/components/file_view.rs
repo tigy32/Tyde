@@ -139,14 +139,7 @@ pub fn FileView(tab_id: TabId, key: FileResourceKey) -> impl IntoView {
     });
 
     let key_for_loaded = key.clone();
-    let is_markdown = std::path::Path::new(&key.path.relative_path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            ["md", "markdown", "mdown", "mkd", "mkdn"]
-                .iter()
-                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-        });
+    let is_markdown = crate::markdown::is_markdown_path(&key.path.relative_path);
     let markdown_rendered = RwSignal::new(is_markdown);
     let find_state = FindState::new(state.find_bar_open);
     let find_visible = find_state.clone();
@@ -290,7 +283,8 @@ fn FileViewLoaded(
     let binary_key = key.clone();
     let is_markdown = is_markdown && searchable;
     let show_rendered = Memo::new(move |_| is_markdown && markdown_rendered.get());
-    let markdown_html = is_markdown.then(|| crate::markdown::render_markdown(&content));
+    let markdown_path = f.path.clone();
+    let markdown_target = review_target.clone();
 
     let state_for_close = state.clone();
     let on_close = move |_| state_for_close.close_tab(tab_id);
@@ -307,6 +301,7 @@ fn FileViewLoaded(
     crate::perf::log_phase("file_open", "mount", &perf_key, "");
     let lines_t0 = crate::perf::now_ms();
     let lines = FileLines::new(&content);
+    let markdown_content = is_markdown.then_some(content);
     let total = lines.len();
     let lines_dt = crate::perf::now_ms() - lines_t0;
     crate::perf::log_phase(
@@ -936,6 +931,26 @@ fn FileViewLoaded(
         }
         revealed
     };
+    if is_markdown {
+        // Wait for the measured extent before revealing the draft. The
+        // estimated height can clamp a target near the end of a long file.
+        let reveal = reveal.clone();
+        let find = state.find_bar_open;
+        Effect::new(move |_| {
+            if !show_rendered.get()
+                && geometry_measured.get()
+                && !find.get_untracked()
+                && let Some(draft) = composer.get_untracked()
+                && let protocol::ReviewAnchor::LineRange { end_line, .. } = draft.location.anchor
+            {
+                let reveal = reveal.clone();
+                leptos::task::spawn_local_scoped_with_cancellation(async move {
+                    leptos::task::tick().await;
+                    untrack(|| reveal(end_line.saturating_sub(1) as usize));
+                });
+            }
+        });
+    }
     if searchable {
         find_state.bind(
             Signal::stored(crate::line_source::LineSource::File(lines.clone())),
@@ -1184,12 +1199,21 @@ fn FileViewLoaded(
                                         </div>
                                     })
                             }}
-                            {markdown_html.map(|html| view! {
-                                <div
-                                    class="file-view-markdown chat-card-body"
-                                    style:display=move || if show_rendered.get() { "" } else { "none" }
-                                    inner_html=html
-                                ></div>
+                            {markdown_content.map(|content| view! {
+                                <div class="file-view-markdown"
+                                    style:display=move || if show_rendered.get() { "" } else { "none" }>
+                                    {move || {
+                                        if !show_rendered.get() { return None; }
+                                        syntax_theme.track();
+                                        let review = draft.get().map(|(host_id, review_id)| {
+                                            super::review_layer::ReviewSurface {
+                                                composer, host_id, review_id, is_draft,
+                                                target: markdown_target.clone(),
+                                            }
+                                        });
+                                        Some(super::markdown_review::file_document(&content, markdown_path.clone(), review))
+                                    }}
+                                </div>
                             })}
                             {if is_binary {
                                 binary_preview.map(|binary| view! {
@@ -1300,6 +1324,7 @@ fn FileViewLoaded(
                                                         }}
                                                     </div>
                                                     {move || {
+                                                        if show_rendered.get() { return None; }
                                                         let (host, review_id) = draft.get()?;
                                                         let review = build_review_decorations(
                                                             composer,
@@ -1312,8 +1337,8 @@ fn FileViewLoaded(
                                                         (review.decoration_below_line)(
                                                             row_root.clone(),
                                                             row_path.clone(),
-                                                            protocol::ReviewDiffSide::New,
-                                                            i as u32 + 1,
+                                                            None,
+                                                            Some(i as u32 + 1),
                                                         )
                                                     }}
                                                 }

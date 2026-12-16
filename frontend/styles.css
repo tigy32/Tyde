@@ -5325,6 +5325,10 @@ math merror {
     text-transform: lowercase;
 }
 
+/* Keep code header controls out of selections spanning several blocks. */
+.md-code-lang::before { content: attr(data-language); }
+.md-copy-code::before { content: attr(aria-label); }
+
 .md-copy-code {
     font-size: 0.769rem;
     color: var(--text-tertiary);
@@ -8767,9 +8771,6 @@ math merror {
     flex: 1;
     min-height: 0;
     overflow: auto;
-    padding: 16px 24px;
-    line-height: 1.6;
-    color: var(--text-primary);
 }
 
 .file-view-markdown img {
@@ -9392,8 +9393,273 @@ math merror {
     padding-right: var(--space-2);
 }
 
+/* Rendered Markdown uses source lines for review, not for layout. */
+.md-review-doc {
+    position: relative;
+    width: 100%;
+    max-width: 68rem;
+    margin: 0 auto;
+    padding: var(--space-5) clamp(12px, 3%, 32px) 64px 4px;
+    line-height: 1.6;
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+}
+
+.md-review-block {
+    display: grid;
+    grid-template-columns: 5rem minmax(0, 1fr);
+    align-items: start;
+    padding-block: 4px;
+}
+
+.md-reading {
+    min-width: 0;
+    overflow-x: auto;
+    overflow-wrap: anywhere;
+    font-size: 1.125rem;
+    user-select: text;
+}
+
+.md-reading > :is(ol, ul, table, blockquote, .md-code-block) {
+    margin-block: 0;
+}
+
+.md-reading > p {
+    white-space: normal;
+}
+
+.md-reading :is(h1, h2, h3) {
+    line-height: 1.3;
+    letter-spacing: -0.015em;
+}
+
+.md-reading h1 { font-size: 1.65em; }
+.md-reading h2 { font-size: 1.35em; }
+
+.md-reading :is(td, th) {
+    padding: 6px 12px;
+}
+
+.md-reading :is(a, a code) {
+    color: var(--accent-link);
+}
+
+.md-image-ref::before {
+    content: "▧ ";
+}
+
+.md-review-gutter {
+    position: relative;
+    display: flex;
+    gap: 8px;
+    justify-content: end;
+    padding-right: 12px;
+    color: var(--text-tertiary);
+    font: 0.846rem/1.8rem var(--font-mono);
+    user-select: none;
+}
+
+.md-review-gutter::before {
+    content: attr(data-line);
+}
+
+.md-review-gutter::after {
+    content: attr(data-change);
+    width: 1ch;
+    color: var(--success);
+    font-size: 1rem;
+}
+
+.md-review-gutter[data-change="−"]::after {
+    color: var(--error);
+}
+
+.md-review-block[data-change="+"] [data-md-edit] {
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+}
+
+.md-review-block[data-change="−"] [data-md-edit],
+.md-review-block[data-change="−"] .md-reading:not(:has([data-md-edit])) {
+    background: color-mix(in srgb, var(--error) 16%, transparent);
+}
+
+.md-review-block.md-gap {
+    min-height: 12px;
+    padding-block: 0;
+}
+
+.md-gap .md-review-gutter {
+    height: 12px;
+    line-height: 12px;
+}
+
+.md-gap .md-review-gutter::before {
+    visibility: hidden;
+}
+
+.md-source-code {
+    position: relative;
+    display: inline-block;
+    box-sizing: border-box;
+    padding-left: 4.5em;
+    min-width: 100%;
+    min-height: 1.5em;
+    vertical-align: top;
+}
+
+.md-reading .md-code-block pre {
+    line-height: 1.5;
+    font-size: 0.923rem;
+}
+
+.md-reading .md-code-block code {
+    display: block;
+    width: max-content;
+    min-width: 100%;
+}
+
+.md-source-code::before {
+    position: absolute;
+    left: 0;
+    text-align: right;
+    width: 3.5em;
+    color: var(--text-tertiary);
+    content: attr(data-md-start);
+    user-select: none;
+}
+
+.md-block-comment,
+.md-code-comment {
+    display: none;
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    right: 8px;
+    width: 22px;
+    height: 22px;
+    line-height: 1;
+    font-size: 1.125rem;
+    border-radius: 4px;
+    background: var(--accent-primary);
+    color: var(--text-on-accent);
+    opacity: 0;
+}
+
+.md-code-comment {
+    left: 0;
+    right: auto;
+    height: 1.2em;
+    width: 1.2em;
+}
+
+.md-block-comment::before,
+.md-code-comment::before {
+    content: "+";
+}
+
+.md-reviewable :is(.md-block-comment, .md-code-comment) {
+    display: block;
+}
+
+.md-review-block:hover .md-block-comment,
+.md-source-code:hover .md-code-comment,
+.md-review-doc button:focus-visible {
+    opacity: 1;
+}
+
+.md-selection-comment {
+    position: absolute;
+    z-index: 1;
+    color: var(--text-on-accent);
+    background: var(--accent-primary);
+    font-size: 0.923rem;
+    padding: 4px 12px;
+    border-radius: 4px;
+    box-shadow: 0 2px 8px #0003;
+}
+
+.md-selection-above {
+    transform: translateY(-100%);
+}
+
+.md-review-doc .review-thread-region {
+    grid-column: 2;
+    width: 100%;
+    padding: 8px 0 0;
+    border: none;
+    background: none;
+}
+
+.md-review-doc :is(.review-composer, .review-comment-card, .review-suggestion-card) {
+    width: 100%;
+    max-width: none;
+    border: 1px solid var(--border-primary);
+    padding: 12px;
+    border-radius: 6px;
+}
+
+.md-review-doc .review-composer {
+    scroll-margin-bottom: 12px;
+}
+
+.md-review-doc .review-composer:focus-within {
+    border-color: var(--accent-primary);
+}
+
+.md-review-doc .review-textarea {
+    font-size: 1rem;
+}
+
+.review-md-anchor { display: none; }
+.md-review-doc .review-md-anchor { display: inline; }
+
+.review-md-passage,
+.review-comment-body > blockquote:has(.md-code-lang[data-language="text"]) {
+    font-size: 0.923rem;
+    color: var(--text-secondary);
+    background: var(--surface-1);
+    padding: 4px 8px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.review-comment-body > blockquote:has(.md-code-lang[data-language="text"]) {
+    white-space: normal;
+    margin: 0;
+}
+
+.review-comment-body > blockquote .md-code-header:has(.md-code-lang[data-language="text"]) {
+    display: none;
+}
+
+.review-comment-body > blockquote .md-code-block:has(.md-code-lang[data-language="text"]) pre {
+    margin: 0;
+    padding: 0;
+    background: none;
+    white-space: pre-wrap;
+}
+
+.review-md-passage {
+    display: flex;
+    align-items: start;
+    gap: 8px;
+}
+
+.review-md-passage span {
+    flex: 1;
+    max-height: 6em;
+    overflow-y: auto;
+}
+
+.review-md-passage button {
+    font-size: 1.1rem;
+    padding-inline: 4px;
+}
+
 .diff-toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-4);
     padding: var(--space-2) var(--space-4);

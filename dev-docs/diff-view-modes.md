@@ -1,8 +1,7 @@
 # Diff View Modes
 
-Spec for two user-facing diff toggles: **layout** (unified vs side-by-side) and
-**context** (hunks vs whole file). Audience: implementation agents and future
-maintainers.
+Diffs have two global preferences, **layout** and **context**, and a per-tab
+**Source / Rendered** switch for Markdown.
 
 ## 1. Goal
 
@@ -14,6 +13,24 @@ Add two global user preferences to the git diff view:
 Both surfaced in the Settings panel *and* in a toolbar on the diff view itself.
 Both signals drive both surfaces — toolbar and panel stay in sync because they
 bind the same signal.
+
+### Reviewing Markdown
+
+Markdown opens rendered. Source restores the normal diff controls; Find uses
+Source. In mixed diffs the switch affects only Markdown files. Neither the
+layout preference nor the live context subscription changes.
+
+Rendered mode needs complete documents, not fragments of Markdown parsed
+from hunks. Modified files use the revision-bound, out-of-band FullFile read
+and hunk validation used by context expansion. Parse each side separately;
+show removed blocks alongside the new document and unchanged blocks once.
+Image destinations and alt text are visible without fetching patch URLs.
+
+The block gutter, code-line buttons and selected text use parser offsets to
+open the ordinary review composer on a source line range. A selected passage
+is an optional literal quote in the comment, not an anchor inferred by text
+search. Source reveals omitted context containing a thread. Regular Markdown
+file tabs use the same UI with their own file snapshot review target.
 
 ## 2. Preference storage
 

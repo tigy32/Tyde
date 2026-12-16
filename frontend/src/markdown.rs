@@ -5,7 +5,19 @@ use pulldown_latex::{
     Parser as LatexParser, RenderConfig, Storage, config::DisplayMode, mathml::push_mathml,
 };
 
+use crate::line_source::FileLines;
 use crate::syntax_highlight::{code_style, color_to_css, highlight_to_html, syntax_for_lang_token};
+
+pub(crate) fn is_markdown_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["md", "markdown", "mdown", "mkd", "mkdn"]
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+}
 
 /// Render agent/assistant markdown to HTML.
 ///
@@ -127,6 +139,7 @@ pub fn render_chat_markdown(input: &str, images: &[protocol::InlineChatImage]) -
 enum MarkdownImages<'a> {
     Render(Option<&'a [protocol::InlineChatImage]>),
     TextOnly,
+    Reference,
 }
 
 fn render_markdown_with_images(
@@ -139,6 +152,11 @@ fn render_markdown_with_images(
         input.len(),
         tokens.len(),
     );
+    let (source, options) = markdown_source(input);
+    render_html(&source, options, tokens, images, None)
+}
+
+fn markdown_source(input: &str) -> (String, Options) {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -151,34 +169,51 @@ fn render_markdown_with_images(
     let mut math_options = options;
     math_options.insert(Options::ENABLE_MATH);
 
-    let parser = Parser::new_ext(&source, math_options);
+    (source, math_options)
+}
+
+fn render_html(
+    source: &str,
+    options: Options,
+    tokens: &[InlineToken],
+    images: MarkdownImages<'_>,
+    review: Option<&mut SourceMap<'_>>,
+) -> String {
+    let parser = Parser::new_ext(source, options).into_offset_iter();
+    let coordinates = review.as_ref().map(|map| (map.lines.clone(), map.origin));
 
     let inline_images = match images {
         MarkdownImages::Render(inline_images) => inline_images,
-        MarkdownImages::TextOnly => None,
+        MarkdownImages::TextOnly | MarkdownImages::Reference => None,
     };
-    let mut in_code: Option<(String, String)> = None;
+    let mut in_code = None;
     // Stacks tracking whether the enclosing link / image was suppressed (unsafe
     // URL), so the matching `End` is dropped too. CommonMark allows an image
     // inside a link, so these must be depth stacks, not single flags.
     let mut link_suppressed: Vec<bool> = Vec::new();
     let mut image_rendering: Vec<Result<(), Option<String>>> = Vec::new();
-    let events = parser.filter_map(|ev| match ev {
+    let mut sanitize = |ev, range: &Range<usize>| match ev {
         Event::Start(Tag::CodeBlock(kind)) => {
+            let code_location = coordinates.as_ref().map(|(lines, origin)| {
+                let first = lines.line_for_byte(range.start as u32)
+                    + 1
+                    + usize::from(matches!(kind, CodeBlockKind::Fenced(_)));
+                (first as u32, *origin)
+            });
             let lang = match kind {
                 CodeBlockKind::Fenced(l) => plain_tokens(l, tokens).to_string(),
                 CodeBlockKind::Indented => String::new(),
             };
-            in_code = Some((lang, String::new()));
+            in_code = Some((lang, String::new(), code_location));
             None
         }
-        Event::End(TagEnd::CodeBlock) => in_code.take().map(|(lang, code)| {
+        Event::End(TagEnd::CodeBlock) => in_code.take().map(|(lang, code, location)| {
             Event::Html(CowStr::Boxed(
-                build_code_block(&lang, &code).into_boxed_str(),
+                build_code_block(&lang, &code, location).into_boxed_str(),
             ))
         }),
         Event::Text(t) if in_code.is_some() => {
-            if let Some((_, code)) = in_code.as_mut() {
+            if let Some((_, code, _)) = in_code.as_mut() {
                 code.push_str(&plain_tokens(t, tokens));
             }
             None
@@ -213,6 +248,21 @@ fn render_markdown_with_images(
                 Some(Event::End(TagEnd::Link))
             }
         }
+        // Opening a patch must not contact hosts named by the author.
+        // Show the exact destination alongside the alt text, including
+        // when only the destination changed.
+        Event::Start(Tag::Image { dest_url, .. })
+            if matches!(images, MarkdownImages::Reference) =>
+        {
+            Some(Event::InlineHtml(
+                format!(
+                    r#"<code class="md-image-ref">{}</code> "#,
+                    escape_html(&dest_url)
+                )
+                .into(),
+            ))
+        }
+        Event::End(TagEnd::Image) if matches!(images, MarkdownImages::Reference) => None,
         Event::Start(Tag::Image {
             link_type,
             dest_url,
@@ -268,8 +318,26 @@ fn render_markdown_with_images(
         Event::Html(s) => Some(Event::Text(s)),
         Event::InlineHtml(s) => Some(Event::Text(s)),
         other => Some(other),
-    });
+    };
+    let events =
+        parser.filter_map(|(event, range)| sanitize(event, &range).map(|safe| (safe, range)));
+    let mut out = String::with_capacity(source.len() * 2);
+    let linked = match review {
+        Some(map) => {
+            let annotated = pulldown_cmark::TextMergeWithOffset::new(events)
+                .flat_map(|(event, range)| map.annotate(event, range));
+            link_events(annotated, tokens)
+        }
+        None => link_events(events.map(|(event, _)| event), tokens),
+    };
+    html::push_html(&mut out, linked.into_iter());
+    out
+}
 
+fn link_events<'a>(
+    events: impl Iterator<Item = Event<'a>>,
+    tokens: &[InlineToken],
+) -> Vec<Event<'a>> {
     // Autolink bare URLs. Code-block text was consumed above and inline code
     // is a separate `Event::Code`, so only genuine prose `Text` events reach
     // this stage; `wrap_depth` additionally skips text nested in a surviving
@@ -329,9 +397,161 @@ fn render_markdown_with_images(
     }
     flush(&mut text_buf, &mut linked, tokens);
 
-    let mut out = String::with_capacity(input.len() * 2);
-    html::push_html(&mut out, linked.into_iter());
-    out
+    linked
+}
+
+pub(crate) struct MarkdownBlock {
+    pub start: u32,
+    pub end: u32,
+    pub html: String,
+}
+
+// Inserted only *after* all input HTML has been escaped. Keeping one HTML
+// stream preserves document-wide references and footnote numbering.
+const BLOCK_BREAK: &str = "<!--tyde-md-block-->";
+
+#[derive(Clone, Copy)]
+pub(crate) enum MarkdownOrigin<'a> {
+    File,
+    Diff {
+        side: protocol::ReviewDiffSide,
+        edits: &'a [bool],
+    },
+}
+
+impl MarkdownOrigin<'_> {
+    fn attributes(self, start: u32, end: u32) -> String {
+        let edited = match self {
+            Self::Diff { edits, .. }
+                if !edits.is_empty() && edits[start as usize - 1..end as usize].contains(&true) =>
+            {
+                " data-md-edit"
+            }
+            _ => "",
+        };
+        format!(r#"data-md-start="{start}" data-md-end="{end}"{edited}"#)
+    }
+}
+
+struct SourceMap<'a> {
+    origin: MarkdownOrigin<'a>,
+    lines: FileLines,
+    blocks: Vec<(u32, u32)>,
+    depth: usize,
+    images: usize,
+}
+
+impl SourceMap<'_> {
+    fn annotate<'a>(
+        &mut self,
+        event: Event<'a>,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = Event<'a>> + use<'a> {
+        let start = self.lines.line_for_byte(range.start as u32) as u32 + 1;
+        let end = self.lines.line_for_byte(range.end.saturating_sub(1) as u32) as u32 + 1;
+        let end = end.max(start);
+        let mut before = None;
+        let mut after = None;
+        let mut boundary = None;
+        if self.depth == 0 {
+            if !self.blocks.is_empty() {
+                boundary = Some(Event::Html(BLOCK_BREAK.into()));
+            }
+            self.blocks.push((start, end));
+        }
+        let open = || {
+            let attrs = self.origin.attributes(start, end);
+            Event::InlineHtml(format!("<span {attrs}>").into())
+        };
+        let close = || Event::InlineHtml("</span>".into());
+        match &event {
+            Event::Start(tag) => {
+                self.depth += 1;
+                if matches!(tag, Tag::Image { .. }) {
+                    if self.images == 0 {
+                        before = Some(open());
+                    }
+                    self.images += 1;
+                }
+            }
+            Event::End(tag) => {
+                self.depth -= 1;
+                if matches!(tag, TagEnd::Image) {
+                    self.images -= 1;
+                    if self.images == 0 {
+                        after = Some(close());
+                    }
+                }
+            }
+            Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineHtml(_)
+            | Event::FootnoteReference(_)
+            | Event::TaskListMarker(_)
+                if self.images == 0 =>
+            {
+                before = Some(open());
+                after = Some(close());
+            }
+            _ => {}
+        }
+        [boundary, before, Some(event), after].into_iter().flatten()
+    }
+}
+
+pub(crate) fn review_blocks(input: &str, origin: MarkdownOrigin<'_>) -> Vec<MarkdownBlock> {
+    let (source, options) = markdown_source(input);
+    // Math normalization changes byte offsets but never inserts or removes lines.
+    let mut map = SourceMap {
+        origin,
+        lines: FileLines::new(&source),
+        blocks: Vec::new(),
+        depth: 0,
+        images: 0,
+    };
+    let images = match origin {
+        MarkdownOrigin::File => MarkdownImages::Render(None),
+        MarkdownOrigin::Diff { .. } => MarkdownImages::Reference,
+    };
+    let html = render_html(&source, options, &[], images, Some(&mut map));
+    let raw: Vec<_> = input.lines().collect();
+    let mut blocks = Vec::new();
+    let mut next = 1;
+    let gap = |blocks: &mut Vec<MarkdownBlock>, range: Range<u32>| {
+        for n in range {
+            let i = n as usize - 1;
+            // Reference definitions produce no parser events. An edited
+            // destination must remain visible, literal and selectable.
+            let changed = matches!(origin, MarkdownOrigin::Diff { edits, .. } if edits.is_empty() || edits[i]);
+            let html = if changed && !raw[i].trim().is_empty() {
+                let attrs = origin.attributes(n, n);
+                format!("<code {attrs}>{}</code>", escape_html(raw[i]))
+            } else if let Some(last) = blocks.last_mut()
+                && last.html.is_empty()
+            {
+                last.end = n;
+                continue;
+            } else {
+                String::new()
+            };
+            blocks.push(MarkdownBlock {
+                start: n,
+                end: n,
+                html,
+            });
+        }
+    };
+    for ((start, end), html) in map.blocks.into_iter().zip(html.split(BLOCK_BREAK)) {
+        gap(&mut blocks, next..start);
+        blocks.push(MarkdownBlock {
+            start,
+            end,
+            html: html.to_owned(),
+        });
+        next = end + 1;
+    }
+    gap(&mut blocks, next..raw.len() as u32 + 1);
+    blocks
 }
 
 /// Rewrite LaTeX's `\(…\)` and `\[…\]` delimiters into the `$…$` / `$$…$$`
@@ -562,7 +782,7 @@ fn trim_url_tail(mut url: &str) -> &str {
     }
 }
 
-fn build_code_block(lang: &str, code: &str) -> String {
+fn build_code_block(lang: &str, code: &str, location: Option<(u32, MarkdownOrigin<'_>)>) -> String {
     let code_trimmed = code.strip_suffix('\n').unwrap_or(code);
     // Fenced info strings can carry trailing modifiers (e.g. ```rust ignore`,
     // ```rust no_run`), so the actual language is just the first whitespace-
@@ -582,6 +802,28 @@ fn build_code_block(lang: &str, code: &str) -> String {
         None => escape_html(code_trimmed),
     };
 
+    let code_html = match location {
+        Some((first, origin)) if !code.is_empty() => {
+            let old = if matches!(
+                origin,
+                MarkdownOrigin::Diff {
+                    side: protocol::ReviewDiffSide::Old,
+                    ..
+                }
+            ) {
+                "old "
+            } else {
+                ""
+            };
+            code_html.split('\n').enumerate().map(|(i, html)| {
+                let line = first + i as u32;
+                let attrs = origin.attributes(line, line);
+                format!(r#"<span class="md-source-code" {attrs}><button type="button" class="md-code-comment" aria-label="Comment on {old}line {line}"></button>{html}</span>"#)
+            }).collect::<Vec<_>>().join("\n")
+        }
+        _ => code_html,
+    };
+
     // Retain the palette alongside the syntax colors produced for this block.
     let style = code_style();
     let background = color_to_css(style.background);
@@ -589,8 +831,8 @@ fn build_code_block(lang: &str, code: &str) -> String {
     format!(
         "<div class=\"md-code-block\" style=\"--code-background:{background};--code-foreground:{foreground}\">\
          <div class=\"md-code-header\">\
-         <span class=\"md-code-lang\">{lang_label}</span>\
-         <button class=\"md-copy-code\" onclick=\"(() => {{ const c = this.closest('.md-code-block').querySelector('code'); navigator.clipboard.writeText(c.textContent).then(() => {{ this.textContent='\u{2713}'; setTimeout(() => this.textContent='Copy', 1200); }}); }})()\">Copy</button>\
+         <span class=\"md-code-lang\" data-language=\"{lang_label}\"></span>\
+         <button class=\"md-copy-code\" aria-label=\"Copy\" onclick=\"(() => {{ const c = this.closest('.md-code-block').querySelector('code'); navigator.clipboard.writeText(c.textContent).then(() => {{ this.ariaLabel='\u{2713}'; setTimeout(() => this.ariaLabel='Copy', 1200); }}); }})()\"></button>\
          </div>\
          <pre><code class=\"md-code\">{code_html}</code></pre>\
          </div>"

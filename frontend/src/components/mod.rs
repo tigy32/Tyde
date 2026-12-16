@@ -29,6 +29,7 @@ pub mod ink_transcript;
 pub mod inline_review;
 pub mod launch_menu;
 pub mod learning_change;
+mod markdown_review;
 pub mod orchestration_view;
 pub mod project_page;
 pub mod project_rail;

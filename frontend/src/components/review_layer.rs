@@ -1,17 +1,5 @@
-//! Reusable desktop review-decoration layer.
-//!
-//! These building blocks turn any `DiffView` into a review surface: a
-//! click/drag line-range selection that opens an inline composer, inline
-//! comment/suggestion thread regions under the lines they anchor to, and a
-//! file-level comment affordance in the file header. They were originally
-//! defined inline in `review_view` (the standalone three-pane workbench);
-//! they live here now so the *normal* git-diff tabs can reuse the exact
-//! same decorations against the project's draft review instead of routing
-//! the user into a separate workbench.
-//!
-//! `review_view` re-exports `ComposerState` for back-compat and calls
-//! `build_review_decorations` to wire its center pane; the normal diff tab
-//! (`diff_view::ReviewableDiffView`) calls the same helper.
+//! Draft review decorations shared by source rows and rendered Markdown
+//! in the desktop diff and file tabs.
 
 use std::sync::Arc;
 
@@ -42,6 +30,7 @@ use protocol::{
 #[derive(Clone, Debug)]
 pub(crate) struct ComposerState {
     pub(crate) location: ReviewLocation,
+    pub(crate) passage: Option<String>,
     /// `Arc` signals: the state is created inside the gutter/header click
     /// handlers, whose reactive owner is the rendered header row. A header
     /// re-render while the composer stays open (review reset, refreshed
@@ -60,6 +49,50 @@ pub(crate) struct ComposerState {
     /// gate's falling edge and leave the composer stuck open with its body
     /// text intact.
     pub(crate) submitted_baseline: ArcRwSignal<Option<Vec<ReviewCommentId>>>,
+}
+
+impl ComposerState {
+    pub(crate) fn open(
+        slot: RwSignal<Option<Self>>,
+        location: ReviewLocation,
+        passage: Option<String>,
+    ) {
+        Self::replace(
+            slot,
+            Some(Self {
+                location,
+                passage,
+                body: ArcRwSignal::new(String::new()),
+                submitted_baseline: ArcRwSignal::new(None),
+            }),
+        );
+    }
+
+    // Opening a different passage discards a draft just as Cancel does.
+    pub(crate) fn replace(slot: RwSignal<Option<Self>>, next: Option<Self>) {
+        let Some(current) = slot.get_untracked() else {
+            slot.set(next);
+            return;
+        };
+        let text = current.body.get_untracked();
+        if text.trim().is_empty() {
+            slot.set(next);
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            if crate::bridge::confirm_dialog(
+                "Discard comment",
+                "You have unsaved text. Discard it?",
+            )
+            .await
+                && let Some(Some(active)) = slot.try_get_untracked()
+                && active.location == current.location
+                && active.body.get_untracked() == text
+            {
+                slot.set(next);
+            }
+        });
+    }
 }
 
 /// Live state of an in-progress click+drag line-range selection on the
@@ -85,6 +118,7 @@ pub(crate) struct DragSelection {
 /// Review hooks shared by file and diff views.
 #[derive(Clone)]
 pub(crate) struct ReviewDecorationFns {
+    pub(crate) surface: ReviewSurface,
     pub(crate) gutter_pointer_down: GutterPointerDownFn,
     pub(crate) line_extra_class: LineExtraClassFn,
     pub(crate) gutter_action_for_file_header: GutterActionFileHeaderFn,
@@ -104,24 +138,102 @@ pub(crate) fn build_review_decorations(
     is_draft: Memo<bool>,
     target: ReviewTarget,
 ) -> ReviewDecorationFns {
+    let surface = ReviewSurface {
+        composer,
+        review_id,
+        host_id,
+        is_draft,
+        target: target.clone(),
+    };
+    let rows = surface.clone();
+    let header = surface.clone();
     ReviewDecorationFns {
+        surface,
         gutter_pointer_down: make_gutter_pointer_down(drag_selection, is_draft, target.clone()),
         line_extra_class: make_line_extra_class(drag_selection),
         gutter_action_for_file_header: make_gutter_action_for_file_header(
-            composer,
-            is_draft,
-            target.clone(),
+            composer, is_draft, target,
         ),
-        decoration_below_line: make_line_decoration(
-            composer,
-            review_id.clone(),
-            host_id.clone(),
-            is_draft,
-            target.clone(),
-        ),
-        decoration_below_file_header: make_file_header_decoration(
-            composer, review_id, host_id, is_draft, target,
-        ),
+        decoration_below_line: Arc::new(move |root, path, old, new| {
+            rows.thread(
+                root,
+                path,
+                Arc::new(move |a| match a {
+                    ReviewAnchor::LineRange { side, end_line, .. } => {
+                        let number = match side {
+                            ReviewDiffSide::Old => old,
+                            ReviewDiffSide::New => new,
+                        };
+                        number == Some(*end_line)
+                    }
+                    _ => false,
+                }),
+            )
+        }),
+        decoration_below_file_header: Arc::new(move |root, path| {
+            header.thread(root, path, Arc::new(|a| matches!(a, ReviewAnchor::File)))
+        }),
+    }
+}
+
+/// All presentations of the same document share a draft, target and composer.
+#[derive(Clone)]
+pub(crate) struct ReviewSurface {
+    pub(crate) composer: RwSignal<Option<ComposerState>>,
+    pub(crate) review_id: protocol::ReviewId,
+    pub(crate) host_id: String,
+    pub(crate) is_draft: Memo<bool>,
+    pub(crate) target: ReviewTarget,
+}
+
+impl ReviewSurface {
+    pub(crate) fn thread(
+        &self,
+        root: ProjectRootPath,
+        path: String,
+        matcher: Arc<dyn Fn(&ReviewAnchor) -> bool + Send + Sync>,
+    ) -> Option<AnyView> {
+        if !self.has_thread(&root, &path, &*matcher) {
+            return None;
+        }
+        Some(
+            view! {
+                <ThreadRegionFiltered
+                    review_id=self.review_id.clone()
+                    root=root
+                    relative_path=path
+                    target=self.target.clone()
+                    host_id=self.host_id.clone()
+                    composer=self.composer
+                    matcher=matcher
+                    is_draft=self.is_draft
+                />
+            }
+            .into_any(),
+        )
+    }
+
+    pub(crate) fn has_thread(
+        &self,
+        root: &ProjectRootPath,
+        path: &str,
+        matcher: &dyn Fn(&ReviewAnchor) -> bool,
+    ) -> bool {
+        let applies = |location: &ReviewLocation| {
+            location.root == *root
+                && location.relative_path == path
+                && location.target.same_surface(&self.target)
+                && matcher(&location.anchor)
+        };
+        let state = expect_context::<AppState>();
+        state.reviews.with(|map| {
+            map.get(&self.review_id).is_some_and(|review| {
+                review.comments.iter().any(|c| applies(&c.location))
+                    || review.suggestions.iter().any(|s| applies(&s.location))
+            })
+        }) || self
+            .composer
+            .with(|c| c.as_ref().is_some_and(|c| applies(&c.location)))
     }
 }
 
@@ -268,8 +380,9 @@ pub(crate) fn install_drag_listeners(
             } else {
                 (current.end_line, current.start_line)
             };
-            composer.set(Some(ComposerState {
-                location: ReviewLocation {
+            ComposerState::open(
+                composer,
+                ReviewLocation {
                     root: current.root.clone(),
                     relative_path: current.relative_path.clone(),
                     target: current.target.clone(),
@@ -279,9 +392,8 @@ pub(crate) fn install_drag_listeners(
                         end_line: end,
                     },
                 },
-                body: ArcRwSignal::new(String::new()),
-                submitted_baseline: ArcRwSignal::new(None),
-            }));
+                None,
+            );
             drag_selection.set(None);
         });
 
@@ -359,53 +471,6 @@ impl DragListeners {
     }
 }
 
-/// Inline thread region under a single line. Only emitted when there's
-/// something to show (comment, pending suggestion, rejected toggle, or
-/// the open composer is anchored here) so the diff stays compact when
-/// most rows have no annotations.
-pub(crate) fn make_line_decoration(
-    composer: RwSignal<Option<ComposerState>>,
-    review_id: protocol::ReviewId,
-    host_id: String,
-    is_draft: Memo<bool>,
-    target: ReviewTarget,
-) -> DecorationLineFn {
-    let state = expect_context::<AppState>();
-    Arc::new(
-        move |root: ProjectRootPath, path: String, side: ReviewDiffSide, line: u32| {
-            let matcher: Arc<dyn Fn(&ReviewAnchor) -> bool + Send + Sync> =
-                Arc::new(move |a: &ReviewAnchor| match a {
-                    ReviewAnchor::LineRange {
-                        side: s, end_line, ..
-                    } => *s == side && *end_line == line,
-                    _ => false,
-                });
-            if !thread_region_has_content(
-                &state, &review_id, &root, &path, &target, &matcher, composer,
-            ) {
-                return None;
-            }
-            let review_id = review_id.clone();
-            let host_id = host_id.clone();
-            Some(
-                view! {
-                    <ThreadRegionFiltered
-                        review_id=review_id
-                        root=root
-                        relative_path=path
-                        target=target.clone()
-                        host_id=host_id
-                        composer=composer
-                        matcher=matcher
-                        is_draft=is_draft
-                    />
-                }
-                .into_any(),
-            )
-        },
-    )
-}
-
 /// Inline `+` button rendered into the file header. The `.review-file-comment-btn`
 /// class is what the wasm tests look up to find this affordance.
 pub(crate) fn make_gutter_action_for_file_header(
@@ -423,106 +488,21 @@ pub(crate) fn make_gutter_action_for_file_header(
                 aria-label="Comment on file"
                 disabled=move || !is_draft.get()
                 on:click=move |_| {
-                    composer.set(Some(ComposerState {
-                        location: ReviewLocation {
+                    ComposerState::open(
+                        composer,
+                        ReviewLocation {
                             root: click_root.clone(),
                             relative_path: click_path.clone(),
                             target: click_target.clone(),
                             anchor: ReviewAnchor::File,
                         },
-                        body: ArcRwSignal::new(String::new()),
-                        submitted_baseline: ArcRwSignal::new(None),
-                    }));
+                        None,
+                    );
                 }
             >
                 "+"
             </button>
         }
         .into_any()
-    })
-}
-
-/// Thread region under the file header. Only emitted when there are
-/// file-anchored comments / suggestions or the composer is anchored here.
-pub(crate) fn make_file_header_decoration(
-    composer: RwSignal<Option<ComposerState>>,
-    review_id: protocol::ReviewId,
-    host_id: String,
-    is_draft: Memo<bool>,
-    target: ReviewTarget,
-) -> DecorationFileHeaderFn {
-    let state = expect_context::<AppState>();
-    Arc::new(move |root: ProjectRootPath, path: String| {
-        let matcher: Arc<dyn Fn(&ReviewAnchor) -> bool + Send + Sync> =
-            Arc::new(|a: &ReviewAnchor| matches!(a, ReviewAnchor::File));
-        if !thread_region_has_content(
-            &state, &review_id, &root, &path, &target, &matcher, composer,
-        ) {
-            return None;
-        }
-        let review_id = review_id.clone();
-        let host_id = host_id.clone();
-        Some(
-            view! {
-                <ThreadRegionFiltered
-                    review_id=review_id
-                    root=root
-                    relative_path=path
-                    target=target.clone()
-                    host_id=host_id
-                    composer=composer
-                    matcher=matcher
-                    is_draft=is_draft
-                />
-            }
-            .into_any(),
-        )
-    })
-}
-
-/// Reactive predicate: does this `(file, anchor-matcher)` thread region
-/// have any content worth rendering? Read inside the per-line decoration
-/// callback so off-screen lines pay no DOM cost when they have nothing
-/// to show, but the closure still re-runs when comments/suggestions/the
-/// composer change.
-pub(crate) fn thread_region_has_content(
-    state: &AppState,
-    review_id: &protocol::ReviewId,
-    root: &ProjectRootPath,
-    relative_path: &str,
-    target: &ReviewTarget,
-    matcher: &Arc<dyn Fn(&ReviewAnchor) -> bool + Send + Sync>,
-    composer: RwSignal<Option<ComposerState>>,
-) -> bool {
-    let any_review = state.reviews.with(|map| {
-        let Some(review) = map.get(review_id) else {
-            return false;
-        };
-        let comment_match = review.comments.iter().any(|c| {
-            c.location.root == *root
-                && c.location.relative_path == relative_path
-                && c.location.target.same_surface(target)
-                && matcher(&c.location.anchor)
-        });
-        if comment_match {
-            return true;
-        }
-        review.suggestions.iter().any(|s| {
-            s.location.root == *root
-                && s.location.relative_path == relative_path
-                && s.location.target.same_surface(target)
-                && matcher(&s.location.anchor)
-        })
-    });
-    if any_review {
-        return true;
-    }
-    composer.with(|c| {
-        c.as_ref().is_some_and(|c| {
-            c.location.root == *root
-                && c.location.relative_path == relative_path
-                && c.location.target.same_surface(target)
-                && matcher(&c.location.anchor)
-        })
     })
 }

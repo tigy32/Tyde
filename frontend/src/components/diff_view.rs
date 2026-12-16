@@ -166,12 +166,16 @@ pub type LineExtraClassFn = std::sync::Arc<
 pub type GutterActionFileHeaderFn =
     std::sync::Arc<dyn Fn(ProjectRootPath, String) -> AnyView + Send + Sync + 'static>;
 
-/// Renders an inline decoration block under a single line. Returning
+/// The last two arguments are the old and new line numbers visible on
+/// this row. Unified context represents both sides. Returning
 /// `None` skips the slot for that line — this is what callers do when
 /// no thread (composer/comments/suggestions) is anchored here, so the
 /// row contributes zero extra DOM.
 pub type DecorationLineFn = std::sync::Arc<
-    dyn Fn(ProjectRootPath, String, ReviewDiffSide, u32) -> Option<AnyView> + Send + Sync + 'static,
+    dyn Fn(ProjectRootPath, String, Option<u32>, Option<u32>) -> Option<AnyView>
+        + Send
+        + Sync
+        + 'static,
 >;
 
 /// Renders an inline decoration block under the file header (one per file).
@@ -185,6 +189,7 @@ pub type DecorationFileHeaderFn =
 /// so a 1500-line file with a handful of comments stays virtualized.
 #[derive(Clone, Default)]
 pub struct DiffDecorations {
+    pub(crate) review: Option<super::review_layer::ReviewSurface>,
     pub gutter_pointer_down: Option<GutterPointerDownFn>,
     pub line_extra_class: Option<LineExtraClassFn>,
     pub gutter_action_for_file_header: Option<GutterActionFileHeaderFn>,
@@ -507,9 +512,47 @@ pub fn DiffView(
     };
     let content_revision = revision.clone();
     let find_state = FindState::new(state.find_bar_open);
+    let markdown_view = RwSignal::new(if review_mode {
+        MarkdownView::Source
+    } else {
+        MarkdownView::Rendered
+    });
+    let markdown_files = Memo::new(move |_| {
+        let Some(key) = &diff_key else {
+            return MarkdownFiles::None;
+        };
+        state.diff_contents.with(|diffs| {
+            let Some(diff) = diffs.get(key) else {
+                return MarkdownFiles::None;
+            };
+            if !diff.files.iter().any(markdown_file) {
+                MarkdownFiles::None
+            } else if diff.files.iter().all(markdown_file) {
+                MarkdownFiles::All
+            } else {
+                MarkdownFiles::Mixed
+            }
+        })
+    });
+    let find_open = state.find_bar_open;
+    let center_zone = state.center_zone;
+    Effect::new(move |_| {
+        let open = find_open.get();
+        match markdown_view.get_untracked() {
+            MarkdownView::Rendered
+                if open
+                    && markdown_files.get() != MarkdownFiles::None
+                    && center_zone.with(|zone| zone.active_tab_id() == tab_id) =>
+            {
+                markdown_view.set(MarkdownView::Find)
+            }
+            MarkdownView::Find if !open => markdown_view.set(MarkdownView::Source),
+            _ => {}
+        }
+    });
     view! {
         <div class="diff-view">
-            {(!review_mode).then(|| view! { <DiffToolbar /> })}
+            {(!review_mode).then(|| view! { <DiffToolbar markdown_files=markdown_files markdown_view=markdown_view /> })}
             <FindBar find=find_state.clone() />
             {move || {
                 if let Some(message) = diff_error() {
@@ -527,6 +570,7 @@ pub fn DiffView(
                     }.into_any(),
                     Some(dv) => view! {
                         <DiffContent
+                            markdown_view=markdown_view
                             find_state=find_state.clone()
                             tab_id=tab_id
                             diff=dv
@@ -675,6 +719,7 @@ pub fn ReviewableDiffView(
             },
         );
         DiffDecorations {
+            review: Some(hooks.surface),
             gutter_pointer_down: Some(hooks.gutter_pointer_down),
             line_extra_class: Some(hooks.line_extra_class),
             gutter_action_for_file_header: Some(hooks.gutter_action_for_file_header),
@@ -699,15 +744,89 @@ pub fn ReviewableDiffView(
     .into_any()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownView {
+    Source,
+    Rendered,
+    // Find needs source rows but must retain the full document it opened on.
+    Find,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownFiles {
+    None,
+    Mixed,
+    All,
+}
+
+fn markdown_file(file: &ProjectGitDiffFile) -> bool {
+    !searchable_hunks(file).is_empty() && crate::markdown::is_markdown_path(&file.relative_path)
+}
+
+fn anchor_in_hunks(file: &ProjectGitDiffFile, anchor: &protocol::ReviewAnchor) -> bool {
+    let protocol::ReviewAnchor::LineRange {
+        side,
+        start_line,
+        end_line,
+    } = anchor
+    else {
+        return true;
+    };
+    file.hunks.iter().any(|hunk| {
+        let (start, count) = match side {
+            ReviewDiffSide::Old => (hunk.old_start, hunk.old_count),
+            ReviewDiffSide::New => (hunk.new_start, hunk.new_count),
+        };
+        *start_line >= start && *end_line < start.saturating_add(count)
+    })
+}
+
+fn needs_document_context(file: &ProjectGitDiffFile, mode: DiffContextMode) -> bool {
+    mode == DiffContextMode::Hunks
+        && !matches!(
+            file.change_kind,
+            Some(protocol::ProjectGitChangeKind::Added | protocol::ProjectGitChangeKind::Deleted)
+        )
+}
+
 #[component]
-fn DiffToolbar() -> impl IntoView {
+fn DiffToolbar(
+    markdown_files: Memo<MarkdownFiles>,
+    markdown_view: RwSignal<MarkdownView>,
+) -> impl IntoView {
+    let rendered = Memo::new(move |_| markdown_view.get() == MarkdownView::Rendered);
     let state = expect_context::<AppState>();
     let view_mode = state.diff_view_mode;
     let context_mode = state.diff_context_mode;
+    let find_open = state.find_bar_open;
+    let source_controls = move || {
+        if rendered.get() && markdown_files.get() == MarkdownFiles::All {
+            "none"
+        } else {
+            ""
+        }
+    };
 
     view! {
         <div class="diff-toolbar">
-            <div class="diff-toolbar-group">
+            {move || (markdown_files.get() != MarkdownFiles::None).then(|| view! {
+                <div class="settings-segmented-control" role="group" aria-label="Markdown view">
+                    <button
+                        class="segment" class:active=move || !rendered.get()
+                        aria-pressed=move || (!rendered.get()).to_string()
+                        on:click=move |_| markdown_view.set(MarkdownView::Source)
+                    >"Source"</button>
+                    <button
+                        class="segment" class:active=move || rendered.get()
+                        aria-pressed=move || rendered.get().to_string()
+                        on:click=move |_| {
+                            find_open.set(false);
+                            markdown_view.set(MarkdownView::Rendered);
+                        }
+                    >"Rendered"</button>
+                </div>
+            })}
+            <div class="diff-toolbar-group" style:display=source_controls>
                 <span class="diff-toolbar-label">"Layout"</span>
                 <div class="settings-segmented-control">
                     <button
@@ -724,17 +843,19 @@ fn DiffToolbar() -> impl IntoView {
                     </button>
                 </div>
             </div>
-            <div class="diff-toolbar-group">
+            <div class="diff-toolbar-group" style:display=source_controls>
                 <span class="diff-toolbar-label">"Context"</span>
-                <div class="settings-segmented-control">
+                <div class="settings-segmented-control" role="group" aria-label="Context">
                     <button
                         class=move || if context_mode.get() == DiffContextMode::Hunks { "segment active" } else { "segment" }
+                        aria-pressed=move || (context_mode.get() == DiffContextMode::Hunks).to_string()
                         on:click=move |_| set_diff_context_mode(context_mode, DiffContextMode::Hunks)
                     >
                         "Hunks"
                     </button>
                     <button
                         class=move || if context_mode.get() == DiffContextMode::FullFile { "segment active" } else { "segment" }
+                        aria-pressed=move || (context_mode.get() == DiffContextMode::FullFile).to_string()
                         on:click=move |_| set_diff_context_mode(context_mode, DiffContextMode::FullFile)
                     >
                         "Full File"
@@ -1320,6 +1441,7 @@ fn maybe_request_diff_hover(
 
 #[component]
 fn DiffContent(
+    markdown_view: RwSignal<MarkdownView>,
     find_state: FindState,
     tab_id: Option<TabId>,
     diff: DiffViewState,
@@ -1415,14 +1537,78 @@ fn DiffContent(
         },
     });
 
+    // A hunk can start inside a fence, omit a link definition or hide a
+    // thread. Reveal the complete Markdown document through the same
+    // revision-bound read as manual expansion, including after a refresh.
+    let required_documents = {
+        let review = decorations.review.clone();
+        let root = diff_root.clone();
+        let documents = base_files.clone();
+        Memo::new(move |_| {
+            documents
+                .iter()
+                .filter(|file| {
+                    markdown_file(file)
+                        && needs_document_context(file, context_mode)
+                        && (markdown_view.get() != MarkdownView::Source
+                            || review.as_ref().is_some_and(|review| {
+                                review.has_thread(&root, &file.relative_path, &|a| {
+                                    !anchor_in_hunks(file, a)
+                                })
+                            }))
+                })
+                .map(|file| file.relative_path.clone())
+                .collect::<std::collections::HashSet<_>>()
+        })
+    };
+    if let Some(ctx) = expand.clone()
+        && !diff.pending
+    {
+        let state = state.clone();
+        Effect::new(move |_| {
+            if required_documents.with(|documents| !documents.is_empty())
+                && expand_status.get() == DiffExpandStatus::Idle
+            {
+                request_expand_source(&state, &ctx);
+            }
+        });
+    }
+
     let files_for_memo = base_files.clone();
     let expanded_files: Memo<Arc<Vec<ExpandedDiffFile>>> = Memo::new(move |_| {
         let source = expand_source.get();
         let regions_by_path = expansions.get();
+        let required = required_documents.get();
+        let rendered = markdown_view.get() == MarkdownView::Rendered;
         Arc::new(
             files_for_memo
                 .iter()
-                .map(|base| expand_one_file(base, source.as_ref(), &regions_by_path))
+                .map(|base| {
+                    let reveal = required.contains(&base.relative_path);
+                    let mut entry =
+                        expand_one_file(base, source.as_ref(), &regions_by_path, reveal);
+                    if rendered && markdown_file(base) {
+                        entry.markdown = MarkdownDisplay::Document;
+                    }
+                    if reveal {
+                        match expand_status.get() {
+                            DiffExpandStatus::Failed(message) => {
+                                entry.markdown = MarkdownDisplay::Error(message)
+                            }
+                            DiffExpandStatus::Ready if !entry.ui.expandable => {
+                                entry.markdown = MarkdownDisplay::Error(
+                                    "The file changed while loading Markdown.".to_owned(),
+                                )
+                            }
+                            DiffExpandStatus::Ready => {}
+                            _ => entry.markdown = MarkdownDisplay::Loading,
+                        }
+                        // Never offer to collapse the context required by a
+                        // visible document, search result or review thread.
+                        entry.ui.expandable = false;
+                    }
+                    entry
+                })
                 .collect(),
         )
     });
@@ -1464,6 +1650,58 @@ fn DiffContent(
         }
         revealed
     };
+    // A source row can be outside the virtual window at the document's
+    // pixel offset. Bring a draft back by source coordinate, as Find does.
+    if let Some(review) = &decorations.review
+        && base_files.iter().any(markdown_file)
+    {
+        let composer = review.composer;
+        let find = state.find_bar_open;
+        let reveal = reveal.clone();
+        Effect::new(move |_| {
+            if markdown_view.get() != MarkdownView::Source
+                || !layout_published.get()
+                || find.get_untracked()
+            {
+                return;
+            }
+            let files = expanded_files.get();
+            let Some(draft) = composer.get_untracked() else {
+                return;
+            };
+            let protocol::ReviewAnchor::LineRange { side, end_line, .. } = draft.location.anchor
+            else {
+                return;
+            };
+            if !crate::markdown::is_markdown_path(&draft.location.relative_path) {
+                return;
+            }
+            let index = files
+                .iter()
+                .flat_map(|entry| {
+                    entry
+                        .source_hunks()
+                        .iter()
+                        .flat_map(|h| &h.lines)
+                        .map(|line| (&entry.file.relative_path, line))
+                })
+                .position(|(path, line)| {
+                    *path == draft.location.relative_path
+                        && match side {
+                            ReviewDiffSide::Old => line.old_line_number == Some(end_line),
+                            ReviewDiffSide::New => line.new_line_number == Some(end_line),
+                        }
+                });
+            let Some(index) = index else { return };
+            let reveal = reveal.clone();
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
+                leptos::task::tick().await;
+                scroll_ctx.measure_body();
+                leptos::task::tick().await;
+                untrack(|| reveal(index));
+            });
+        });
+    }
     let per_file_expand: Memo<Arc<std::collections::HashMap<String, FileExpandUi>>> =
         Memo::new(move |_| {
             Arc::new(
@@ -1554,7 +1792,7 @@ fn DiffContent(
         let files = expanded_files.get();
         let mut lines: Vec<String> = Vec::new();
         for entry in files.iter() {
-            for hunk in searchable_hunks(&entry.file) {
+            for hunk in entry.source_hunks() {
                 lines.extend(hunk.lines.iter().map(|line| line.text.clone()));
             }
         }
@@ -2020,13 +2258,14 @@ fn DiffContent(
                     let files = expanded_files.get();
                     let mut search_offset = 0;
                     files.iter().enumerate().map(|(fi, entry)| {
-                            let hunk_offsets = searchable_hunks(&entry.file).iter().map(|hunk| {
+                            let hunk_offsets = entry.source_hunks().iter().map(|hunk| {
                                 let offset = search_offset;
                                 search_offset += hunk.lines.len();
                                 offset
                             }).collect::<Vec<_>>();
                             view! {
                                 <DiffFileView
+                                    markdown=entry.markdown.clone()
                                     file=entry.file.clone()
                                     scope_label=scope_label.clone()
                                     scope=diff_scope
@@ -2087,7 +2326,7 @@ fn diff_layout(
     let mut layout = DiffLayout::default();
     for (file, entry) in files.iter().enumerate() {
         let mut row = 0;
-        for hunk in searchable_hunks(&entry.file) {
+        for hunk in entry.source_hunks() {
             row += usize::from(context == DiffContextMode::Hunks);
             match mode {
                 DiffViewMode::Unified => {
@@ -2144,6 +2383,7 @@ fn rendered_rows_for_file(
 
 #[component]
 fn DiffFileView(
+    markdown: MarkdownDisplay,
     file: ProjectGitDiffFile,
     scope_label: String,
     scope: ProjectDiffScope,
@@ -2214,7 +2454,7 @@ fn DiffFileView(
             <div class="diff-file-header">
                 <span class="diff-file-path">{protocol::visible_file_path(&file.relative_path)}</span>
                 {(!review_mode).then(|| view! { <span class="diff-scope-badge">{scope_label}</span> })}
-                {(!show_placeholder && context_mode == DiffContextMode::Hunks)
+                {(!show_placeholder && markdown == MarkdownDisplay::Source && context_mode == DiffContextMode::Hunks)
                     .then(|| file_expand_actions_view(&relative_path))
                     .flatten()}
                 {header_action_cb.as_ref().map(|cb| {
@@ -2243,6 +2483,20 @@ fn DiffFileView(
                         // computed eagerly inside render_*_virtualized; reading
                         // the signal here causes that work to re-run on change.
                         let _ = syntax_theme.get();
+                        match &markdown {
+                            MarkdownDisplay::Document => return super::markdown_review::diff_document(
+                                &file_for_view,
+                                ProjectPath { root: root_for_view.clone(), relative_path: path_for_view.clone() },
+                                decorations_for_view.review.clone(),
+                            ),
+                            MarkdownDisplay::Loading => return view! {
+                                <div data-diff-body="" class="diff-binary-placeholder">"Loading Markdown…"</div>
+                            }.into_any(),
+                            MarkdownDisplay::Error(message) => return view! {
+                                <div data-diff-body="" class="diff-binary-placeholder" role="alert">{message.clone()}</div>
+                            }.into_any(),
+                            MarkdownDisplay::Source => {}
+                        }
                         match view_mode_sig.get() {
                             DiffViewMode::Unified => render_unified_virtualized(UnifiedVirtualizedArgs {
                                 file: file_for_view.clone(),
@@ -2647,6 +2901,7 @@ fn render_unified_item(
             };
             let pointer_down_cb = decorations.gutter_pointer_down.clone();
             let extra_class_cb = decorations.line_extra_class.clone();
+            let (old, new) = (line.old_line_number, line.new_line_number);
             let line_decoration_cb = decorations.decoration_below_line.clone();
             let class_root = root.clone();
             let class_path = relative_path.to_owned();
@@ -2748,8 +3003,7 @@ fn render_unified_item(
                         }}
                     </div>
                     {move || line_decoration_cb.as_ref().and_then(|cb| {
-                        let n = anchor_line_no?;
-                        cb(decoration_root.clone(), decoration_path.clone(), anchor_side, n)
+                        cb(decoration_root.clone(), decoration_path.clone(), old, new)
                     })}
                 </>
             }
@@ -4055,11 +4309,30 @@ struct DiffExpandContext {
     path: Option<String>,
 }
 
+#[derive(Clone, PartialEq)]
+enum MarkdownDisplay {
+    Source,
+    Document,
+    Loading,
+    Error(String),
+}
+
 /// One file as it is currently rendered, plus what its expand controls need.
 #[derive(Clone, PartialEq)]
 struct ExpandedDiffFile {
+    markdown: MarkdownDisplay,
     file: ProjectGitDiffFile,
     ui: FileExpandUi,
+}
+
+impl ExpandedDiffFile {
+    fn source_hunks(&self) -> &[ProjectGitDiffHunk] {
+        if self.markdown == MarkdownDisplay::Source {
+            searchable_hunks(&self.file)
+        } else {
+            &[]
+        }
+    }
 }
 
 impl FileExpandUi {
@@ -4077,6 +4350,7 @@ fn expand_one_file(
     base: &ProjectGitDiffFile,
     source: Option<&crate::state::DiffExpandSource>,
     regions_by_path: &std::collections::HashMap<String, ExpandRegions>,
+    reveal_document: bool,
 ) -> ExpandedDiffFile {
     // Binary blobs, unmerged files, and files with no textual hunks have no
     // omitted context to reveal, and nothing to anchor a region to.
@@ -4105,6 +4379,7 @@ fn expand_one_file(
         // hunk as unstageable — and let the refresh restore it.
         let moved_on = renderable && source_settled;
         return ExpandedDiffFile {
+            markdown: MarkdownDisplay::Source,
             file: if moved_on {
                 ProjectGitDiffFile {
                     hunks: base
@@ -4128,12 +4403,26 @@ fn expand_one_file(
         };
     };
 
-    let regions = regions_by_path
-        .get(&base.relative_path)
-        .cloned()
-        .unwrap_or_else(|| base_regions.clone());
+    // Include all context without merging the original stage targets. Each
+    // region covers one verified server hunk up to the start of the next.
+    let regions = if reveal_document {
+        let mut regions = Vec::with_capacity(base_regions.len());
+        let mut start = 0;
+        for &(next, _) in base_regions.iter().skip(1) {
+            regions.push((start, next));
+            start = next;
+        }
+        regions.push((start, full.len()));
+        regions
+    } else {
+        regions_by_path
+            .get(&base.relative_path)
+            .cloned()
+            .unwrap_or_else(|| base_regions.clone())
+    };
     let (hunks, trailing_gap) = build_expanded_hunks(base, &full, &base_regions, &regions);
     ExpandedDiffFile {
+        markdown: MarkdownDisplay::Source,
         file: ProjectGitDiffFile {
             hunks,
             ..base.clone()
@@ -4725,6 +5014,7 @@ fn UnifiedHunk(
                 };
                 let pointer_down_cb = decorations.gutter_pointer_down.clone();
                 let extra_class_cb = decorations.line_extra_class.clone();
+                let (old, new) = (line.old_line_number, line.new_line_number);
                 let line_decoration_cb = decorations.decoration_below_line.clone();
                 let class_root = root.clone();
                 let class_path = relative_path.clone();
@@ -4811,8 +5101,7 @@ fn UnifiedHunk(
                         }}
                     </div>
                     {move || line_decoration_cb.as_ref().and_then(|cb| {
-                        let n = anchor_line_no?;
-                        cb(decoration_root.clone(), decoration_path.clone(), anchor_side, n)
+                        cb(decoration_root.clone(), decoration_path.clone(), old, new)
                     })}
                 }
             }).collect::<Vec<_>>()}
@@ -5460,8 +5749,11 @@ fn render_sbs_paired_row(
                 }}
             </div>
             {move || line_decoration_cb.as_ref().and_then(|cb| {
-                let n = anchor_line_no?;
-                cb(decoration_root.clone(), decoration_path.clone(), anchor_side, n)
+                let (old, new) = match anchor_side {
+                    ReviewDiffSide::Old => (anchor_line_no, None),
+                    ReviewDiffSide::New => (None, anchor_line_no),
+                };
+                cb(decoration_root.clone(), decoration_path.clone(), old, new)
             })}
         </>
     }
@@ -8174,7 +8466,7 @@ mod wasm_tests {
         diff.files.push(last);
 
         let line_decoration: super::DecorationLineFn = std::sync::Arc::new(|_, path, _, line| {
-            (path == "big.rs" && line == 10).then(|| {
+            (path == "big.rs" && line == Some(10)).then(|| {
                 view! { <div style="grid-column: 1/-1; height: 120px">"Review comment"</div> }
                     .into_any()
             })
@@ -8671,7 +8963,7 @@ mod wasm_tests {
         container: HtmlElement,
         diff: DiffViewState,
         review: Option<protocol::Review>,
-    ) -> Mounted<()> {
+    ) -> Mounted<AppState> {
         mount_reviewable_with_mode(container, diff, review, DiffViewMode::Unified)
     }
 
@@ -8680,10 +8972,12 @@ mod wasm_tests {
         diff: DiffViewState,
         review: Option<protocol::Review>,
         view_mode: DiffViewMode,
-    ) -> Mounted<()> {
+    ) -> Mounted<AppState> {
         let scope = diff.scope;
         let path = diff.path.clone().unwrap_or_default();
         let root = diff.root.clone();
+        let captured = std::rc::Rc::new(RefCell::new(None));
+        let for_mount = captured.clone();
         let handle = mount_to(container, move || {
             let state = AppState::new();
             state.diff_view_mode.set(view_mode);
@@ -8727,10 +9021,25 @@ mod wasm_tests {
                     m.insert(review.id.clone(), review.clone());
                 });
             }
+            let tab = state
+                .open_tab(
+                    crate::state::TabContent::Diff {
+                        host_id: "h1".to_owned(),
+                        project_id: ProjectId("proj-1".into()),
+                        root: root.clone(),
+                        scope,
+                        revision: ProjectDiffRevision::WorkingTree,
+                        path: path.clone(),
+                    },
+                    "Diff".into(),
+                    true,
+                )
+                .unwrap();
+            *for_mount.borrow_mut() = Some(state.clone());
             provide_context(state);
             view! {
                 <ReviewableDiffView
-                    tab_id=crate::state::TabId(1)
+                    tab_id=tab
                     host_id="h1".to_owned()
                     project_id=protocol::ProjectId("proj-1".to_owned())
                     root=root.clone()
@@ -8739,7 +9048,268 @@ mod wasm_tests {
                 />
             }
         });
-        Mounted::new(handle, ())
+        Mounted::new(handle, captured.take().unwrap())
+    }
+
+    #[wasm_bindgen_test]
+    async fn rendered_markdown_reviews_reference_edits_and_unchanged_code_in_source() {
+        use protocol::{ReviewActionPayload, ReviewAnchor, ReviewEventPayload, ReviewTarget};
+        ensure_styles_loaded();
+        let _guard = crate::wasm_test_support::TauriBridgeGuard::install();
+        install_send_stub();
+        crate::dispatch::reset_inbound_state_for_host("h1");
+        let container = ScopedRoot::new(make_container(), "markdown-diff");
+        let path = "docs/Proposal.MD";
+        let mut full = expand_full_file_for(23, &[12, 20]);
+        full.relative_path = path.into();
+        let text = [
+            "# Proposal",
+            "",
+            "```rust",
+            "let n = 3;",
+            "update(n);",
+            "```",
+            "",
+            "| Plan |",
+            "| --- |",
+            "| **First** [docs][d] |",
+            "",
+            "[d]: https://old.example",
+            "[d]: https://new.example",
+            "",
+            "<script>unsafe()</script>",
+            "",
+            "Details",
+            "",
+            "See [plan][e].",
+            "",
+            "[e]: https://old.example/plan",
+            "[e]: https://new.example/plan",
+            "",
+            "Finish.",
+            "",
+        ];
+        for (line, text) in full.hunks[0].lines.iter_mut().zip(text) {
+            line.text = text.into();
+        }
+        let mut hunk = expand_base_file_for(23, &[12, 20]);
+        hunk.relative_path = path.into();
+        hunk.hunks[0].lines = full.hunks[0].lines[8..16].to_vec();
+        hunk.hunks[1].lines = full.hunks[0].lines[17..].to_vec();
+        let mut diff = small_foo_diff();
+        diff.path = Some(path.into());
+        diff.files = vec![hunk.clone()];
+        let mut review = draft_review(path, 10, "table note");
+        let state = mount_reviewable(container.clone(), diff, Some(review.clone()));
+        next_tick().await;
+        let request = sole_expand_request();
+        assert!(request.out_of_band && request.context_mode == DiffContextMode::FullFile);
+        assert!(
+            container
+                .query_selector("h1, pre, table")
+                .unwrap()
+                .is_none()
+        );
+        let reply = |seq, request_id, context_mode, file| {
+            crate::dispatch::dispatch_envelope(
+                &state,
+                "h1",
+                protocol::Envelope::from_payload(
+                    StreamPath("/project/proj-1".into()),
+                    FrameKind::ProjectGitDiff,
+                    seq,
+                    &ProjectGitDiffPayload {
+                        request_id,
+                        root: request.root.clone(),
+                        scope: request.scope,
+                        revision: request.revision.clone(),
+                        path: request.path.clone(),
+                        context_mode,
+                        files: vec![file],
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        reply(0, request.request_id, request.context_mode, full.clone());
+        next_tick().await;
+        let element = |selector: &str| {
+            container
+                .query_selector(selector)
+                .unwrap()
+                .expect("rendered content")
+        };
+        let visible = |selector: &str| element(selector).get_bounding_client_rect().height() > 0.0;
+        let toggle = || {
+            click_in(
+                &container,
+                "[aria-label='Markdown view'] [aria-pressed=false]",
+            )
+        };
+        assert!(visible("h1") && visible("td strong"));
+        assert!(container.inner_text().contains("table note"));
+        assert!(container.query_selector("script").unwrap().is_none());
+        assert_eq!(
+            element("pre code").text_content().unwrap(),
+            "let n = 3;\nupdate(n);"
+        );
+
+        assert!(container.inner_text().contains("[d]: https://old.example"));
+        assert!(container.inner_text().contains("[d]: https://new.example"));
+        assert_eq!(
+            element("td a").get_attribute("href").as_deref(),
+            Some("https://new.example")
+        );
+        state.find_bar_open.set(true);
+        next_tick().await;
+        let find = element("[aria-label='Find']")
+            .dyn_into::<web_sys::HtmlInputElement>()
+            .unwrap();
+        find.set_value("Proposal");
+        find.dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        next_tick().await;
+        assert_eq!(
+            element(".find-inline-match").text_content().unwrap(),
+            "Proposal"
+        );
+        let active_context = "[aria-label='Context'] [aria-pressed=true]";
+        assert!(visible(active_context));
+        assert_eq!(element(active_context).text_content().unwrap(), "Hunks");
+        toggle();
+        next_tick().await;
+        click_in(&container, "[aria-label='Comment on old line 12']");
+        next_tick().await;
+        assert!(container.inner_text().contains("Comment on old line 12"));
+        click_in(&container, ".review-composer-cancel");
+        next_tick().await;
+        click_in(&container, "pre [aria-label='Comment on line 5']");
+        next_tick().await;
+        assert!(container.inner_text().contains("Comment on line 5"));
+        click_in(&container, ".review-composer-cancel");
+        next_tick().await;
+
+        let selection = web_sys::window().unwrap().get_selection().unwrap().unwrap();
+        container.style().set_property("height", "160px").unwrap();
+        let port = diff_scrollport(&container);
+        let viewport = port.get_bounding_client_rect();
+        let code_bottom = element("pre code").get_bounding_client_rect().bottom();
+        port.set_scroll_top(port.scroll_top() + (code_bottom - viewport.bottom()).ceil() as i32);
+        let endpoint = element("pre code").get_bounding_client_rect().bottom();
+        assert!(
+            (endpoint - viewport.bottom()).abs() <= 1.0,
+            "selection ends at the lower edge"
+        );
+        let range = web_sys::Range::new().unwrap();
+        range.select_node_contents(&element("pre code")).unwrap();
+        selection.remove_all_ranges().unwrap();
+        selection.add_range(&range).unwrap();
+        let init = web_sys::MouseEventInit::new();
+        init.set_bubbles(true);
+        element("pre code")
+            .dispatch_event(
+                &web_sys::MouseEvent::new_with_mouse_event_init_dict("mouseup", &init).unwrap(),
+            )
+            .unwrap();
+        next_tick().await;
+        let button = element(".md-selection-comment").get_bounding_client_rect();
+        let header = element(".diff-file-header").get_bounding_client_rect();
+        assert!(button.bottom() <= viewport.bottom() && button.top() >= header.bottom());
+        click_in(&container, ".md-selection-comment");
+        container.style().set_property("height", "600px").unwrap();
+        next_tick().await;
+        assert!(container.inner_text().contains("Comment on lines 4–5"));
+        let textarea = || {
+            element(".review-composer textarea")
+                .dyn_into::<web_sys::HtmlTextAreaElement>()
+                .unwrap()
+        };
+        textarea().set_value("Check this");
+        let input = web_sys::EventInit::new();
+        input.set_bubbles(true);
+        textarea()
+            .dispatch_event(&web_sys::Event::new_with_event_init_dict("input", &input).unwrap())
+            .unwrap();
+        toggle();
+        next_tick().await;
+        assert!(visible(".diff-line"));
+        assert_eq!(textarea().value(), "Check this");
+        click_in(&container, ".review-composer-save");
+        next_tick().await;
+        let ReviewActionPayload::AddComment { location, body } =
+            serde_json::from_str(&captured_frames("review_action")[0]).unwrap()
+        else {
+            panic!("expected review add");
+        };
+        assert_eq!(location.relative_path, path);
+        assert_eq!(location.target, ReviewTarget::UnstagedDiff);
+        assert_eq!(
+            location.anchor,
+            ReviewAnchor::LineRange {
+                side: ReviewDiffSide::New,
+                start_line: 4,
+                end_line: 5
+            }
+        );
+        assert!(body.contains("> let n = 3;\n> update(n);") && body.ends_with("Check this"));
+        let mut comment = review.comments.remove(0);
+        comment.id = protocol::ReviewCommentId("code-note".into());
+        comment.location = location;
+        comment.body = body;
+        crate::dispatch::dispatch_envelope(
+            &state,
+            "h1",
+            protocol::Envelope::from_payload(
+                StreamPath("/review/rev-1".into()),
+                FrameKind::ReviewEvent,
+                0,
+                &ReviewEventPayload::CommentUpsert { comment },
+            )
+            .unwrap(),
+        );
+        next_tick().await;
+        assert!(container.query_selector("textarea").unwrap().is_none());
+        toggle();
+        next_tick().await;
+        assert!(visible("pre code"));
+        assert_eq!(
+            element("blockquote code").text_content().unwrap(),
+            "let n = 3;\nupdate(n);"
+        );
+        assert_eq!(container.inner_text().matches("Check this").count(), 1);
+
+        toggle();
+        next_tick().await;
+        let stages = query_all(&container, "[title='Stage hunk']");
+        assert_eq!(stages.len(), 2);
+        for button in stages {
+            button.dyn_into::<HtmlElement>().unwrap().click();
+        }
+        next_tick().await;
+        let sent = captured_frames("project_stage_hunk");
+        assert_eq!(sent.len(), 2);
+        for (frame, original) in sent.iter().zip(&hunk.hunks) {
+            let stage: ProjectStageHunkPayload = serde_json::from_str(frame).unwrap();
+            assert_eq!(stage.path.relative_path, path);
+            assert_eq!(stage.hunk_id, original.hunk_id);
+        }
+
+        // A mismatched refresh cannot silently hide the off-hunk comment
+        // or place it against a different revision.
+        reply(1, None, DiffContextMode::Hunks, hunk);
+        next_tick().await;
+        let reads = captured_frames("project_read_diff");
+        assert_eq!(reads.len(), 2);
+        let refresh: ProjectReadDiffPayload = serde_json::from_str(&reads[1]).unwrap();
+        full.hunks[0].lines[9].text = "Changed after refresh".into();
+        reply(2, refresh.request_id, refresh.context_mode, full);
+        next_tick().await;
+        assert!(
+            element("[role=alert]")
+                .text_content()
+                .unwrap()
+                .contains("file changed")
+        );
     }
 
     /// A normal diff tab whose project has a Draft review renders that
