@@ -24160,6 +24160,7 @@ mod wasm_tests {
         };
         let proposal = LearningChange {
             id: LearningChangeId("dom-steering".into()),
+            first_proposal_id: None,
             scope: SteeringScope::Host,
             operation: LearningOperation {
                 before: Some(rule("Run relevant checks.")),
@@ -24288,6 +24289,27 @@ mod wasm_tests {
             .click();
         next_tick().await;
         assert!(!diff.open());
+        let old_accept = find_button_by_text(&card, "Accept").unwrap();
+        old_accept.focus().unwrap();
+        assert!(
+            document
+                .active_element()
+                .unwrap()
+                .is_same_node(Some(old_accept.unchecked_ref()))
+        );
+        let replacement = &mut snapshot.changes[0];
+        replacement.first_proposal_id = Some(replacement.id.clone());
+        replacement.id = LearningChangeId("second-steering".into());
+        publish(&snapshot);
+        next_tick().await;
+        assert!(!old_accept.is_connected());
+        old_accept.click();
+        next_tick().await;
+        crate::send::settle_stream(host, &stream).await;
+        assert!(
+            actions().is_empty(),
+            "A stale Accept cannot target its replacement"
+        );
         find_button_by_text(&card, "Edit").unwrap().click();
         next_tick().await;
         assert!(
@@ -24345,6 +24367,26 @@ mod wasm_tests {
             "Retain my draft across views",
             "Cancel does not silently discard a draft"
         );
+        let old_cancel = find_button_by_text(&card, "Cancel").unwrap();
+        old_cancel.focus().unwrap();
+        snapshot.changes[0].id = LearningChangeId("third-steering".into());
+        publish(&snapshot);
+        next_tick().await;
+        assert!(!old_cancel.is_connected());
+        old_cancel.click();
+        next_tick().await;
+        assert!(editor.is_connected());
+        assert_eq!(editor.value(), "Retain my draft across views");
+        assert!(
+            find_button_by_text(&card, "Save")
+                .unwrap()
+                .dyn_into::<web_sys::HtmlButtonElement>()
+                .unwrap()
+                .disabled(),
+            "Even a text-identical replacement needs explicit draft adoption"
+        );
+        find_button_by_text(&card, "Keep my edit").unwrap().click();
+        next_tick().await;
         find_button_by_text(&card, "Save").unwrap().click();
         next_tick().await;
         crate::send::settle_stream(host, &stream).await;
@@ -24720,6 +24762,7 @@ mod wasm_tests {
         ]);
         let pending_in = |id: &str, scope: SteeringScope, at: u64| LearningChange {
             id: LearningChangeId(id.into()),
+            first_proposal_id: None,
             scope,
             created_at_ms: at,
             status: LearningChangeStatus::Pending,

@@ -489,12 +489,68 @@ async fn busy_human_inputs_suggest_apply_automatic_edit_and_conflicting_undo() {
             matches!(event, ChatEvent::TypingStatusChanged(false))
         })
         .await;
+    let revision = |id: &str, text: &str| {
+        MockTurn::text(response(vec![operation(
+            Some(steering("Human-owned instruction must remain intact.")),
+            steering(text),
+            id,
+        )]))
+    };
+    let first = send(
+        &mut fixture,
+        &agent,
+        "first-revision",
+        revision("first-revision", "Explain changes briefly."),
+        4,
+    )
+    .await;
+    let older = &first.changes[0];
+    assert!(matches!(older.status, LearningChangeStatus::Pending));
+    let latest = send(
+        &mut fixture,
+        &agent,
+        "last-revision",
+        revision("last-revision", "Explain changes with one example."),
+        5,
+    )
+    .await;
+    assert_eq!(latest.changes.len(), first.changes.len());
+    let winner = &latest.changes[0];
+    assert_ne!(winner.id, older.id);
+    assert_eq!(winner.editor_id(), older.editor_id());
+    assert!(matches!(winner.status, LearningChangeStatus::Pending));
+    assert!(winner.requires_approval);
+    assert!(winner.operation.after == steering("Explain changes with one example."));
+    assert_eq!(winner.operation.origin_id.0, "last-revision");
+    assert!(latest.changes[1..] == persisted.self_improvement.changes);
+    fixture
+        .client
+        .self_improvement_action(SelfImprovementAction::Apply {
+            id: older.id.clone(),
+        })
+        .await
+        .expect("accept from a stale client");
+    let stale: CommandErrorPayload =
+        next_frame_matching_on(&mut fixture.client, "superseded suggestion", |frame| {
+            frame.kind == FrameKind::CommandError
+        })
+        .await
+        .parse_payload()
+        .expect("stale accept rejected");
+    assert!(
+        matches!(stale.context, Some(CommandErrorContext::SelfImprovementChange { id }) if id == older.id)
+    );
     let before_restart = fixture.connect_with_bootstrap().await.1.self_improvement;
+    assert!(before_restart.changes == latest.changes);
     let journal_path = fixture
         .session_store_path()
         .with_file_name("self-improvement.json");
     let restored = fixture.restart_host_with_runtime_config(|_| {
         let mut journal: serde_json::Value = serde_json::from_slice(&std::fs::read(&journal_path).expect("read legacy journal")).expect("decode legacy journal");
+        let mut superseded = older.clone();
+        superseded.created_at_ms = winner.created_at_ms;
+        journal["changes"].as_array_mut().expect("legacy changes")
+            .insert(0, serde_json::to_value(superseded).expect("legacy duplicate"));
         journal["jobs"][0]["state"]["status"] = serde_json::json!({
             "kind": "failed",
             "reason": "Analyzer context reached its bounded input budget; disable and re-enable to start a new context"
@@ -510,8 +566,8 @@ async fn busy_human_inputs_suggest_apply_automatic_edit_and_conflicting_undo() {
                 && matches!(scope.status, LearningStatus::Ready)),
         "Retired context limits must not leave learning permanently failed after upgrade"
     );
-    assert_eq!(
-        restored.self_improvement.changes, before_restart.changes,
+    assert!(
+        restored.self_improvement.changes == before_restart.changes,
         "Restart must retain the same audit identities and applied revisions, not apply them twice"
     );
     assert_eq!(
@@ -639,11 +695,14 @@ async fn disabled_unsupported_replay_and_restart_do_not_schedule_or_apply() {
     fixture
         .host_for_test()
         .set_learning_script_for_test(MockScript::one(MockTurn::text(fenced)).then(MockTurn::text(
-            response(vec![operation(
-                None,
-                steering("Keep every explicit constraint the human states."),
-                "fenced-input",
-            )]),
+            response(vec![
+                operation(None, steering("Keep stated constraints."), "fenced-input"),
+                operation(
+                    None,
+                    steering("Keep every explicit constraint the human states."),
+                    "fenced-input",
+                ),
+            ]),
         )))
         .expect("install fenced analyzer reply and its correction");
     save(&mut fixture, unsupported, config(LearningMode::Automatic)).await;
@@ -893,13 +952,18 @@ async fn journal_failure_and_replay_preserve_author_once_and_accounting_failure_
     .await;
     analyzer_gate.wait_until_entered().await;
     eprintln!("LEARNING JOURNAL phase=retry_analyzer_held");
+    let accepted = fixture.connect_with_bootstrap().await.1.self_improvement;
+    assert!(accepted.error.is_none());
+    std::fs::create_dir(&transaction).expect("block the completed analyzer write");
     analyzer_gate.release_one();
-    let recovered = state(&mut fixture, |state| {
-        state.usage.len() == 1 && state.error.is_none()
+    let unwritten = state(&mut fixture, |state| {
+        state.usage.len() == 1 && state.error.is_some()
     })
     .await;
+    assert_eq!(host_queue(&unwritten), Some((LearningStatus::Ready, 1)));
+    std::fs::remove_dir(&transaction).expect("allow the next input to resume analysis");
     assert_eq!(
-        recovered.usage[0].input_ids.len(),
+        unwritten.usage[0].input_ids.len(),
         1,
         "Failed persistence must not consume the identity or schedule analysis"
     );
@@ -956,6 +1020,8 @@ async fn journal_failure_and_replay_preserve_author_once_and_accounting_failure_
     )
     .await;
     let proposed = state(&mut fixture, |state| state.changes.len() == 1).await;
+    assert!(proposed.error.is_none());
+    assert_eq!(proposed.usage[0].input_ids.len(), 2);
     eprintln!("LEARNING JOURNAL phase=projection_proposal_observed");
     let gate = fixture
         .host_for_test()
@@ -1293,14 +1359,14 @@ async fn project_scope_reconfiguration_undo_and_human_ownership_are_enforced() {
             ..outside.clone()
         },
     };
-    fixture
-        .host_for_test()
-        .set_learning_script_for_test(MockScript::one(MockTurn::text(response(vec![operation(
-            None,
-            generated.clone(),
-            "project-durable",
-        )]))))
-        .expect("install fresh analyzer batch");
+    for input in ["project-durable", "project-repeat"] {
+        fixture
+            .host_for_test()
+            .set_learning_script_for_test(MockScript::one(MockTurn::text(response(vec![
+                operation(None, generated.clone(), input),
+            ]))))
+            .expect("analyze the same rule before and after restore");
+    }
     fixture
         .host_for_test()
         .set_learning_script_for_test(MockScript::one(MockTurn::text(response(vec![operation(
@@ -1503,6 +1569,28 @@ async fn project_scope_reconfiguration_undo_and_human_ownership_are_enforced() {
             .expected_revision,
         first_restore_revision + 2
     );
+    human(
+        &mut fixture,
+        &author,
+        "project-repeat",
+        HumanInputAction::Send,
+        "Keep project changes focused.",
+    )
+    .await;
+    let repeated = state(&mut fixture, |state| {
+        state.usage.len() == 3
+            && state.scopes.iter().any(|job| {
+                job.scope == scope && job.queued == 0 && matches!(job.status, LearningStatus::Ready)
+            })
+    })
+    .await;
+    assert_eq!(repeated.changes.len(), 1);
+    assert_ne!(repeated.changes[0].id, change.id);
+    assert_eq!(repeated.changes[0].editor_id(), &change.id);
+    let change = &repeated.changes[0];
+    assert!(matches!(change.status, LearningChangeStatus::Pending));
+    assert!(change.requires_approval && change.operation.after == generated);
+    assert!(fixture.connect_with_bootstrap().await.1.steering == fixture.bootstrap.steering);
     fixture
         .client
         .self_improvement_action(SelfImprovementAction::Dismiss {
@@ -1836,7 +1924,7 @@ async fn project_scope_reconfiguration_undo_and_human_ownership_are_enforced() {
     // Exhausted corrections requeue the input for the next human message
     // instead of latching the scope as failed.
     let requeued = state(&mut fixture, |state| {
-        state.usage.len() == 4
+        state.usage.len() == 5
             && state.scopes.iter().any(|job| {
                 job.scope == scope && job.queued == 1 && matches!(job.status, LearningStatus::Ready)
             })

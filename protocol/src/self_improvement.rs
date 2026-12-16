@@ -149,6 +149,9 @@ pub enum LearningChangeStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LearningChange {
     pub id: LearningChangeId,
+    /// Replacements share the first proposal's editor, never its action ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_proposal_id: Option<LearningChangeId>,
     pub scope: SteeringScope,
     pub operation: LearningOperation,
     pub origin_agent_id: AgentId,
@@ -160,6 +163,25 @@ pub struct LearningChange {
     pub applied_revision: Option<u64>,
     #[serde(default)]
     pub last_edit_id: Option<LearningEditId>,
+}
+impl LearningChange {
+    pub fn editor_id(&self) -> &LearningChangeId {
+        match &self.first_proposal_id {
+            Some(first) => first,
+            None => &self.id,
+        }
+    }
+
+    pub fn in_history(&self) -> bool {
+        match self.status {
+            LearningChangeStatus::Pending | LearningChangeStatus::Applying => false,
+            LearningChangeStatus::Conflict { .. } => self.applied_revision.is_some(),
+            LearningChangeStatus::Applied
+            | LearningChangeStatus::Undoing
+            | LearningChangeStatus::Dismissed
+            | LearningChangeStatus::Undone => true,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

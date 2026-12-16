@@ -1,7 +1,12 @@
 use crate::store::{settings::HostSettingsStore, steering::SteeringStore};
 use protocol::*;
 use settings_model::HostSettings;
-use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    io::Write,
+    path::PathBuf,
+    sync::Arc,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -10,7 +15,7 @@ pub(crate) struct ConfigHandle {
     tx: mpsc::UnboundedSender<Command>,
     pub state: watch::Receiver<SelfImprovementState>,
     stop: CancellationToken,
-    seen: watch::Receiver<Arc<std::collections::HashSet<HumanInputId>>>,
+    seen: watch::Receiver<Arc<HashSet<HumanInputId>>>,
 }
 
 enum Command {
@@ -91,7 +96,7 @@ struct ConfigActor {
     mock_scripts: std::collections::VecDeque<crate::backend::mock::MockScript>,
     projects: Arc<crate::host::ProjectCatalogHandle>,
     error: Option<String>,
-    seen: watch::Sender<Arc<std::collections::HashSet<HumanInputId>>>,
+    seen: watch::Sender<Arc<HashSet<HumanInputId>>>,
     settings_in_flight: bool,
     deferred: std::collections::VecDeque<Command>,
 }
@@ -585,7 +590,7 @@ impl ConfigActor {
                     },
                     pending: Vec::new(),
                     active: None,
-                    attempts: std::collections::HashMap::new(),
+                    attempts: HashMap::new(),
                     awaiting_input: false,
                 });
             }
@@ -1006,7 +1011,8 @@ impl ConfigActor {
         // Persist measured usage even if output validation fails. Only the
         // configured analyzer may correct its own reply; no other model
         // substitutes.
-        self.save()?;
+        self.save()
+            .map_err(|error| self.requeue_write_failure(index, error))?;
         let raw = match result {
             Ok(raw) => raw,
             Err(reason) => return self.fail_job(index, &reason),
@@ -1027,26 +1033,32 @@ impl ConfigActor {
                 return self.fail_job(index, &reason);
             }
         };
-        let ids = changes
+        let proposed = changes
             .iter()
             .map(|change| change.id.clone())
             .collect::<Vec<_>>();
-        self.journal.changes.extend(changes);
-        self.journal.jobs[index].active = None;
-        for input in &batch.inputs {
-            self.journal.jobs[index].attempts.remove(&input.id);
+        let mut next = self.journal.clone();
+        if !changes.is_empty() {
+            next.changes.extend(changes);
+            retain_latest_pending(&mut next.changes);
         }
-        self.journal.jobs[index].state.status = LearningStatus::Ready;
-        self.save()?;
+        let job = &mut next.jobs[index];
+        job.active = None;
+        for input in &batch.inputs {
+            job.attempts.remove(&input.id);
+        }
+        job.state.status = LearningStatus::Ready;
+        self.save_journal(&next)
+            .map_err(|error| self.requeue_write_failure(index, error))?;
+        self.journal = next;
         if batch.config.mode == LearningMode::Automatic && self.config(&scope)? == batch.config {
-            for id in ids {
-                let change = self
+            for id in proposed {
+                if self
                     .journal
                     .changes
                     .iter()
-                    .find(|change| change.id == id)
-                    .ok_or("Proposal missing")?;
-                if !change.requires_approval {
+                    .any(|change| change.id == id && !change.requires_approval)
+                {
                     self.apply(&id)?;
                 }
             }
@@ -1088,10 +1100,7 @@ impl ConfigActor {
                 change.scope == *scope
                     && change.operation.before == operation.before
                     && change.operation.after == operation.after
-                    && matches!(
-                        change.status,
-                        LearningChangeStatus::Pending | LearningChangeStatus::Applied
-                    )
+                    && matches!(change.status, LearningChangeStatus::Applied)
             }) {
                 continue;
             }
@@ -1119,6 +1128,7 @@ impl ConfigActor {
             let requires_approval = operation.before.is_some() && !managed;
             changes.push(LearningChange {
                 id: LearningChangeId(uuid::Uuid::new_v4().to_string()),
+                first_proposal_id: None,
                 scope: scope.clone(),
                 operation,
                 origin_agent_id: origin.agent_id.clone(),
@@ -1215,6 +1225,12 @@ impl ConfigActor {
         requeue(job, reason);
         job.awaiting_input = true;
         self.save()
+    }
+    fn requeue_write_failure(&mut self, index: usize, error: String) -> String {
+        match self.fail_job(index, &error) {
+            Ok(()) => error,
+            Err(reason) => format!("{error}; cannot persist requeued analysis: {reason}"),
+        }
     }
     fn current(&self, rule: &LearningRule) -> Result<Option<LearningRule>, String> {
         match rule {
@@ -1468,7 +1484,9 @@ impl ConfigActor {
                 change.last_edit_id = None;
                 change.requires_approval = true;
                 let mut next = self.journal.clone();
-                next.changes[index] = change;
+                next.changes.remove(index);
+                next.changes.push(change);
+                retain_latest_pending(&mut next.changes);
                 self.save_journal(&next)?;
                 self.journal = next;
                 Ok(())
@@ -1527,7 +1545,32 @@ impl ConfigActor {
                 _ => {}
             }
         }
+        retain_latest_pending(&mut self.journal.changes);
         self.save()
+    }
+}
+
+// Journal order breaks timestamp ties, including operations in one reply.
+// Carry the editor and approval requirement forward, not the action ID.
+fn retain_latest_pending(changes: &mut Vec<LearningChange>) {
+    let mut latest = HashMap::<_, &mut LearningChange>::new();
+    let mut superseded = HashSet::new();
+    for item in changes.iter_mut().rev().filter(|item| !item.in_history()) {
+        let key = (item.scope.clone(), rule_key(&item.operation.after));
+        match latest.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(item);
+            }
+            Entry::Occupied(mut slot) => {
+                let winner = slot.get_mut();
+                winner.first_proposal_id = Some(item.editor_id().clone());
+                winner.requires_approval |= item.requires_approval;
+                superseded.insert(item.id.clone());
+            }
+        }
+    }
+    if !superseded.is_empty() {
+        changes.retain(|item| !superseded.contains(&item.id));
     }
 }
 

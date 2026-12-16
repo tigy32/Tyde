@@ -304,6 +304,13 @@ the proposal's recorded baseline, not a fresh canonical lookup. Existing-rule
 links open the owning host's Steering/Review settings. The sidebar gear carries
 its selected host and scope to Settings without navigating the active chat.
 
+Each scope has at most one pending suggestion per rule kind and ID. The last
+validated proposal wins, including within one reply, and Restore counts as a
+new write. The server compacts older journals on startup without changing
+History. Replacements keep any approval requirement and the first proposal's
+editor identity (`first_proposal_id`), not its action ID. An old Accept cannot
+apply the replacement, and saving a draft requires adopting its new baseline.
+
 Proposal rows keep one keyed lifetime across tab, scope, chat and host navigation
 so unsaved form drafts survive. Cancel closes an editor without deleting its
 draft. Edit carries the whole expected operation as an actor-checked CAS; a

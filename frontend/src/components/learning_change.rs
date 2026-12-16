@@ -13,10 +13,13 @@ fn send_learning_action(
     state: &AppState,
     host: &str,
     action: SelfImprovementAction,
-    error: RwSignal<Option<String>>,
+    error: RwSignal<Option<(LearningChangeId, String)>>,
 ) {
     let Some(stream) = state.host_stream_untracked(host) else {
-        error.set(Some("Self-improvement host is disconnected".into()));
+        error.set(Some((
+            action.id().clone(),
+            "Self-improvement host is disconnected".into(),
+        )));
         return;
     };
     crate::notices::clear_self_improvement_change(host, action.id());
@@ -30,7 +33,10 @@ fn send_learning_action(
         )
         .await
         {
-            error.set(Some(format!("Cannot send suggestion action: {send_error}")));
+            error.set(Some((
+                action.id().clone(),
+                format!("Cannot send suggestion action: {send_error}"),
+            )));
         }
     });
 }
@@ -57,7 +63,7 @@ fn status_label(change: &LearningChange) -> Option<String> {
 }
 
 #[component]
-pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoView {
+pub fn LearningChangeCard(host_id: String, editor_id: LearningChangeId) -> impl IntoView {
     let state = expect_context::<AppState>();
     let store = StoredValue::new(state.clone());
     let host = StoredValue::new(host_id);
@@ -67,7 +73,7 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
                 .get(&host.get_value())?
                 .changes
                 .iter()
-                .find(|change| change.id == id)
+                .find(|change| change.editor_id() == &editor_id)
                 .cloned()
         })
     });
@@ -97,15 +103,15 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
         })
     };
     let editing = RwSignal::new(false);
-    let initialized = RwSignal::new(false);
-    let base = RwSignal::new(None::<LearningOperation>);
-    let action_error = RwSignal::new(None::<String>);
+    let base = RwSignal::new(None::<(LearningChangeId, LearningOperation)>);
+    let action_error = RwSignal::new(None::<(LearningChangeId, String)>);
     let draft_title = RwSignal::new(String::new());
     let draft_text = RwSignal::new(String::new());
-    let submitted = RwSignal::new(None::<(LearningEditId, LearningRule)>);
+    let submitted = RwSignal::new(None::<(LearningChangeId, LearningEditId, LearningRule)>);
     let copied = RwSignal::new(false);
     Effect::new(move |_| {
-        if let (Some((edit_id, expected)), Some(change)) = (submitted.get(), current.get())
+        if let (Some((id, edit_id, expected)), Some(change)) = (submitted.get(), current.get())
+            && change.id == id
             && change.last_edit_id.as_ref() == Some(&edit_id)
             && change.operation.after == expected
         {
@@ -113,21 +119,22 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
             let draft_is_submitted =
                 draft_title.get_untracked() == title && draft_text.get_untracked() == text;
             submitted.set(None);
-            base.set(Some(change.operation));
             if draft_is_submitted {
                 editing.set(false);
-                initialized.set(false);
+                base.set(None);
+            } else {
+                base.set(Some((change.id, change.operation)));
             }
         }
     });
     let outdated = move || {
-        initialized.get()
-            && current
-                .get()
-                .is_some_and(|change| base.get().is_some_and(|base| base != change.operation))
+        current.get().is_some_and(|change| {
+            base.get()
+                .is_some_and(|(id, base)| id != change.id || base != change.operation)
+        })
     };
     let dirty = move || {
-        base.get().is_some_and(|base| {
+        base.get().is_some_and(|(_, base)| {
             let (_, title, text) = rule_parts(&base.after);
             draft_title.get() != title || draft_text.get() != text
         })
@@ -142,55 +149,46 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
         action_error.set(None);
         send_learning_action(&store.get_value(), &host.get_value(), action, action_error);
     };
-    let apply = move |_| {
-        if let Some(change) = current.get_untracked() {
-            action(SelfImprovementAction::Apply { id: change.id });
-        }
-    };
-    let dismiss = move |_| {
-        if let Some(change) = current.get_untracked() {
-            action(SelfImprovementAction::Dismiss { id: change.id });
-        }
-    };
-    let undo = move |_| {
-        if let Some(change) = current.get_untracked() {
-            action(SelfImprovementAction::Undo { id: change.id });
-        }
-    };
-    let restore = move |_| {
-        if let Some(change) = current.get_untracked() {
-            action(SelfImprovementAction::Restore { id: change.id });
-        }
-    };
-    let edit = move |_| {
+    // Keep the editor mounted, but never rebind a focused button to a new proposal.
+    let action_id = move || current.with(|item| item.as_ref().map(|change| change.id.clone()));
+    let edit = move |id| {
         if let Some(change) = current.get_untracked()
+            && change.id == id
             && pending()
         {
-            if !initialized.get_untracked() {
+            if base.with_untracked(Option::is_none) {
                 let (_, title, text) = rule_parts(&change.operation.after);
                 draft_title.set(title.to_owned());
                 draft_text.set(text.to_owned());
-                base.set(Some(change.operation.clone()));
-                initialized.set(true);
+                base.set(Some((change.id, change.operation)));
             }
             editing.set(true);
         }
     };
+    let controls = move |id: LearningChangeId| {
+        let id = StoredValue::new(id);
+        let apply = move |_| action(SelfImprovementAction::Apply { id: id.get_value() });
+        let dismiss = move |_| action(SelfImprovementAction::Dismiss { id: id.get_value() });
+        let undo = move |_| action(SelfImprovementAction::Undo { id: id.get_value() });
+        let restore = move |_| action(SelfImprovementAction::Restore { id: id.get_value() });
+        view! {
+            <div class="learning-change-actions">
+                <Show when=pending>
+                    <button class="settings-btn settings-btn-primary" on:click=apply>"Accept"</button>
+                    <button class="settings-btn" on:click=move |_| edit(id.get_value())>"Edit"</button>
+                </Show>
+                <Show when=dismissible><button class=move || if pending() { "learning-dismiss" } else { "settings-btn" } on:click=dismiss>"Dismiss"</button></Show>
+                <Show when=restorable><button class="settings-btn" on:click=restore>"Restore"</button></Show>
+                <Show when=applied><button class="settings-btn" on:click=undo>"Undo"</button></Show>
+            </div>
+        }
+    };
     let save = move |_| {
-        if !dirty() {
-            action_error.set(Some("No changes to save".into()));
-            return;
-        }
-        if outdated() {
-            action_error.set(Some(
-                "Suggestion changed on the host. Your draft is retained.".into(),
-            ));
-            return;
-        }
-        if let (Some(change), Some(expected)) = (current.get_untracked(), base.get_untracked()) {
-            if !pending() {
-                return;
-            }
+        if let Some((id, expected)) = base.get_untracked()
+            && pending()
+            && !outdated()
+            && dirty()
+        {
             let mut after = expected.after.clone();
             match &mut after {
                 LearningRule::Steering { steering } => {
@@ -212,20 +210,25 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
                         .map_err(|_| "Cannot create edit identity")
                 });
             if let Err(error) = identity {
-                action_error.set(Some(error.into()));
+                action_error.set(Some((id, error.into())));
                 return;
             }
             let request_id =
                 LearningEditId(bytes.iter().map(|byte| format!("{byte:02x}")).collect());
-            submitted.set(Some((request_id.clone(), after.clone())));
+            submitted.set(Some((id.clone(), request_id.clone(), after.clone())));
             action(SelfImprovementAction::Edit {
-                id: change.id,
+                id,
                 request_id,
                 reason: expected.reason.clone(),
                 expected: Box::new(expected),
                 after,
             });
         }
+    };
+    let close_editor = move || {
+        submitted.set(None);
+        editing.set(false);
+        copied.set(false);
     };
     let open_rule = move |_| {
         if let Some(change) = current.get_untracked() {
@@ -259,12 +262,14 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
             <crate::notices::InlineNotices scopes=Signal::derive(move || {
                 let Some(change) = current.get() else { return Vec::new(); };
                 let mut scopes = vec![crate::notices::NoticeScope::SelfImprovementChange(host.get_value(), change.id.clone())];
-                if let Some((edit_id, _)) = submitted.get() {
+                if let Some((id, edit_id, _)) = submitted.get() && id == change.id {
                     scopes.push(crate::notices::NoticeScope::SelfImprovementEdit(host.get_value(), change.id, edit_id));
                 }
                 scopes
             }) />
-            {move || action_error.get().map(|error| view! { <p class="learning-error" role="alert">{error}</p> })}
+            {move || action_error.get()
+                .filter(|(id, _)| current.get().is_some_and(|change| change.id == *id))
+                .map(|(_, error)| view! { <p class="learning-error" role="alert">{error}</p> })}
             <Show when=move || editing.get() && outdated()>
                 <p class="learning-error" role="alert">"Suggestion changed on the host. Your draft is retained."</p>
                 <details class="learning-change-diff" open>
@@ -274,13 +279,17 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
                         format!("{title}\n\n{text}")
                     })}</pre>
                 </details>
-                <Show when=pending><button class="settings-btn" on:click=move |_| {
-                    if let Some(change) = current.get_untracked() && pending() {
-                        base.set(Some(change.operation)); submitted.set(None);
-                        crate::notices::clear_self_improvement_change(&host.get_value(), &change.id);
-                        action_error.set(None);
-                    }
-                }>"Keep my edit"</button></Show>
+                <Show when=pending>
+                    <For each=action_id key=|id| id.clone() let:id>
+                        <button class="settings-btn" on:click=move |_| {
+                            if let Some(change) = current.get_untracked() && change.id == id && pending() {
+                                base.set(Some((change.id.clone(), change.operation))); submitted.set(None);
+                                crate::notices::clear_self_improvement_change(&host.get_value(), &change.id);
+                                action_error.set(None);
+                            }
+                        }>"Keep my edit"</button>
+                    </For>
+                </Show>
             </Show>
             <Show when=move || editing.get() fallback=move || view! {
                 <details class="learning-change-diff" open>
@@ -314,6 +323,9 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
                         <Show when=pending>
                             <button class="settings-btn settings-btn-primary" disabled=move || outdated() || !dirty() on:click=save>"Save"</button>
                         </Show>
+                        <Show when=move || pending() && !outdated()>
+                            <button class="settings-btn" on:click=move |_| close_editor()>"Cancel"</button>
+                        </Show>
                         <Show when=move || !pending() || outdated()>
                             <button class="settings-btn" on:click=move |_| {
                                 let text = format!("{}\n\n{}", draft_title.get_untracked(), draft_text.get_untracked());
@@ -324,11 +336,11 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
                                     }
                                 });
                             }>{move || if copied.get() { "Copied" } else { "Copy draft" }}</button>
+                            <button class="settings-btn" on:click=move |_| {
+                                close_editor();
+                                base.set(None);
+                            }>"Discard draft"</button>
                         </Show>
-                        <button class="settings-btn" on:click=move |_| {
-                            submitted.set(None); editing.set(false); copied.set(false);
-                            if !pending() || outdated() { initialized.set(false); }
-                        }>{move || if pending() && !outdated() { "Cancel" } else { "Discard draft" }}</button>
                     </div>
                 </div>
             </Show>
@@ -337,38 +349,10 @@ pub fn LearningChangeCard(host_id: String, id: LearningChangeId) -> impl IntoVie
                 <div class="learning-change-reason" inner_html=move || current.get().map(|change| crate::markdown::render_markdown_without_images(&change.operation.reason)).unwrap_or_default() />
             </details>
             <Show when=move || !editing.get() && (pending() || applied() || restorable() || dismissible())>
-                <div class="learning-change-actions">
-                    <Show when=pending>
-                        <button class="settings-btn settings-btn-primary" on:click=apply>"Accept"</button>
-                        <button class="settings-btn" on:click=edit>"Edit"</button>
-                    </Show>
-                    <Show when=dismissible><button class=move || if pending() { "learning-dismiss" } else { "settings-btn" } on:click=dismiss>"Dismiss"</button></Show>
-                    <Show when=restorable><button class="settings-btn" on:click=restore>"Restore"</button></Show>
-                    <Show when=applied><button class="settings-btn" on:click=undo>"Undo"</button></Show>
-                </div>
+                <For each=action_id key=|id| id.clone() children=controls />
             </Show>
         </article>
     }
-}
-
-fn awaiting_review(change: &LearningChange) -> bool {
-    matches!(
-        change.status,
-        LearningChangeStatus::Pending
-            | LearningChangeStatus::Applying
-            | LearningChangeStatus::Conflict { .. }
-    ) && change.applied_revision.is_none()
-}
-
-fn in_history(change: &LearningChange) -> bool {
-    matches!(
-        change.status,
-        LearningChangeStatus::Applied
-            | LearningChangeStatus::Undoing
-            | LearningChangeStatus::Undone
-            | LearningChangeStatus::Dismissed
-    ) || (matches!(change.status, LearningChangeStatus::Conflict { .. })
-        && change.applied_revision.is_some())
 }
 
 fn scope_failure(
@@ -407,7 +391,7 @@ fn pending_count(state: &AppState) -> usize {
             .iter()
             .filter_map(|(_, snapshot)| *snapshot)
             .flat_map(|snapshot| snapshot.changes.iter())
-            .filter(|change| awaiting_review(change))
+            .filter(|change| !change.in_history())
             .count()
     })
 }
@@ -439,7 +423,13 @@ fn SuggestionGroup(host: String, scope: SteeringScope, history: RwSignal<bool>) 
                     .changes
                     .into_iter()
                     .filter(|change| change.scope == scope.get_value())
-                    .map(|change| (change.id.clone(), change.created_at_ms, in_history(&change)))
+                    .map(|change| {
+                        (
+                            change.editor_id().clone(),
+                            change.created_at_ms,
+                            change.in_history(),
+                        )
+                    })
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -523,7 +513,7 @@ fn SuggestionGroup(host: String, scope: SteeringScope, history: RwSignal<bool>) 
                 <For each=move || changes.get() key=|(id, _, _)| id.clone() children=move |(id, _, _)| {
                     let row_id = StoredValue::new(id.clone());
                     let row_visible = move || changes.get().iter().any(|(id, _, history_row)| *id == row_id.get_value() && *history_row == history.get());
-                    view! { <div style=move || if row_visible() { "" } else { "display:none" }><LearningChangeCard host_id=host.get_value() id /></div> }
+                    view! { <div style=move || if row_visible() { "" } else { "display:none" }><LearningChangeCard host_id=host.get_value() editor_id=id /></div> }
                 } />
             </div>
         </details>
@@ -623,7 +613,7 @@ pub fn SelfImprovementSidebar() -> impl IntoView {
                     || snapshot
                         .changes
                         .iter()
-                        .any(|change| in_history(change) == history.get())
+                        .any(|change| change.in_history() == history.get())
             })
         })
     };
