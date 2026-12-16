@@ -478,6 +478,7 @@ pub fn ChatView() -> impl IntoView {
 
     let s_pending = state.clone();
     let content_owner = state.active_agent;
+    let stream_paint = Trigger::new();
     let scroll_ref = NodeRef::<leptos::html::Div>::new();
     let user_scrolled_up = RwSignal::new(false);
     let auto_scroll_pending = Rc::new(Cell::new(false));
@@ -508,7 +509,7 @@ pub fn ChatView() -> impl IntoView {
 
         if let Some(key) = active_agent.as_ref() {
             ensure_conversation_loaded(&state_for_auto, key);
-            track_active_chat_content(&state_for_auto, key);
+            track_active_chat_content(&state_for_auto, key, stream_paint);
         }
 
         if crate::native::is_native()
@@ -802,7 +803,7 @@ pub fn ChatView() -> impl IntoView {
                 node_ref=scroll_ref
                 on:scroll=on_scroll
             >
-                <ConversationContent owner=Signal::derive(move || content_owner.get()) />
+                <ConversationContent owner=Signal::derive(move || content_owner.get()) stream_paint=stream_paint />
             </div>
             </div>
             // Submissions addressed to *this* agent that the transport could not
@@ -966,7 +967,49 @@ fn ensure_conversation_loaded(state_for_auto: &AppState, key: &AgentRef) {
 }
 
 #[component]
-fn ConversationContent(owner: Signal<Option<ActiveAgentRef>>) -> impl IntoView {
+fn StreamingMarkdown(text: ArcRwSignal<String>, paint: Trigger) -> impl IntoView {
+    // Render the initial body immediately. Coalesce later deltas and autoscroll
+    // on the same frame without copying the accumulated response per delta.
+    let pending = StoredValue::new(None::<AnimationFrameRequestHandle>);
+    let errors = expect_context::<AppState>().mobile_shell_error;
+    let source = text.clone();
+    let subscription = RenderEffect::new(move |previous: Option<()>| {
+        source.track();
+        if previous.is_none() || pending.get_value().is_some() {
+            return;
+        }
+        match request_animation_frame_with_handle(move || {
+            pending.set_value(None);
+            paint.notify();
+        }) {
+            Ok(handle) => pending.set_value(Some(handle)),
+            Err(error) => {
+                log::error!("Could not schedule streaming Markdown: {error:?}");
+                errors.set(Some(crate::state::MobileShellError {
+                    code: protocol::MobileAccessErrorCode::Internal,
+                    message: "Could not update the streaming reply".into(),
+                }));
+            }
+        }
+    });
+    on_cleanup(move || {
+        drop(subscription);
+        if let Some(handle) = pending.get_value() {
+            handle.cancel();
+        }
+    });
+    let content = move || {
+        paint.track();
+        text.with_untracked(|body| crate::markdown::render_markdown(body))
+    };
+    view! { <div class="message-content" inner_html=content></div> }
+}
+
+#[component]
+fn ConversationContent(
+    owner: Signal<Option<ActiveAgentRef>>,
+    #[prop(optional)] stream_paint: Trigger,
+) -> impl IntoView {
     let state = expect_context::<AppState>();
     let s_body = state.clone();
     let s_compaction = state.clone();
@@ -1321,7 +1364,7 @@ fn ConversationContent(owner: Signal<Option<ActiveAgentRef>>) -> impl IntoView {
                                                 </Show>
                                             }
                                         }
-                                        <div class="message-content" inner_html=move || crate::markdown::render_markdown(&text.get())></div>
+                                        <StreamingMarkdown text=text paint=stream_paint />
                                         {move || {
                                             let tools = tool_requests.get();
                                             if tools.is_empty() {
@@ -1431,7 +1474,7 @@ fn NativeParentConversation() -> impl IntoView {
     }
 }
 
-fn track_active_chat_content(state: &AppState, key: &AgentRef) {
+fn track_active_chat_content(state: &AppState, key: &AgentRef, stream_paint: Trigger) {
     state.chat_messages.with(|m| {
         let _ = m.get(key).map_or(0, Vec::len);
     });
@@ -1448,7 +1491,7 @@ fn track_active_chat_content(state: &AppState, key: &AgentRef) {
         let _ = m.get(key).map_or(0, Vec::len);
     });
     if let Some(streaming) = state.streaming_text.with(|m| m.get(key).cloned()) {
-        streaming.text.with(|_| ());
+        stream_paint.track();
         streaming.reasoning.with(|_| ());
         streaming.tool_requests.with(|requests| {
             let _ = requests.len();
@@ -2889,9 +2932,11 @@ mod wasm_tests {
     }
 
     #[wasm_bindgen_test]
-    async fn typed_live_reasoning_is_visible_in_the_active_stream() {
+    async fn active_stream_shows_reasoning_and_highlights_code_like_completed_replies() {
+        const CODE: &str = "fn draw() {\n    let tag = \"<img src=x> & λ\";\n}\n";
         crate::components::test_styles::ensure_styles_loaded();
         let container = make_container();
+        container.set_class_name("mobile-app");
         container.style().set_property("width", "390px").unwrap();
         let (state, _mount) = mount_active_chat(container.clone());
         let agent_ref = state
@@ -2914,19 +2959,22 @@ mod wasm_tests {
                         MessageSender::Assistant {
                             agent: "codex".into(),
                         },
-                        "Completed reply",
+                        &format!(
+                            "```rust ignore\n{CODE}```\n\n```unknown-language\n{CODE}```\n\n```\n{CODE}```"
+                        ),
                     ),
                 ],
             );
         });
         let reasoning = ArcRwSignal::new(String::new());
+        let text = ArcRwSignal::new(String::new());
         state.streaming_text.update(|streams| {
             streams.insert(
                 agent_ref,
                 StreamingState {
                     agent_name: "codex".to_owned(),
                     model: Some("gpt-test".to_owned()),
-                    text: ArcRwSignal::new(String::new()),
+                    text: text.clone(),
                     reasoning: reasoning.clone(),
                     tool_requests: ArcRwSignal::new(Vec::new()),
                 },
@@ -3043,6 +3091,42 @@ mod wasm_tests {
             Some("inspect the eventual assistant item"),
             "the same preview updates without rebinding"
         );
+
+        // In-flight replies have no closing fence yet.
+        text.set("```rs\n".to_owned());
+        leptos::task::tick().await;
+        text.update(|body| body.push_str(CODE));
+        let paint = js_sys::Promise::new(&mut |resolve, _| {
+            window.request_animation_frame(&resolve).unwrap();
+        });
+        wasm_bindgen_futures::JsFuture::from(paint).await.unwrap();
+        assert!(container.query_selector("pre img").unwrap().is_none());
+        let colors = |row: &web_sys::Element, index| {
+            let pre = row
+                .query_selector_all("pre")
+                .unwrap()
+                .get(index)
+                .expect("code block")
+                .unchecked_into::<web_sys::Element>();
+            assert_eq!(pre.text_content().as_deref(), Some(CODE));
+            let tokens = pre.query_selector_all("code, code *").unwrap();
+            let mut colors = std::collections::HashSet::new();
+            for i in 0..tokens.length() {
+                let token = tokens.get(i).unwrap().unchecked_into::<web_sys::Element>();
+                colors.insert(property(&token, "color"));
+                assert!(rendered_text_contrast(&token, &pre) >= 4.5);
+            }
+            colors
+        };
+        for theme in ["dark", "light"] {
+            container.set_attribute("data-theme", theme).unwrap();
+            let rust = colors(&completed, 0);
+            assert!(rust.len() >= 3, "distinct syntax colors in {theme} mode");
+            assert_eq!(colors(&streaming, 0), rust);
+            let plain = colors(&completed, 2);
+            assert_eq!(plain.len(), 1);
+            assert_eq!(colors(&completed, 1), plain);
+        }
         container.remove();
     }
 

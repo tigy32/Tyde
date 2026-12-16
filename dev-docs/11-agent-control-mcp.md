@@ -631,9 +631,9 @@ one of them rather than rolling its own:
 - link/image URLs are scheme-filtered to `http` / `https` / `mailto` / relative
   (so `javascript:` and `data:` cannot survive).
 
-`frontend/src/markdown.rs` and `mobile-frontend/src/markdown.rs` share that contract.
-They deliberately differ in *presentation* only — desktop adds syntect highlighting and
-code-copy chrome; mobile keeps plain fences. Safety is shared; styling is not.
+`frontend/src/markdown.rs` and `mobile-frontend/src/markdown.rs` share that contract
+and use syntect's bundled grammars for language-tagged fences. Desktop adds a
+language label and copy button; mobile colors tokens with its light or dark theme.
 
 ### The await card has exactly one agent roster
 

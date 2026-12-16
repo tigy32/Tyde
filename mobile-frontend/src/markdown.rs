@@ -17,11 +17,22 @@
 //! are talking to: agents routinely relay text they did not write — a fetched
 //! page, a file's contents, another agent's output, a pasted brief.
 //!
-//! The renderer deliberately does *not* mirror desktop's syntect highlighting or
-//! copy-button chrome; mobile keeps plain `<pre><code>` fences. The safety
-//! contract is shared; the presentation is not.
+//! For language-tagged fences, syntect escapes the code and emits token classes
+//! from its bundled grammars. The palette follows the mobile theme in CSS.
 
-use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
+use std::sync::LazyLock;
+
+use pulldown_cmark::{
+    CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd, TextMergeStream, html,
+};
+use syntect::html::{ClassStyle, ClassedHTMLGenerator};
+use syntect::parsing::{SyntaxReference, SyntaxSet};
+
+static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+
+// Bound synchronous work on the phone, including one-line minified files.
+const MAX_HIGHLIGHT_BYTES: usize = 64 * 1024;
+const MAX_HIGHLIGHT_LINES: usize = 5_000;
 
 pub fn render_markdown(input: &str) -> String {
     render_markdown_internal(input, None)
@@ -39,7 +50,10 @@ fn render_markdown_internal(
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
 
-    let parser = Parser::new_ext(input, options);
+    // A fence can span multiple text events (e.g. inside a list). Parse them
+    // together so multiline strings and comments keep their syntax state.
+    let parser = TextMergeStream::new(Parser::new_ext(input, options));
+    let mut code_syntax = None;
 
     // Stacks tracking whether the enclosing link / image was suppressed (unsafe
     // URL), so the matching `End` is dropped too. CommonMark allows an image
@@ -48,6 +62,21 @@ fn render_markdown_internal(
     let mut image_rendering: Vec<Result<(), Option<String>>> = Vec::new();
 
     let events = parser.filter_map(|event| match event {
+        Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(ref info))) => {
+            code_syntax = info
+                .split_whitespace()
+                .next()
+                .and_then(|token| SYNTAXES.find_syntax_by_token(token));
+            Some(event)
+        }
+        Event::End(TagEnd::CodeBlock) => {
+            code_syntax = None;
+            Some(event)
+        }
+        Event::Text(text) => Some(match code_syntax {
+            Some(syntax) => highlight_code(syntax, text),
+            None => Event::Text(text),
+        }),
         Event::Start(Tag::Link {
             link_type,
             dest_url,
@@ -119,6 +148,24 @@ fn render_markdown_internal(
     let mut html_output = String::with_capacity(input.len() * 2);
     html::push_html(&mut html_output, events);
     html_output
+}
+
+fn highlight_code<'a>(syntax: &SyntaxReference, text: CowStr<'a>) -> Event<'a> {
+    if text.len() > MAX_HIGHLIGHT_BYTES || text.lines().count() > MAX_HIGHLIGHT_LINES {
+        return Event::Text(text);
+    }
+
+    let mut generator = ClassedHTMLGenerator::new_with_class_style(
+        syntax,
+        &SYNTAXES,
+        ClassStyle::SpacedPrefixed { prefix: "syn-" },
+    );
+    for line in text.split_inclusive('\n') {
+        if let Err(error) = generator.parse_html_for_line_which_includes_newline(line) {
+            return Event::Text(format!("Syntax highlighting failed: {error}\n{text}").into());
+        }
+    }
+    Event::Html(generator.finalize().into())
 }
 
 fn escape_raw_html_text(value: &str) -> String {

@@ -37,6 +37,13 @@
     --text-secondary: #a0a0a0;
     --text-tertiary: #6e6e6e;
     --text-bright: #ffffff;
+    --syntax-keyword: #cba6f7;
+    --syntax-function: #89b4fa;
+    --syntax-type: #f9e2af;
+    --syntax-constant: #fab387;
+    --syntax-string: #a6e3a1;
+    --syntax-operator: #94e2d5;
+    --syntax-deleted: #f38ba8;
     --border-default: #333333;
     --border-strong: #444444;
     --accent-primary: #007acc;
@@ -66,6 +73,13 @@
     --text-secondary: #5c6678;
     --text-tertiary: #8b95a5;
     --text-bright: #000000;
+    --syntax-keyword: #7030b0;
+    --syntax-function: #1550b4;
+    --syntax-type: #805000;
+    --syntax-constant: #9f3700;
+    --syntax-string: #116336;
+    --syntax-operator: #155d73;
+    --syntax-deleted: #ac2335;
     --border-default: #e0e4ea;
     --border-strong: #c8cdd5;
     --accent-primary: #2563eb;
@@ -1809,6 +1823,20 @@ input, textarea, select {
     background: none;
     padding: 0;
 }
+
+pre code :is(.syn-entity.syn-name, .syn-support.syn-type, .syn-support.syn-class, .syn-attribute-name) {
+    color: var(--syntax-type);
+}
+
+pre code :is(.syn-keyword, .syn-storage),
+pre code .syn-entity.syn-name.syn-tag { color: var(--syntax-keyword); }
+pre code .syn-keyword.syn-operator { color: var(--syntax-operator); }
+pre code :is(.syn-entity, .syn-variable, .syn-support):is(.syn-function, .syn-macro),
+pre code .syn-dictionary.syn-key .syn-string { color: var(--syntax-function); }
+pre code :is(.syn-constant, .syn-variable.syn-language, .syn-markup.syn-changed) { color: var(--syntax-constant); }
+pre code :is(.syn-string, .syn-markup.syn-inserted) { color: var(--syntax-string); }
+pre code .syn-markup.syn-deleted { color: var(--syntax-deleted); }
+pre code .syn-comment { color: var(--text-secondary); }
 
 :is(.message-content, .tool-md) :is(ul, ol) {
     padding-left: var(--space-5);

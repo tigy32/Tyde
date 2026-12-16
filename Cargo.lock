@@ -4594,6 +4594,7 @@ dependencies = [
  "serde_json",
  "settings-model",
  "sha2 0.11.0",
+ "syntect",
  "tokio",
  "tyde-time",
  "uuid",
