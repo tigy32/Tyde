@@ -2137,13 +2137,38 @@ impl CodexSession {
         }
         // The sender lives in rpc; a weak receiver owner avoids retaining
         // the session through its own inbound queue after teardown.
+        #[cfg(feature = "test-support")]
+        let root = session_id.0.clone();
         let forward_inner = Arc::downgrade(&inner);
         crate::backend::subprocess::spawn(async move {
+            #[cfg(feature = "test-support")]
+            let mut held = Vec::new();
             let mut rx = inbound_rx;
             while let Some(inbound) = rx.recv().await {
                 let Some(forward_inner) = forward_inner.upgrade() else {
                     return;
                 };
+                // Conformance can delay delivery of real receipts to exercise
+                // their ownership boundaries without fabricating provider data.
+                #[cfg(feature = "test-support")]
+                {
+                    let order = *forward_inner.rpc.receipt_order.borrow();
+                    if let Some(order) = order {
+                        if order.should_hold(&inbound, &root, !held.is_empty()) {
+                            held.push(inbound);
+                            continue;
+                        }
+                        if order.releases(&inbound, &root, &forward_inner).await {
+                            forward_inner.rpc.receipt_order.send_replace(None);
+                            forward_inner.handle_inbound(inbound).await;
+                            tracing::info!(held = held.len(), "Delivering gated Codex receipts");
+                            for receipt in held.drain(..) {
+                                forward_inner.handle_inbound(receipt).await;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 forward_inner.handle_inbound(inbound).await;
             }
         });
@@ -4036,12 +4061,13 @@ enum CodexChildCompletion {
     Succeeded(String),
     Failed,
     Interrupted,
-    Command(String),
+    ToolSettled(String),
     OwnerExit,
 }
 
 enum CodexChildTurnFailure {
     Identity,
+    InvalidReceipt(String),
     ThreadClosed(Option<String>),
     MissingId,
     Terminal(String),
@@ -4085,7 +4111,7 @@ struct CodexSubAgentStream {
     terminated_turns: VecDeque<TerminatedCodexTurn>,
     terminated_turn_awaiting_replacement: Option<String>,
     completed_turn_ids: HashSet<String>,
-    waiting_for_command_turn: Option<String>,
+    waiting_for_tool_turn: Option<String>,
     native_work_started: bool,
     background_work_failed: bool,
     generated_identity_epoch: u64,
@@ -4101,7 +4127,7 @@ impl CodexSubAgentStream {
         !self.native_work_started
             || self.active_turn_id.is_some()
             || self.current_message_id.is_some()
-            || self.waiting_for_command_turn.is_some()
+            || self.waiting_for_tool_turn.is_some()
     }
 
     fn has_replaceable_provider_reservation(&self) -> bool {
@@ -4201,7 +4227,7 @@ struct CodexBackgroundCommand {
 
 enum CodexBackgroundStop {
     Requested(String),
-    Accepted(String),
+    AwaitingExit(String),
 }
 
 struct CodexBackgroundWake {
@@ -4374,7 +4400,9 @@ struct CodexState {
     tool_container_images: Vec<protocol::ImageData>,
     cancelled_tool_call_ids: HashSet<String>,
     code_cell_tools: HashMap<CodexCodeCellKey, HashSet<String>>,
-    code_cell_by_tool: HashMap<String, CodexCodeCellKey>,
+    // The rollout reader can deliver a cell terminal before stdout has
+    // even declared its tools. Never open cards from the trace alone.
+    abandoned_cell_tools: HashMap<(String, String), HashSet<String>>,
     /// A provider turn reached `turn/completed` while explicitly foreground
     /// tool requests were still open. The presentation remains active until
     /// those real requests complete, unless another turn starts first and
@@ -4384,7 +4412,6 @@ struct CodexState {
     completed_message_metadata_by_turn: HashMap<String, PendingCodexMessageMetadata>,
     token_usage_by_turn: HashMap<String, Value>,
     model_token_usage_by_turn: HashMap<String, CodexTurnTokenUsage>,
-    file_change_call_ids: HashMap<String, Vec<String>>,
     pending_raw_modify_calls: HashMap<(String, String), PendingRawCodexModify>,
     pending_request: Option<PendingRequest>,
     pending_async_questions: HashSet<String>,
@@ -4402,6 +4429,70 @@ struct CodexState {
 }
 
 impl CodexState {
+    fn take_abandoned_cards(
+        &mut self,
+        key: &(String, String),
+        turn: &str,
+    ) -> Result<Option<Vec<String>>, &'static str> {
+        let command = self
+            .outstanding_command_executions
+            .get(key)
+            .filter(|command| command.turn_id == turn);
+        if self
+            .unowned_command_executions
+            .get(key)
+            .is_some_and(|command| command.turn_id == turn)
+        {
+            return Err("Abandoned Codex command has no card owner");
+        }
+        // A yielded process outlives the program that launched it. Its
+        // native receipt or the outstanding Stop still owns its terminal.
+        if command.is_some()
+            && (self.background_commands.contains_key(key)
+                || matches!(self.background_stops.get(key), Some(CodexBackgroundStop::Requested(id)) if id == turn))
+        {
+            return Ok(Some(Vec::new()));
+        }
+        let position = self
+            .tool_call_identities
+            .pending
+            .get(key)
+            .and_then(|queue| queue.iter().position(|call| call.turn_id == turn));
+        let call = position.map(|position| self.tool_call_identities.retire(key, position));
+        if let Some(command) = command {
+            if call
+                .as_ref()
+                .is_some_and(|call| call.canonical_id != command.tool_call_id)
+            {
+                return Err("Abandoned Codex command disagreed with its declared card");
+            }
+            let id = command.tool_call_id.clone();
+            self.outstanding_command_executions.remove(key);
+            self.background_stops.insert(
+                key.clone(),
+                CodexBackgroundStop::AwaitingExit(turn.to_owned()),
+            );
+            if self
+                .outstanding_command_executions
+                .values()
+                .any(|other| other.tool_call_id == id)
+            {
+                return Ok(Some(Vec::new()));
+            }
+            return Ok(Some(vec![id]));
+        }
+        let Some(call) = call else {
+            return Ok(None);
+        };
+        if let Some(cards) = call.cards {
+            return Ok(Some(cards.ids));
+        }
+        if call.tool_name == "file_change" {
+            return Err("Abandoned Codex file change has no card declarations");
+        }
+        Ok(Some(vec![call.canonical_id]))
+    }
+
     fn settle_native_question_pause(&self, emitter: &TurnEmitter) {
         let waiting_on_question = self.pending_request.as_ref().is_some_and(|request| {
             matches!(request.kind, PendingRequestKind::UserInput { .. })
@@ -4559,13 +4650,12 @@ fn initial_codex_state(
         tool_container_images: Vec::new(),
         cancelled_tool_call_ids: HashSet::new(),
         code_cell_tools: HashMap::new(),
-        code_cell_by_tool: HashMap::new(),
+        abandoned_cell_tools: HashMap::new(),
         close_active_stream_when_tools_idle: false,
         pending_message_metadata: None,
         completed_message_metadata_by_turn: HashMap::new(),
         token_usage_by_turn: HashMap::new(),
         model_token_usage_by_turn: HashMap::new(),
-        file_change_call_ids: HashMap::new(),
         pending_raw_modify_calls: HashMap::new(),
         pending_request: None,
         pending_async_questions: HashSet::new(),
@@ -4610,13 +4700,22 @@ struct PendingRawCodexModify {
 struct CodexToolCallIdentities {
     occurrence_counts: HashMap<(String, String, String), u64>,
     pending: HashMap<(String, String), VecDeque<CodexToolCallOccurrence>>,
-    completed: HashMap<(String, String, String), String>,
+    completed: HashMap<(String, String, String), CodexToolCallOccurrence>,
 }
 
+#[derive(Clone)]
 struct CodexToolCallOccurrence {
     canonical_id: String,
     turn_id: String,
     tool_name: String,
+    cards: Option<CodexToolCards>,
+}
+
+#[derive(Clone)]
+struct CodexToolCards {
+    kind: String,
+    ids: Vec<String>,
+    paths: Vec<String>,
 }
 
 impl CodexToolCallIdentities {
@@ -4654,8 +4753,71 @@ impl CodexToolCallIdentities {
             canonical_id: canonical_id.clone(),
             turn_id: turn_id.to_owned(),
             tool_name: tool_name.to_owned(),
+            cards: None,
         });
         canonical_id
+    }
+
+    fn child_receipts(
+        &mut self,
+        key: &(String, String),
+        turn: Option<&str>,
+        name: Option<&str>,
+        late: bool,
+    ) -> Vec<(String, String, CodexToolCards)> {
+        let mut receipts = Vec::new();
+        if let Some(queue) = self.pending.get_mut(key) {
+            queue.retain(|call| {
+                if turn.is_some_and(|turn| turn != call.turn_id) {
+                    return true;
+                }
+                let Some(cards) = &call.cards else {
+                    return true;
+                };
+                receipts.push((call.turn_id.clone(), call.tool_name.clone(), cards.clone()));
+                if !late {
+                    self.completed.insert(
+                        (key.0.clone(), key.1.clone(), call.tool_name.clone()),
+                        call.clone(),
+                    );
+                }
+                false
+            });
+            if queue.is_empty() {
+                self.pending.remove(key);
+            }
+        }
+        // Only replay an exact live occurrence. TurnEmitter checks its
+        // normalized outcome against the original, including conflicts.
+        if !late
+            && receipts.is_empty()
+            && let (Some(turn), Some(name)) = (turn, name)
+            && let Some(previous) =
+                self.completed
+                    .get(&(key.0.clone(), key.1.clone(), name.to_owned()))
+            && previous.turn_id == turn
+            && let Some(cards) = &previous.cards
+        {
+            receipts.push((
+                previous.turn_id.clone(),
+                previous.tool_name.clone(),
+                cards.clone(),
+            ));
+        }
+        receipts
+    }
+
+    fn retire(&mut self, key: &(String, String), position: usize) -> CodexToolCallOccurrence {
+        let queue = self.pending.get_mut(key).expect("pending Codex tool");
+        let call = queue.remove(position).expect("pending Codex occurrence");
+        if queue.is_empty() {
+            self.pending.remove(key);
+        }
+        self.completed.insert(
+            (key.0.clone(), key.1.clone(), call.tool_name.clone()),
+            call.clone(),
+        );
+        call
     }
 
     fn completed(
@@ -4665,67 +4827,31 @@ impl CodexToolCallIdentities {
         provider_item_id: &str,
         tool_name: &str,
         base_canonical_id: &str,
-    ) -> String {
+    ) -> CodexToolCallOccurrence {
         let key = (thread_id.to_owned(), provider_item_id.to_owned());
-        if let Some(queue) = self.pending.get_mut(&key) {
-            let position = queue
+        if let Some(queue) = self.pending.get(&key)
+            && let Some(position) = queue
                 .iter()
-                .position(|occurrence| {
-                    occurrence.turn_id == turn_id && occurrence.tool_name == tool_name
-                })
-                .or_else(|| {
-                    queue
-                        .iter()
-                        .position(|occurrence| occurrence.tool_name == tool_name)
-                });
-            if let Some(position) = position {
-                let occurrence = queue
-                    .remove(position)
-                    .expect("pending Codex tool occurrence disappeared");
-                if queue.is_empty() {
-                    self.pending.remove(&key);
-                }
-                self.completed.insert(
-                    (
-                        thread_id.to_owned(),
-                        provider_item_id.to_owned(),
-                        tool_name.to_owned(),
-                    ),
-                    occurrence.canonical_id.clone(),
-                );
-                return occurrence.canonical_id;
-            }
+                .position(|call| call.turn_id == turn_id && call.tool_name == tool_name)
+        {
+            return self.retire(&key, position);
         }
-        if let Some(canonical_id) = self.completed.get(&(
+        if let Some(call) = self.completed.get(&(
             thread_id.to_owned(),
             provider_item_id.to_owned(),
             tool_name.to_owned(),
-        )) {
-            return canonical_id.clone();
+        )) && call.turn_id == turn_id
+        {
+            return call.clone();
         }
-        let canonical_id = self.started(
+        self.started(
             thread_id,
             turn_id,
             provider_item_id,
             tool_name,
             base_canonical_id,
         );
-        if let Some(queue) = self.pending.get_mut(&key)
-            && let Some(occurrence) = queue.pop_back()
-        {
-            if queue.is_empty() {
-                self.pending.remove(&key);
-            }
-            self.completed.insert(
-                (
-                    thread_id.to_owned(),
-                    provider_item_id.to_owned(),
-                    tool_name.to_owned(),
-                ),
-                occurrence.canonical_id.clone(),
-            );
-        }
-        canonical_id
+        self.retire(&key, self.pending[&key].len() - 1)
     }
 }
 
@@ -6434,22 +6560,30 @@ impl CodexInner {
                     tracing::debug!("Ignoring command receipt from another Codex turn");
                     return None;
                 }
-                if matches!(state.background_stops.get(&key), Some(CodexBackgroundStop::Accepted(id))
-                    if turn_id.as_ref() == Some(id) || turn_id.is_none() && tracked.is_none())
+                if matches!(state.background_stops.get(&key), Some(CodexBackgroundStop::AwaitingExit(id))
+                    if tracked.is_none() && turn_id.as_ref().is_none_or(|turn| turn == id))
                 {
                     state.background_stops.remove(&key);
-                    tracing::info!("Consumed native command exit for accepted background Stop");
+                    tracing::info!("Consumed native command exit for an already settled command");
                     return None;
                 }
                 state.unowned_command_executions.remove(&key);
                 let outstanding = state.outstanding_command_executions.remove(&key);
+                if let Some(command) = &outstanding
+                    && let Some(position) = state.tool_call_identities.pending.get(&key)
+                        .and_then(|queue| queue.iter().position(|call| {
+                            call.turn_id == command.turn_id && call.canonical_id == command.tool_call_id
+                        }))
+                {
+                    state.tool_call_identities.retire(&key, position);
+                }
                 // Another card's Stop can settle this turn as soon as the
                 // reservation disappears. Record failure in the same transition.
                 if failed
                     && let Some(command) = &outstanding
                     && let Some(child) = state.subagent_streams.get_mut(&key.0)
                     && (child.active_turn_id.as_ref() == Some(&command.turn_id)
-                        || child.waiting_for_command_turn.as_ref() == Some(&command.turn_id))
+                        || child.waiting_for_tool_turn.as_ref() == Some(&command.turn_id))
                 {
                     child.background_work_failed = true;
                 }
@@ -6701,7 +6835,7 @@ impl CodexInner {
                         claimed = true;
                         state.background_commands.remove(&key);
                         state.outstanding_command_executions.remove(&key);
-                        state.background_stops.insert(key, CodexBackgroundStop::Accepted(turn.clone()));
+                        state.background_stops.insert(key, CodexBackgroundStop::AwaitingExit(turn.clone()));
                     } else {
                         state.background_stops.remove(&key);
                     }
@@ -6731,7 +6865,7 @@ impl CodexInner {
             })
             .await;
         if let Some(turn_id) = child_turn {
-            self.finish_codex_child_work(&thread, CodexChildCompletion::Command(turn_id))
+            self.finish_codex_child_work(&thread, CodexChildCompletion::ToolSettled(turn_id))
                 .await;
             self.relocation_wake.send_replace(());
         }
@@ -7140,6 +7274,17 @@ impl CodexInner {
         provider_item_id: &str,
         tool_name: &str,
     ) -> String {
+        self.completed_tool_occurrence(params, provider_item_id, tool_name)
+            .await
+            .canonical_id
+    }
+
+    async fn completed_tool_occurrence(
+        &self,
+        params: &Value,
+        provider_item_id: &str,
+        tool_name: &str,
+    ) -> CodexToolCallOccurrence {
         let provider_item_id = provider_item_id.to_owned();
         let tool_name = tool_name.to_owned();
         let notification_thread_id = extract_notification_thread_id(params);
@@ -8485,7 +8630,6 @@ impl CodexInner {
                         state.close_active_stream_when_tools_idle = false;
                         state.pending_request = None;
                         state.pending_async_questions.clear();
-                        state.file_change_call_ids.clear();
                         state.pending_message_metadata = None;
                         let root_thread_id = state.thread_id.clone();
                         let terminated_background_commands =
@@ -9307,7 +9451,6 @@ impl CodexInner {
                         state.token_usage_by_turn.clear();
                         state.model_token_usage_by_turn.clear();
                         state.own_request_usage.clear();
-                        state.file_change_call_ids.clear();
                         state.background_command_owner_active = true;
                         state.pending_background_wakes.clear();
                         state.background_wake_request_in_flight = false;
@@ -9779,12 +9922,7 @@ impl CodexInner {
             CodexInbound::RolloutTrace(event) => {
                 self.handle_rollout_trace_event(event).await;
             }
-            CodexInbound::RolloutTraceError(error) => {
-                tracing::error!(error, "Codex rollout trace reader stopped");
-                self.emitter.subprocess_stderr(&format!(
-                    "Codex rollout trace is unavailable; exact code-mode tool ownership cannot be reconciled: {error}"
-                ));
-            }
+            CodexInbound::RolloutTraceError(error) => self.fail_rollout_tracking(&error).await,
             CodexInbound::Closed { exit_code } => {
                 self.close_retry_sequences().await;
                 self.state.with(|state| state.transport_closed = true).await;
@@ -9810,6 +9948,25 @@ impl CodexInner {
                     return;
                 }
                 self.handle_notification(&method, &params).await;
+                if (method == "turn/completed"
+                    || method == "item/started"
+                        && params
+                            .pointer("/item/type")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_codex_provider_tool_item_type))
+                    && let (Some(thread), Some(turn)) = (
+                        extract_notification_thread_id(&params),
+                        extract_turn_id(&params),
+                    )
+                {
+                    if method == "turn/completed" {
+                        self.state
+                            .with(move |state| state.abandoned_cell_tools.remove(&(thread, turn)))
+                            .await;
+                    } else {
+                        self.settle_abandoned_cell_tools(thread, turn).await;
+                    }
+                }
                 if method == "item/agentMessage/delta"
                     && params
                         .get("delta")
@@ -9833,120 +9990,196 @@ impl CodexInner {
         }
     }
 
-    async fn handle_rollout_trace_event(&self, event: CodexRolloutTraceEvent) {
+    async fn fail_rollout_tracking(&self, error: &str) {
+        tracing::error!(error, "Codex rollout trace reader stopped");
+        self.state.with(|state| state.transport_closed = true).await;
+        let reason = "Codex tool ownership tracking stopped. Check the installed Codex version and local trace storage before resuming.";
+        self.finish_compaction_failure(
+            BackendCompactionFailureKind::TransportClosed,
+            reason.to_owned(),
+        )
+        .await;
+        self.emitter.backend_error(reason);
+        self.emitter.close(reason);
+    }
+
+    async fn handle_rollout_trace_event(self: &Arc<Self>, event: CodexRolloutTraceEvent) {
         match event {
             CodexRolloutTraceEvent::ToolStarted {
                 owner,
                 tool_call_id,
             } => {
-                match self
+                let conflict = self
                     .state
                     .with(move |state| {
-                        if let Some(previous) = state
-                            .code_cell_by_tool
-                            .insert(tool_call_id.clone(), owner.clone())
-                            && previous != owner
-                        {
-                            tracing::error!(
-                                "Codex rollout trace reassigned a live tool to another code cell"
-                            );
-                            return ControlFlow::Break(());
+                        if state.code_cell_tools.iter().any(|(cell, ids)| {
+                            cell.thread_id == owner.thread_id
+                                && cell.turn_id == owner.turn_id
+                                && cell.runtime_cell_id != owner.runtime_cell_id
+                                && ids.contains(&tool_call_id)
+                        }) {
+                            return true;
                         }
                         state
                             .code_cell_tools
                             .entry(owner)
                             .or_default()
                             .insert(tool_call_id);
-                        ControlFlow::Continue(())
+                        false
                     })
-                    .await
-                {
-                    ControlFlow::Continue(value) => value,
-                    ControlFlow::Break(early) => early,
-                }
-            }
-            CodexRolloutTraceEvent::ToolEnded { tool_call_id } => {
-                match self
-                    .state
-                    .with(move |state| {
-                        let Some(owner) = state.code_cell_by_tool.remove(&tool_call_id) else {
-                            return ControlFlow::Break(());
-                        };
-                        if let Some(tools) = state.code_cell_tools.get_mut(&owner) {
-                            tools.remove(&tool_call_id);
-                            if tools.is_empty() {
-                                state.code_cell_tools.remove(&owner);
-                            }
-                        }
-                        ControlFlow::Continue(())
-                    })
-                    .await
-                {
-                    ControlFlow::Continue(value) => value,
-                    ControlFlow::Break(early) => early,
-                }
-            }
-            CodexRolloutTraceEvent::CodeCellEnded { owner } => {
-                let abandoned = {
-                    {
-                        let flow = {
-                            let owner = owner.clone();
-                            self.state
-                                .with(move |state| {
-                                    ControlFlow::Continue({
-                                        let Some(tool_call_ids) =
-                                            state.code_cell_tools.remove(&owner)
-                                        else {
-                                            return ControlFlow::Break(());
-                                        };
-                                        tool_call_ids
-                                            .into_iter()
-                                            .map(|provider_tool_call_id| {
-                                                state
-                                                    .code_cell_by_tool
-                                                    .remove(&provider_tool_call_id);
-                                                let tool_call_id = format!(
-                                                    "codex:{}:{}:{}",
-                                                    owner.thread_id,
-                                                    owner.turn_id,
-                                                    provider_tool_call_id
-                                                );
-                                                state.pending_tool_call_ids.remove(&tool_call_id);
-                                                state
-                                                    .cancelled_tool_call_ids
-                                                    .insert(tool_call_id.clone());
-                                                tool_call_id
-                                            })
-                                            .collect::<Vec<_>>()
-                                    })
-                                })
-                                .await
-                        };
-                        match flow {
-                            ControlFlow::Continue(value) => value,
-                            ControlFlow::Break(early) => return early,
-                        }
-                    }
-                };
-                let Some(emitter) = self.background_progress_emitter(&owner.thread_id).await else {
-                    return;
-                };
-                for tool_call_id in abandoned {
-                    tracing::warn!("Codex code-mode program exited with an owned tool still open");
-                    self.emit_or_defer_tool_completion(
-                        &owner.thread_id,
-                        &emitter,
-                        &tool_call_id,
-                        ToolExecutionOutcome::Cancelled {
-                            message:
-                                "Tool call was abandoned when its owning code-mode program exited"
-                                    .to_owned(),
-                        },
+                    .await;
+                if conflict {
+                    self.fail_rollout_tracking(
+                        "A live tool was assigned to conflicting cells in one turn",
                     )
                     .await;
-                    self.mark_tool_completed(&tool_call_id).await;
                 }
             }
+            CodexRolloutTraceEvent::ToolEnded {
+                thread_id,
+                turn_id,
+                tool_call_id,
+            } => {
+                self.state
+                    .with(move |state| {
+                        state.code_cell_tools.retain(|cell, ids| {
+                            if cell.thread_id == thread_id && cell.turn_id == turn_id {
+                                ids.remove(&tool_call_id);
+                            }
+                            !ids.is_empty()
+                        });
+                    })
+                    .await;
+            }
+            CodexRolloutTraceEvent::CodeCellEnded { owner } => {
+                let abandoned = self
+                    .state
+                    .with(move |state| {
+                        let tools = state.code_cell_tools.remove(&owner)?;
+                        let key = (owner.thread_id, owner.turn_id);
+                        state
+                            .abandoned_cell_tools
+                            .entry(key.clone())
+                            .or_default()
+                            .extend(tools);
+                        Some(key)
+                    })
+                    .await;
+                if let Some((thread, turn)) = abandoned {
+                    self.settle_abandoned_cell_tools(thread, turn).await;
+                }
+            }
+        }
+    }
+
+    async fn settle_abandoned_cell_tools(self: &Arc<Self>, thread: String, turn: String) {
+        let key = (thread.clone(), turn.clone());
+        let parent = Arc::clone(&self.emitter);
+        let Some(result) = self
+            .state
+            .with(move |state| {
+                let root = key.0 == state.thread_id;
+                let (emitter, declaring) = if root {
+                    (parent, state.root_turn_owns_typing())
+                } else {
+                    let child = state.subagent_streams.get(&key.0)?;
+                    (
+                        Arc::clone(&child.emitter),
+                        !child.completed_turn_ids.contains(&key.1)
+                            && !child
+                                .terminated_turns
+                                .iter()
+                                .any(|turn| turn.turn_id == key.1),
+                    )
+                };
+                let ids = state.abandoned_cell_tools.remove(&key)?;
+                let mut abandoned = Vec::new();
+                for provider in ids {
+                    let cards = match state
+                        .take_abandoned_cards(&(key.0.clone(), provider.clone()), &key.1)
+                    {
+                        Ok(Some(cards)) => cards,
+                        Ok(None) => {
+                            if declaring {
+                                state
+                                    .abandoned_cell_tools
+                                    .entry(key.clone())
+                                    .or_default()
+                                    .insert(provider);
+                            }
+                            continue;
+                        }
+                        Err(error) => return Some(Err(error)),
+                    };
+                    for id in cards {
+                        let pending = emitter.has_pending_tool_request(&id);
+                        let declared = emitter.has_known_tool_request(&id);
+                        let tracked = if root {
+                            state.pending_tool_call_ids.contains(&id)
+                        } else {
+                            state.subagent_streams[&key.0]
+                                .pending_tool_call_ids
+                                .contains(&id)
+                        };
+                        if declared && !pending && !tracked {
+                            continue;
+                        }
+                        tracing::info!(
+                            root,
+                            pending,
+                            declared,
+                            tracked,
+                            "Codex code-mode program exited with an abandoned tool"
+                        );
+                        let cancel = pending || !declared;
+                        if cancel {
+                            state.cancelled_tool_call_ids.insert(id.clone());
+                        }
+                        abandoned.push((id, cancel));
+                    }
+                }
+                (!abandoned.is_empty()).then_some(Ok((emitter, abandoned)))
+            })
+            .await
+        else {
+            return;
+        };
+        let (emitter, abandoned) = match result {
+            Ok(work) => work,
+            Err(error) => {
+                self.fail_rollout_tracking(error).await;
+                return;
+            }
+        };
+        let root = Arc::ptr_eq(&emitter, &self.emitter);
+        let mut settled = Vec::new();
+        for (id, cancel) in abandoned {
+            if cancel {
+                self.emit_or_defer_tool_completion(
+                    &thread,
+                    &emitter,
+                    &id,
+                    ToolExecutionOutcome::Cancelled {
+                        message: "Tool call was abandoned when its owning code-mode program exited"
+                            .to_owned(),
+                    },
+                )
+                .await;
+            }
+            // Removing the whole batch before publishing its cancellations
+            // would allow the first card to release idle ahead of its peers.
+            if root {
+                self.mark_tool_completed(&id).await;
+            } else {
+                settled.push(id);
+            }
+        }
+        if root {
+            self.spawn_pending_background_wake();
+        } else {
+            self.complete_subagent_tool_calls(&thread, &settled).await;
+            self.finish_codex_child_work(&thread, CodexChildCompletion::ToolSettled(turn))
+                .await;
         }
     }
 
@@ -10959,7 +11192,7 @@ impl CodexInner {
                 } else if let Some(command) = outstanding_command {
                     self.finish_codex_child_work(
                         &thread_id,
-                        CodexChildCompletion::Command(command.turn_id),
+                        CodexChildCompletion::ToolSettled(command.turn_id),
                     )
                     .await;
                 } else {
@@ -12538,6 +12771,32 @@ impl CodexInner {
                 classify_codex_notification_owner(state, thread_id, turn_id, boundary)
             })
             .await;
+        if let CodexNotificationOwner::LiveChild { thread_id }
+        | CodexNotificationOwner::InactiveChildTurn { thread_id } = &owner
+            && method == "item/completed"
+            && params
+                .pointer("/item/type")
+                .and_then(Value::as_str)
+                .is_some_and(is_codex_provider_tool_item_type)
+            && params
+                .pointer("/item/id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            let reason = "Codex child tool receipt omitted its item ID";
+            if let Some(id) = extract_turn_id(params).filter(|id| !id.trim().is_empty()) {
+                self.fail_subagent_turn(
+                    thread_id,
+                    CodexChildTurnFailure::InvalidReceipt(id),
+                    reason,
+                )
+                .await;
+            } else {
+                self.emitter.backend_error(reason);
+            }
+            self.relocation_wake.send_replace(());
+            return true;
+        }
         // Both raw and typed responses use the same splitter. Reject stale
         // content before either can open or end the admitted turn's response.
         if raw
@@ -12679,7 +12938,7 @@ impl CodexInner {
                 let active_id = child.active_turn_id.clone();
                 // Claim the deferred terminal before a concurrent Stop can observe
                 // the drained command set and publish success for this turn.
-                let deferred = child.waiting_for_command_turn.take();
+                let deferred = child.waiting_for_tool_turn.take();
                 let emitter = Arc::clone(&child.emitter);
                 let commands = take_codex_commands_for_thread(state, &key);
                 (
@@ -12836,6 +13095,15 @@ impl CodexInner {
             return;
         }
         if method == "item/completed"
+            && let Some(kind) = params.pointer("/item/type").and_then(Value::as_str)
+            && kind != "commandExecution"
+            && is_codex_provider_tool_item_type(kind)
+        {
+            self.complete_child_tool_receipt(thread_id, params, true)
+                .await;
+            return;
+        }
+        if method == "item/completed"
             && params.pointer("/item/type").and_then(Value::as_str) == Some("commandExecution")
             && let Some(item_id) = params.pointer("/item/id").and_then(Value::as_str)
         {
@@ -12849,10 +13117,10 @@ impl CodexInner {
                     if let Some(command) = state.outstanding_command_executions.get(&key) {
                         return turn_id.is_none_or(|id| command.turn_id == id);
                     }
-                    // An accepted Stop has already closed the card. Its late
+                    // Stop or a program exit has already closed the card. Its late
                     // receipt cannot own a newer turn's typed projection.
                     if matches!(state.background_stops.get(&key),
-                        Some(CodexBackgroundStop::Accepted(id)) if turn_id.as_ref() == Some(id))
+                        Some(CodexBackgroundStop::AwaitingExit(id)) if turn_id.as_ref() == Some(id))
                     {
                         state.background_stops.remove(&key);
                     }
@@ -13411,6 +13679,17 @@ impl CodexInner {
                     .pointer("/item/type")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let item_id = params
+                    .pointer("/item/id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty());
+                if is_codex_provider_tool_item_type(item_type)
+                    && let Some(error) = child_tool_identity_error(&params["item"], false)
+                {
+                    self.fail_subagent_turn(stream_key, CodexChildTurnFailure::Identity, error)
+                        .await;
+                    return;
+                }
                 let (strict_response, provider_tool) =
                     self.observe_strict_response_item_started(params).await;
                 let provider_kind = match item_type {
@@ -13418,7 +13697,12 @@ impl CodexInner {
                     "reasoning" => Some(CodexProviderItemKind::Reasoning),
                     _ => None,
                 };
-                if strict_response && is_codex_provider_tool_item_type(item_type) && !provider_tool
+                // Code-mode MCP calls have their own typed identity even
+                // when only the outer cell has a raw declaration.
+                if strict_response
+                    && is_codex_provider_tool_item_type(item_type)
+                    && !provider_tool
+                    && !matches!(item_type, "mcpToolCall" | "dynamicToolCall")
                 {
                     self.handle_strict_execution_only_tool_started(params).await;
                     return;
@@ -13504,19 +13788,7 @@ impl CodexInner {
                     }
                     return;
                 }
-                if !matches!(
-                    item_type,
-                    "commandExecution"
-                        | "fileChange"
-                        | "imageGeneration"
-                        | "webSearch"
-                        | "imageView"
-                        | "sleep"
-                        | "collabToolCall"
-                        | "collabAgentToolCall"
-                        | "mcpToolCall"
-                        | "dynamicToolCall"
-                ) {
+                if !is_codex_provider_tool_item_type(item_type) {
                     return;
                 }
                 let boundary = {
@@ -13554,46 +13826,75 @@ impl CodexInner {
                         return;
                     }
                 };
+                let Some(item_id) = item_id else {
+                    return;
+                };
+                let file_changes = if item_type == "fileChange" {
+                    let changes = parse_codex_file_changes(&params["item"]);
+                    if changes.is_empty() {
+                        return;
+                    }
+                    changes
+                } else {
+                    Vec::new()
+                };
                 let (container, tool_call_ids) = self
-                    .handle_subagent_item_started(params, stream_key, emitter.as_ref())
+                    .handle_subagent_item_started(
+                        params,
+                        stream_key,
+                        item_id,
+                        emitter.as_ref(),
+                        &file_changes,
+                    )
                     .await;
                 if container.is_some() || !tool_call_ids.is_empty() {
                     let ownership_violation = {
                         let stream_key = stream_key.to_owned();
+                        let key = (stream_key.clone(), item_id.to_owned());
+                        let kind = item_type.to_owned();
+                        let paths = file_changes.into_iter().map(|change| change.path).collect();
                         self.state.with(move |state| {
-let stream_key = stream_key.as_str();
-                        state
-                            .subagent_streams
-                            .get_mut(stream_key)
-                            .and_then(|stream| {
-                                stream
-                                    .pending_tool_call_ids
-                                    .extend(tool_call_ids.iter().cloned());
-                                if let Some(container) = container {
-                                    if stream.current_stream_published
-                                        || stream.tool_container.is_some()
+                            if kind != "commandExecution" {
+                                let call = state.tool_call_identities.pending.get_mut(&key)
+                                    .and_then(VecDeque::back_mut)
+                                    .expect("newly declared child tool occurrence");
+                                call.cards = Some(CodexToolCards {
+                                    kind,
+                                    ids: tool_call_ids.clone(),
+                                    paths,
+                                });
+                            }
+                            state
+                                .subagent_streams
+                                .get_mut(&stream_key)
+                                .and_then(|stream| {
+                                    stream
+                                        .pending_tool_call_ids
+                                        .extend(tool_call_ids.iter().cloned());
+                                    if let Some(container) = container {
+                                        if stream.current_stream_published
+                                            || stream.tool_container.is_some()
+                                        {
+                                            return Some(Arc::clone(&stream.emitter));
+                                        }
+                                        if stream.current_message_id.is_some() {
+                                            tracing::debug!(
+                                                "Opening a Codex child tool container beside an unpublished provider reservation"
+                                            );
+                                        }
+                                        stream.tool_container = Some(container);
+                                    } else if stream.tool_container.is_none()
+                                        && stream.current_message_id.is_some()
                                     {
-                                        return Some(Arc::clone(&stream.emitter));
-                                    }
-                                    if stream.current_message_id.is_some() {
-                                        tracing::debug!(
-                                            "Opening a Codex child tool container beside an unpublished provider reservation"
-                                        );
-                                    }
-                                    stream.tool_container = Some(container);
-                                } else if stream.tool_container.is_none()
-                                    && stream.current_message_id.is_some()
-                                {
-                                    for tool_call_id in tool_call_ids {
-                                        if !stream.current_tool_call_ids.contains(&tool_call_id) {
-                                            stream.current_tool_call_ids.push(tool_call_id);
+                                        for tool_call_id in tool_call_ids {
+                                            if !stream.current_tool_call_ids.contains(&tool_call_id) {
+                                                stream.current_tool_call_ids.push(tool_call_id);
+                                            }
                                         }
                                     }
-                                }
-                                None
-                            })
-})
-.await
+                                    None
+                                })
+                        }).await
                     };
                     if ownership_violation.is_some() {
                         self.reject_subagent_message_identity(
@@ -13608,6 +13909,10 @@ let stream_key = stream_key.as_str();
             "item/completed" => {
                 if let Some((provider_owned, owner)) = self.finish_strict_typed_tool(params).await
                     && !provider_owned
+                    && !matches!(
+                        params.pointer("/item/type").and_then(Value::as_str),
+                        Some("mcpToolCall" | "dynamicToolCall")
+                    )
                 {
                     self.handle_strict_execution_only_tool_completed(params, owner)
                         .await;
@@ -13726,10 +14031,9 @@ let stream_key = stream_key.as_str();
                                 else {
                                     return ControlFlow::Break(());
                                 };
-                                if images.is_empty()
-                                    && !tool_call_ids
-                                        .iter()
-                                        .any(|id| stream.pending_tool_call_ids.contains(id))
+                                if !tool_call_ids
+                                    .iter()
+                                    .any(|id| stream.pending_tool_call_ids.contains(id))
                                 {
                                     return ControlFlow::Break(());
                                 }
@@ -13785,13 +14089,26 @@ let stream_key = stream_key.as_str();
             .state
             .with(move |state| {
                 let stream = state.subagent_streams.get_mut(&key)?;
-                let interrupt = if matches!(failure, CodexChildTurnFailure::Identity) {
-                    stream.active_turn_id.clone()
-                } else {
-                    None
+                let interrupt = match &failure {
+                    CodexChildTurnFailure::Identity => stream.active_turn_id.clone(),
+                    CodexChildTurnFailure::InvalidReceipt(id)
+                        if stream.active_turn_id.as_ref() == Some(id) =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
                 };
                 let turn_id = match failure {
                     CodexChildTurnFailure::Identity => stream.active_turn_id.clone(),
+                    CodexChildTurnFailure::InvalidReceipt(id)
+                        if stream
+                            .active_turn_id
+                            .as_ref()
+                            .or(stream.waiting_for_tool_turn.as_ref())
+                            == Some(&id) =>
+                    {
+                        Some(id)
+                    }
                     CodexChildTurnFailure::ThreadClosed(deferred) => {
                         stream.active_turn_id.clone().or(deferred)
                     }
@@ -13868,6 +14185,16 @@ let stream_key = stream_key.as_str();
             self.emitter.backend_error(reason);
             return;
         };
+        if let Some(turn_id) = &interrupt
+            && !self
+                .finalize_incomplete_strict_response(
+                    &json!({"threadId": stream_key, "turnId": turn_id}),
+                    None,
+                )
+                .await
+        {
+            self.discard_deferred_tool_completions(stream_key).await;
+        }
         if let Some(finalized) = finalized {
             Self::emit_finalized_subagent_provider_item(finalized, &model);
         }
@@ -13890,33 +14217,19 @@ let stream_key = stream_key.as_str();
         self: &Arc<Self>,
         params: &Value,
         stream_key: &str,
+        provider_item_id: &str,
         emitter: &TurnEmitter,
+        file_changes: &[CodexFileChange],
     ) -> (Option<ChatMessageId>, Vec<String>) {
         let Some(item) = params.get("item") else {
             return (None, Vec::new());
         };
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        let tool_name = match item_type {
-            "imageGeneration" => "generate_image",
-            "webSearch" => "web_search",
-            "imageView" => "view_image",
-            "sleep" => "sleep",
-            "commandExecution" => "run_command",
-            "fileChange" => "file_change",
-            "collabToolCall" | "collabAgentToolCall" | "mcpToolCall" | "dynamicToolCall" => item
-                .get("tool")
-                .and_then(Value::as_str)
-                .unwrap_or(item_type),
-            _ => return (None, Vec::new()),
+        let Some(tool_name) = codex_child_tool_name(item) else {
+            return (None, Vec::new());
         };
         let item_id = self
-            .tool_call_started_id(
-                params,
-                item.get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool-call"),
-                tool_name,
-            )
+            .tool_call_started_id(params, provider_item_id, tool_name)
             .await;
 
         match item_type {
@@ -14032,22 +14345,11 @@ let stream_key = stream_key.as_str();
                 // Children background processes exactly like the root thread,
                 // and the poll is keyed by thread id, so the same tracking
                 // gives the child's own tray its rows.
-                self.track_command_execution(
-                    params,
-                    item.get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool-call"),
-                    &item_id,
-                    item,
-                )
-                .await;
+                self.track_command_execution(params, provider_item_id, &item_id, item)
+                    .await;
                 (container, vec![item_id])
             }
             "fileChange" => {
-                let file_changes = parse_codex_file_changes(item);
-                if file_changes.is_empty() {
-                    return (None, Vec::new());
-                }
                 let total = file_changes.len();
                 let mut container = None;
                 let mut call_ids = Vec::with_capacity(total);
@@ -14076,34 +14378,24 @@ let stream_key = stream_key.as_str();
                 (container, call_ids)
             }
             "collabToolCall" | "collabAgentToolCall" => {
-                let tool_name = item
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or(item_type)
-                    .to_string();
                 let container = self
                     .emit_subagent_tool_request(
                         stream_key,
                         emitter,
                         &item_id,
-                        &tool_name,
-                        codex_public_tool_request(&tool_name, item),
+                        tool_name,
+                        codex_public_tool_request(tool_name, item),
                     )
                     .await;
                 (container, vec![item_id])
             }
             "mcpToolCall" | "dynamicToolCall" => {
-                let tool_name = item
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or(item_type)
-                    .to_string();
                 let container = self
                     .emit_subagent_tool_request(
                         stream_key,
                         emitter,
                         &item_id,
-                        &tool_name,
+                        tool_name,
                         CodexToolRequest::other(json!(codex_generic_tool_arguments(item))),
                     )
                     .await;
@@ -14167,7 +14459,6 @@ let stream_key = stream_key.as_str();
             return;
         };
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        let provider_item_id = item.get("id").and_then(Value::as_str).unwrap_or("item");
         if let Some(message_id) = item
             .get("id")
             .and_then(Value::as_str)
@@ -14258,32 +14549,16 @@ let stream_key = stream_key.as_str();
                 )
                 .await;
             }
-            "imageGeneration" => {
-                let item_id = self
-                    .tool_call_completed_id(params, provider_item_id, "generate_image")
-                    .await;
-                self.complete_subagent_image_generation(stream_key, &item_id, item)
-                    .await;
-            }
-            "webSearch" | "imageView" | "sleep" => {
-                let tool_name = codex_native_tool_completion(item_type)
-                    .map(|(tool_name, _)| tool_name)
-                    .unwrap_or(item_type);
-                let item_id = self
-                    .tool_call_completed_id(params, provider_item_id, tool_name)
-                    .await;
-                self.complete_subagent_native_tool(stream_key, &item_id, item_type)
-                    .await;
-            }
             "commandExecution" => {
-                let item_id = self
-                    .tool_call_completed_id(params, provider_item_id, "run_command")
-                    .await;
+                let provider_item_id = item["id"].as_str().expect("validated child receipt ID");
                 let Some((_, outstanding)) =
                     self.take_command_receipt(params, provider_item_id).await
                 else {
                     return;
                 };
+                let item_id = self
+                    .tool_call_completed_id(params, provider_item_id, "run_command")
+                    .await;
                 self.warn_codex_raw_contract_drift_once_if_needed().await;
                 let Some(emitter) = self.codex_subagent_emitter(stream_key).await else {
                     return;
@@ -14319,80 +14594,187 @@ let stream_key = stream_key.as_str();
                 if let Some(command) = outstanding {
                     self.finish_codex_child_work(
                         stream_key,
-                        CodexChildCompletion::Command(command.turn_id),
+                        CodexChildCompletion::ToolSettled(command.turn_id),
                     )
                     .await;
                 } else {
                     emitter.backend_error("Codex child command receipt lost its owning turn");
                 }
             }
-            "fileChange" => {
-                let item_id = self
-                    .tool_call_completed_id(params, provider_item_id, "file_change")
+            kind if is_codex_provider_tool_item_type(kind) => {
+                self.complete_child_tool_receipt(stream_key, params, false)
                     .await;
-                let Some(emitter) = self.codex_subagent_emitter(stream_key).await else {
-                    return;
-                };
-                let success = item.get("status").and_then(Value::as_str) == Some("completed");
-                let file_changes = parse_codex_file_changes(item);
-                let err_str = if success {
-                    None
+            }
+            _ => {}
+        }
+    }
+
+    async fn complete_child_tool_receipt(&self, thread: &str, params: &Value, late: bool) {
+        let Some(item) = params.get("item") else {
+            return;
+        };
+        let turn = extract_turn_id(params).filter(|id| !id.trim().is_empty());
+        let item_id = item["id"].as_str().expect("validated child receipt ID");
+        let malformed = child_tool_identity_error(item, true);
+        let key = (thread.to_owned(), item_id.to_owned());
+        let name = codex_child_tool_name(item).map(str::to_owned);
+        let missing_turn = turn.is_none();
+        let Some((emitter, claims, owns_projection)) = self
+            .state
+            .with(move |state| {
+                let stream = state.subagent_streams.get(&key.0)?;
+                let claims = state.tool_call_identities.child_receipts(
+                    &key,
+                    turn.as_deref(),
+                    name.as_deref(),
+                    late,
+                );
+                if !claims.is_empty()
+                    && claims.iter().all(|(_, _, cards)| {
+                        cards
+                            .ids
+                            .iter()
+                            .all(|id| state.cancelled_tool_call_ids.contains(id))
+                    })
+                {
+                    return None;
+                }
+                Some((
+                    Arc::clone(&stream.emitter),
+                    claims,
+                    stream.active_turn_id.is_none(),
+                ))
+            })
+            .await
+        else {
+            return;
+        };
+        if claims.is_empty() {
+            if !late
+                && let Some(error) = malformed.or_else(|| {
+                    let empty = item.get("type").and_then(Value::as_str) == Some("fileChange")
+                        && item
+                            .get("changes")
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty);
+                    (!empty).then_some("Codex child tool receipt has no matching declaration")
+                })
+            {
+                emitter.backend_error(error);
+            }
+            return;
+        }
+        let ambiguous = claims.len() > 1;
+        for (owner, name, cards) in claims {
+            let changes = if cards.kind == "fileChange" && malformed.is_none() {
+                let files = parse_codex_file_changes(item);
+                let total = files.len();
+                let mut by_path = files
+                    .into_iter()
+                    .map(|file| (file.path.clone(), file))
+                    .collect::<HashMap<_, _>>();
+                if total == 0 && item.get("status").and_then(Value::as_str) != Some("completed") {
+                    Some(Vec::new())
+                } else if total == cards.ids.len() && by_path.len() == total {
+                    cards
+                        .paths
+                        .iter()
+                        .map(|path| by_path.remove(path))
+                        .collect()
                 } else {
-                    Some("File changes were not applied")
-                };
-                if file_changes.is_empty() {
-                    let request_was_emitted = {
-                        {
-                            let item_id = item_id.clone();
+                    None
+                }
+            } else {
+                Some(Vec::new())
+            };
+            let error = if missing_turn {
+                Some("Codex child tool receipt omitted its turn ID")
+            } else if malformed.is_some() {
+                malformed
+            } else if ambiguous
+                || item.get("type").and_then(Value::as_str) != Some(cards.kind.as_str())
+                || codex_child_tool_name(item) != Some(name.as_str())
+            {
+                Some("Codex child tool receipt disagreed with its declared tool")
+            } else if changes.is_none() {
+                Some("Codex child file change did not match its declared paths")
+            } else if late && cards.kind == "imageGeneration" {
+                Some("Codex child image arrived after its owning turn ended")
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                emitter.backend_error(error);
+                for id in &cards.ids {
+                    emitter.fail_pending_tool(id, error);
+                }
+                self.complete_subagent_tool_calls(thread, &cards.ids).await;
+                self.state
+                    .with({
+                        let key = thread.to_owned();
+                        let turn = owner.clone();
+                        move |state| {
+                            if let Some(child) = state.subagent_streams.get_mut(&key)
+                                && (child.waiting_for_tool_turn.as_ref() == Some(&turn)
+                                    || child.active_turn_id.as_ref() == Some(&turn))
                             {
-                                let stream_key = stream_key.to_owned();
-                                self.state
-                                    .with(move |state| {
-                                        let stream_key = stream_key.as_str();
-                                        state.subagent_streams.get(stream_key).is_some_and(
-                                            |stream| {
-                                                stream.pending_tool_call_ids.contains(&item_id)
-                                            },
-                                        )
-                                    })
-                                    .await
+                                child.background_work_failed = true;
                             }
                         }
-                    };
-                    if !request_was_emitted {
-                        // An empty fileChange never emitted a request at
-                        // item/started; completing it here would fabricate a
-                        // "completion without a pending request" card.
-                        tracing::debug!(
-                            "Skipping Codex child fileChange completion with no changes and no emitted request"
-                        );
-                        return;
-                    }
-                    emitter.tool_completed(
-                        &item_id,
-                        codex_tool_execution_outcome(
-                            json!({
-                                "kind": "Other",
-                                "result": item
-                            }),
-                            success,
-                            err_str.map(str::to_owned),
-                            None,
-                        ),
-                    );
-                    self.complete_subagent_tool_calls(stream_key, std::slice::from_ref(&item_id))
-                        .await;
-                    return;
+                    })
+                    .await;
+            } else {
+                // The splitter indexes by item alone. A newer active turn can
+                // have the same item ID, and must retain its own reservation.
+                if late && owns_projection {
+                    self.finish_strict_typed_tool(params).await;
                 }
-                let total = file_changes.len();
-                let mut completed_call_ids = Vec::with_capacity(total);
-                for (idx, change) in file_changes.iter().enumerate() {
-                    let call_id = codex_file_change_call_id(&item_id, idx, total);
-                    let tool_result = if success {
+                self.complete_child_tool_cards(
+                    thread,
+                    item,
+                    &emitter,
+                    &name,
+                    cards,
+                    changes.expect("verified child file changes"),
+                )
+                .await;
+            }
+            if late {
+                self.finish_codex_child_work(thread, CodexChildCompletion::ToolSettled(owner))
+                    .await;
+                self.relocation_wake.send_replace(());
+            }
+        }
+    }
+
+    async fn complete_child_tool_cards(
+        &self,
+        stream_key: &str,
+        item: &Value,
+        emitter: &TurnEmitter,
+        tool_name: &str,
+        cards: CodexToolCards,
+        changes: Vec<CodexFileChange>,
+    ) {
+        let item_type = cards.kind.as_str();
+        let item_id = &cards.ids[0];
+        match item_type {
+            "imageGeneration" => {
+                self.complete_subagent_image_generation(stream_key, item_id, item)
+                    .await;
+            }
+            "webSearch" | "imageView" | "sleep" => {
+                self.complete_subagent_native_tool(stream_key, item_id, item_type)
+                    .await;
+            }
+            "fileChange" => {
+                let success = item.get("status").and_then(Value::as_str) == Some("completed");
+                for (index, id) in cards.ids.iter().enumerate() {
+                    let result = if success {
                         json!({
                             "kind": "ModifyFile",
-                            "lines_added": change.lines_added,
-                            "lines_removed": change.lines_removed
+                            "lines_added": changes[index].lines_added,
+                            "lines_removed": changes[index].lines_removed,
                         })
                     } else {
                         json!({
@@ -14402,30 +14784,19 @@ let stream_key = stream_key.as_str();
                         })
                     };
                     emitter.tool_completed(
-                        &call_id,
+                        id,
                         codex_tool_execution_outcome(
-                            tool_result,
+                            result,
                             success,
-                            err_str.map(str::to_owned),
+                            (!success).then(|| "File changes were not applied".to_owned()),
                             None,
                         ),
                     );
-                    completed_call_ids.push(call_id);
                 }
-                self.complete_subagent_tool_calls(stream_key, &completed_call_ids)
+                self.complete_subagent_tool_calls(stream_key, &cards.ids)
                     .await;
             }
             "mcpToolCall" | "dynamicToolCall" => {
-                let Some(emitter) = self.codex_subagent_emitter(stream_key).await else {
-                    return;
-                };
-                let tool_name = item
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or(item_type);
-                let item_id = self
-                    .tool_call_completed_id(params, provider_item_id, tool_name)
-                    .await;
                 let provider_success = item.get("status").and_then(Value::as_str)
                     == Some("completed")
                     || item.get("success").and_then(Value::as_bool) == Some(true);
@@ -14444,29 +14815,22 @@ let stream_key = stream_key.as_str();
                         error,
                     )
                 };
+                let (result, failure) =
+                    normalize_codex_tool_result(emitter, item_id, tool_name, tool_result, success);
                 emitter.tool_completed(
-                    &item_id,
-                    codex_tool_execution_outcome(tool_result, success, error_message, None),
+                    item_id,
+                    codex_tool_execution_outcome(
+                        result,
+                        success && failure.is_none(),
+                        error_message,
+                        failure,
+                    ),
                 );
-                self.complete_subagent_tool_calls(stream_key, std::slice::from_ref(&item_id))
+                self.complete_subagent_tool_calls(stream_key, &cards.ids)
                     .await;
             }
             "collabToolCall" | "collabAgentToolCall" => {
-                let Some(emitter) = self.codex_subagent_emitter(stream_key).await else {
-                    return;
-                };
-                // The started side registered this identity under the item
-                // type when no `tool` field was present; a different default
-                // here would miss the pending occurrence and mint a phantom
-                // occurrence-2 id.
-                let tool_name = item
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or(item_type);
-                let item_id = self
-                    .tool_call_completed_id(params, provider_item_id, tool_name)
-                    .await;
-                let success = codex_item_success(item);
+                let success = item["status"] == "completed";
                 let error_message = if success {
                     None
                 } else {
@@ -14474,10 +14838,10 @@ let stream_key = stream_key.as_str();
                 };
                 let tool_result = codex_public_collaboration_result(item, success);
                 emitter.tool_completed(
-                    &item_id,
+                    item_id,
                     codex_tool_execution_outcome(tool_result, success, error_message, None),
                 );
-                self.complete_subagent_tool_calls(stream_key, std::slice::from_ref(&item_id))
+                self.complete_subagent_tool_calls(stream_key, &cards.ids)
                     .await;
             }
             _ => {}
@@ -14851,7 +15215,7 @@ let stream_key = stream_key.as_str();
                 stream.provider_supersessions_this_turn = 0;
                 stream.supersession_warning_emitted = false;
                 stream.pending_message_metadata = None;
-                stream.waiting_for_command_turn = None;
+                stream.waiting_for_tool_turn = None;
                 stream.background_work_failed = false;
                 let progress = ToolProgressData {
                     tool_call_id: stream.progress_tool_call_id.to_string(),
@@ -15154,18 +15518,14 @@ let stream_key = stream_key.as_str();
 
         if interrupted {
             emitter.operation_cancelled("Operation cancelled");
-        } else {
+        } else if turn_status == "failed" {
+            let message = params
+                .pointer("/turn/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Codex turn failed");
+            emitter.cancel_pending_foreground_tools(message);
             emitter.typing_status_changed(false);
-            if turn_status == "failed" {
-                let message = params
-                    .get("turn")
-                    .and_then(|v| v.get("error"))
-                    .and_then(|v| v.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Codex turn failed")
-                    .to_string();
-                emitter.backend_error(&message);
-            }
+            emitter.backend_error(message);
         }
         tracing::debug!(
             status = turn_status,
@@ -15185,12 +15545,16 @@ let stream_key = stream_key.as_str();
             .state
             .with(move |state| {
                 let stream = state.subagent_streams.get_mut(&key)?;
-                let (turn_status, command_turn) = match &event {
-                    CodexChildCompletion::Command(turn_id) => {
-                        if stream.waiting_for_command_turn.as_ref() != Some(turn_id) {
+                let (turn_status, successful_turn) = match &event {
+                    CodexChildCompletion::ToolSettled(turn_id) => {
+                        let waiting = stream.waiting_for_tool_turn.as_ref()?;
+                        // A later turn can also be waiting on an earlier
+                        // foreground card. Recheck the current owner, never
+                        // apply the old receipt's status to that turn.
+                        if waiting != turn_id && !stream.emitter.is_typing() {
                             return None;
                         }
-                        ("completed", Some(turn_id))
+                        ("completed", Some(waiting))
                     }
                     CodexChildCompletion::Succeeded(id) => ("completed", Some(id)),
                     CodexChildCompletion::Failed => ("failed", None),
@@ -15202,7 +15566,17 @@ let stream_key = stream_key.as_str();
                         ("cancelled", None)
                     }
                 };
-                let has_background_work = command_turn.is_some_and(|turn_id| {
+                if let Some(turn_id) = successful_turn {
+                    // Native stdout can report turn/completed before the rollout
+                    // reader delivers a foreground tool's owning cell terminal.
+                    if !stream.emitter.open_foreground_tool_ids().is_empty() {
+                        stream.waiting_for_tool_turn = Some(turn_id.clone());
+                        tracing::info!("Deferring Codex child idle until foreground tools settle");
+                        return None;
+                    }
+                    stream.emitter.typing_status_changed(false);
+                }
+                let has_background_work = successful_turn.is_some_and(|turn_id| {
                     state.outstanding_command_executions.iter().any(|((thread_id, _), command)| {
                         thread_id == &key && &command.turn_id == turn_id
                     })
@@ -15212,20 +15586,20 @@ let stream_key = stream_key.as_str();
                 } else {
                     turn_status
                 };
-                if !matches!(event, CodexChildCompletion::Command(_) | CodexChildCompletion::OwnerExit) {
+                if !matches!(event, CodexChildCompletion::ToolSettled(_) | CodexChildCompletion::OwnerExit) {
                     eprintln!(
                         "TYDE CODEX CHILD TURN TERMINAL provider_status={turn_status} background_work_failed={} has_background_work={has_background_work} terminal_status={terminal_status}",
                         stream.background_work_failed,
                     );
                 }
                 if has_background_work {
-                    stream.waiting_for_command_turn = command_turn.cloned();
+                    stream.waiting_for_tool_turn = successful_turn.cloned();
                     tracing::info!("Deferring native spawn terminal until child background work completes");
                     return None;
                 }
                 stream.native_work_started = true;
                 stream.background_work_failed = false;
-                stream.waiting_for_command_turn = None;
+                stream.waiting_for_tool_turn = None;
                 state.native_subagent_tool_call_ids.remove(&stream.spawn_item_id);
                 let status = match terminal_status {
                     "completed" => protocol::SubAgentProgressStatus::Completed,
@@ -16278,34 +16652,43 @@ let stream_key = stream_key.as_str();
                     .await;
             }
             "fileChange" => {
-                let item_id = self
-                    .tool_call_started_id(params, item_id.unwrap_or("tool-call"), "file_change")
-                    .await;
                 let file_changes = parse_codex_file_changes(item);
                 if file_changes.is_empty() {
                     return;
                 }
-
+                let Some(provider_id) = item_id.filter(|id| !id.trim().is_empty()) else {
+                    self.fail_rollout_tracking("Codex file change declaration omitted its item ID")
+                        .await;
+                    return;
+                };
+                let item_id = self
+                    .tool_call_started_id(params, provider_id, "file_change")
+                    .await;
                 let total = file_changes.len();
-                let call_ids = file_changes
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, _)| codex_file_change_call_id(&item_id, idx, total))
+                let call_ids = (0..total)
+                    .map(|idx| codex_file_change_call_id(&item_id, idx, total))
                     .collect::<Vec<_>>();
-
-                {
-                    {
-                        let call_ids = call_ids.clone();
-                        self.state
-                            .with(move |state| {
-                                state
-                                    .file_change_call_ids
-                                    .insert(item_id.clone(), call_ids.clone());
-                            })
-                            .await
-                    }
-                }
-
+                let provider_id = provider_id.to_owned();
+                let cards = CodexToolCards {
+                    kind: item_type.to_owned(),
+                    ids: call_ids.clone(),
+                    paths: file_changes.iter().map(|file| file.path.clone()).collect(),
+                };
+                self.state
+                    .with(move |state| {
+                        let key = (
+                            notification_thread_id.unwrap_or_else(|| state.thread_id.clone()),
+                            provider_id,
+                        );
+                        let call = state
+                            .tool_call_identities
+                            .pending
+                            .get_mut(&key)
+                            .and_then(VecDeque::back_mut)
+                            .expect("newly declared root file change");
+                        call.cards = Some(cards);
+                    })
+                    .await;
                 self.track_tool_requests(call_ids.clone()).await;
                 for (change, call_id) in file_changes.into_iter().zip(call_ids) {
                     self.emit_modify_file_request(
@@ -16863,14 +17246,14 @@ let stream_key = stream_key.as_str();
             }
             "commandExecution" => {
                 let provider_item_id = item_id.unwrap_or("item");
-                let item_id = self
-                    .tool_call_completed_id(params, provider_item_id, "run_command")
-                    .await;
                 let Some((background_command, _)) =
                     self.take_command_receipt(params, provider_item_id).await
                 else {
                     return;
                 };
+                let item_id = self
+                    .tool_call_completed_id(params, provider_item_id, "run_command")
+                    .await;
                 self.warn_codex_raw_contract_drift_once_if_needed().await;
                 let exit_code = item.get("exitCode").and_then(Value::as_i64).unwrap_or(-1) as i32;
                 let output = item
@@ -16902,23 +17285,17 @@ let stream_key = stream_key.as_str();
                 }
             }
             "fileChange" => {
-                let item_id = self
-                    .tool_call_completed_id(params, item_id.unwrap_or("item"), "file_change")
-                    .await;
-                let success = item.get("status").and_then(Value::as_str) == Some("completed");
-                let known_call_ids = {
-                    {
-                        let item_id = item_id.clone();
-                        self.state
-                            .with(move |state| {
-                                state
-                                    .file_change_call_ids
-                                    .remove(&item_id)
-                                    .unwrap_or_default()
-                            })
-                            .await
-                    }
+                let Some(provider_id) = item_id.filter(|id| !id.trim().is_empty()) else {
+                    self.fail_rollout_tracking("Codex file change receipt omitted its item ID")
+                        .await;
+                    return;
                 };
+                let call = self
+                    .completed_tool_occurrence(params, provider_id, "file_change")
+                    .await;
+                let item_id = call.canonical_id;
+                let success = item.get("status").and_then(Value::as_str) == Some("completed");
+                let known_call_ids = call.cards.map(|cards| cards.ids).unwrap_or_default();
                 let file_changes = parse_codex_file_changes(item);
                 if let (Some(thread_id), Some(turn_id)) = (
                     extract_notification_thread_id(params),
@@ -17563,7 +17940,7 @@ let stream_key = stream_key.as_str();
                                             terminated_turns: VecDeque::new(),
                                             terminated_turn_awaiting_replacement: None,
                                             completed_turn_ids: HashSet::new(),
-                                            waiting_for_command_turn: None,
+                                            waiting_for_tool_turn: None,
                                             native_work_started: false,
                                             background_work_failed: false,
                                             generated_identity_epoch:
@@ -17692,10 +18069,10 @@ let stream_key = stream_key.as_str();
                 stream
                     .emitter
                     .operation_cancelled("Codex child owner exited with an open response");
-            } else if stream.active_turn_id.is_some() {
+            } else if stream.active_turn_id.is_some() || stream.emitter.is_typing() {
                 stream
                     .emitter
-                    .operation_cancelled("Parent agent turn ended before the sub-agent completed");
+                    .operation_cancelled("Parent agent ended before the sub-agent completed");
             } else {
                 tracing::debug!(
                     "Retaining completed Codex child without cancellation during parent teardown"
@@ -17966,7 +18343,6 @@ let stream_key = stream_key.as_str();
                     state.model_token_usage_by_turn.remove(&turn_id);
                 }
                 state.pending_request = None;
-                state.file_change_call_ids.clear();
                 if turn_status == "interrupted" {
                     state.pending_async_questions.clear();
                     let interrupted_tool_call_ids = state
@@ -19423,6 +19799,75 @@ fn is_codex_response_side_notification(method: &str) -> bool {
         || method == "error"
 }
 
+fn child_tool_identity_error(item: &Value, terminal: bool) -> Option<&'static str> {
+    if item
+        .get("id")
+        .and_then(Value::as_str)
+        .is_none_or(|id| id.trim().is_empty())
+    {
+        return Some("Codex child tool declaration omitted its item ID");
+    }
+    if codex_child_tool_name(item).is_none() {
+        return Some("Codex child tool omitted its operation name");
+    }
+    match item["type"].as_str()? {
+        "fileChange" => {
+            let Some(changes) = item.get("changes").and_then(Value::as_array) else {
+                return Some("Codex child file change omitted its change array");
+            };
+            let mut paths = HashSet::new();
+            for change in changes {
+                let path = change.get("path").and_then(Value::as_str);
+                if !path.is_some_and(|path| !path.trim().is_empty() && paths.insert(path))
+                    || !matches!(
+                        change.pointer("/kind/type").and_then(Value::as_str),
+                        Some("add" | "delete" | "update")
+                    )
+                    || !change.get("diff").is_some_and(Value::is_string)
+                {
+                    return Some("Codex child file change has an invalid path, kind or diff");
+                }
+            }
+            if terminal
+                && !matches!(
+                    item["status"].as_str(),
+                    Some("completed" | "failed" | "declined")
+                )
+            {
+                return Some("Codex child file change omitted its terminal status");
+            }
+        }
+        "collabToolCall" | "collabAgentToolCall"
+            if terminal
+                && !matches!(
+                    item["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled" | "interrupted")
+                ) =>
+        {
+            return Some("Codex child collaboration receipt omitted its terminal status");
+        }
+        _ => {}
+    }
+    None
+}
+
+fn codex_child_tool_name(item: &Value) -> Option<&str> {
+    let kind = item.get("type")?.as_str()?;
+    Some(match kind {
+        "imageGeneration" => "generate_image",
+        "webSearch" => "web_search",
+        "imageView" => "view_image",
+        "sleep" => "sleep",
+        "commandExecution" => "run_command",
+        "fileChange" => "file_change",
+        "collabToolCall" | "collabAgentToolCall" | "mcpToolCall" | "dynamicToolCall" => item
+            .get("tool")?
+            .as_str()
+            .filter(|name| !name.trim().is_empty())?,
+        _ => return None,
+    })
+}
+
 fn is_codex_provider_tool_item_type(item_type: &str) -> bool {
     matches!(
         item_type,
@@ -20722,6 +21167,82 @@ fn unix_now_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CodexReceiptOrder {
+    CellBeforeRequests,
+    ChildTurnBeforeCell,
+    ChildTurnBeforeFiles,
+}
+
+#[cfg(feature = "test-support")]
+impl CodexReceiptOrder {
+    fn should_hold(self, event: &CodexInbound, root: &str, holding: bool) -> bool {
+        match (self, event) {
+            (Self::CellBeforeRequests, CodexInbound::Notification { method, params }) => {
+                holding
+                    || (method == "item/started"
+                        && matches!(
+                            params.pointer("/item/type").and_then(Value::as_str),
+                            Some("mcpToolCall" | "dynamicToolCall")
+                        ))
+            }
+            (Self::ChildTurnBeforeCell, CodexInbound::RolloutTrace(_)) => true,
+            (Self::ChildTurnBeforeFiles, CodexInbound::Notification { method, params }) => {
+                method == "item/completed"
+                    && extract_notification_thread_id(params).is_some_and(|thread| thread != root)
+                    && params.pointer("/item/type").and_then(Value::as_str) == Some("fileChange")
+            }
+            _ => false,
+        }
+    }
+
+    async fn releases(self, event: &CodexInbound, root: &str, inner: &CodexInner) -> bool {
+        match (self, event) {
+            (
+                Self::CellBeforeRequests,
+                CodexInbound::RolloutTrace(CodexRolloutTraceEvent::CodeCellEnded { owner }),
+            ) if owner.thread_id == root => {
+                let owner = owner.clone();
+                let proof = inner
+                    .state
+                    .with(move |state| {
+                        let calls = state.code_cell_tools.get(&owner)?;
+                        if calls.len() != 2
+                            || calls.iter().any(|id| {
+                                state.tool_call_identities.occurrence_counts.contains_key(&(
+                                    owner.thread_id.clone(),
+                                    owner.turn_id.clone(),
+                                    id.clone(),
+                                ))
+                            })
+                        {
+                            return None;
+                        }
+                        Some(
+                            calls
+                                .iter()
+                                .map(|id| {
+                                    format!("codex:{}:{}:{id}", owner.thread_id, owner.turn_id)
+                                })
+                                .collect(),
+                        )
+                    })
+                    .await;
+                proof.is_some_and(|ids| inner.rpc.early_cell_calls.set(ids).is_ok())
+            }
+            (
+                Self::ChildTurnBeforeCell | Self::ChildTurnBeforeFiles,
+                CodexInbound::Notification { method, params },
+            ) => {
+                method == "turn/completed"
+                    && extract_notification_thread_id(params).is_some_and(|thread| thread != root)
+            }
+            _ => false,
+        }
+    }
+}
+
 enum CodexInbound {
     Resume {
         session_id: String,
@@ -20756,6 +21277,8 @@ enum CodexRolloutTraceEvent {
         tool_call_id: String,
     },
     ToolEnded {
+        thread_id: String,
+        turn_id: String,
         tool_call_id: String,
     },
     CodeCellEnded {
@@ -20776,8 +21299,8 @@ fn codex_rollout_trace_event(line: &[u8]) -> Result<Option<CodexRolloutTraceEven
         .get("schema_version")
         .and_then(Value::as_u64)
         .ok_or("rollout trace record missing unsigned schema_version")?;
-    // Schema 2 adds history acceptance; code-cell ownership events are unchanged.
-    if !matches!(schema_version, 1 | 2) {
+    // Schemas 1–3 share the tool and terminal code-cell ownership fields.
+    if !matches!(schema_version, 1..=3) {
         return Err(format!(
             "unsupported rollout trace schema_version {schema_version}"
         ));
@@ -20796,24 +21319,35 @@ fn codex_rollout_trace_event(line: &[u8]) -> Result<Option<CodexRolloutTraceEven
                 .and_then(Value::as_str)
                 == Some("code_cell") =>
         {
-            let owner = codex_rollout_code_cell_key(&record, payload)?;
-            let tool_call_id = payload
-                .get("tool_call_id")
-                .and_then(Value::as_str)
-                .ok_or("tool_call_started record missing tool_call_id")?
-                .to_owned();
+            let requester = &payload["requester"];
+            let owner = codex_rollout_code_cell_key(&record, requester)?;
+            let tool_call_id = rollout_id(payload, "tool_call_id")?;
             Ok(Some(CodexRolloutTraceEvent::ToolStarted {
                 owner,
                 tool_call_id,
             }))
         }
         "tool_call_ended" => {
-            let tool_call_id = payload
-                .get("tool_call_id")
-                .and_then(Value::as_str)
-                .ok_or("tool_call_ended record missing tool_call_id")?
-                .to_owned();
-            Ok(Some(CodexRolloutTraceEvent::ToolEnded { tool_call_id }))
+            let thread_id = rollout_id(&record, "thread_id")?;
+            let turn_id = rollout_id(&record, "codex_turn_id")?;
+            let tool_call_id = rollout_id(payload, "tool_call_id")?;
+            // Schema 3 reports an abort before code_cell_ended, without a
+            // tool result. The owning cell still owes that card cancellation.
+            if schema_version == 3 {
+                match payload.get("status").and_then(Value::as_str) {
+                    Some("aborted") => {
+                        tracing::debug!("Codex aborted tool retains its code-cell owner");
+                        return Ok(None);
+                    }
+                    Some("completed" | "failed" | "cancelled") => {}
+                    _ => return Err("schema 3 tool_call_ended requires a terminal status".into()),
+                }
+            }
+            Ok(Some(CodexRolloutTraceEvent::ToolEnded {
+                thread_id,
+                turn_id,
+                tool_call_id,
+            }))
         }
         "code_cell_ended" => Ok(Some(CodexRolloutTraceEvent::CodeCellEnded {
             owner: codex_rollout_code_cell_key(&record, payload)?,
@@ -20822,31 +21356,20 @@ fn codex_rollout_trace_event(line: &[u8]) -> Result<Option<CodexRolloutTraceEven
     }
 }
 
-fn codex_rollout_code_cell_key(
-    record: &Value,
-    payload: &Value,
-) -> Result<CodexCodeCellKey, String> {
-    let runtime_cell_id = payload
-        .get("runtime_cell_id")
-        .or_else(|| {
-            payload
-                .get("requester")
-                .and_then(|requester| requester.get("runtime_cell_id"))
-        })
+fn rollout_id(record: &Value, field: &str) -> Result<String, String> {
+    record
+        .get(field)
         .and_then(Value::as_str)
-        .ok_or("rollout trace record missing runtime_cell_id")?;
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("rollout trace requires a nonblank {field}"))
+}
+
+fn codex_rollout_code_cell_key(record: &Value, cell: &Value) -> Result<CodexCodeCellKey, String> {
     Ok(CodexCodeCellKey {
-        thread_id: record
-            .get("thread_id")
-            .and_then(Value::as_str)
-            .ok_or("rollout trace record missing thread_id")?
-            .to_owned(),
-        turn_id: record
-            .get("codex_turn_id")
-            .and_then(Value::as_str)
-            .ok_or("rollout trace record missing codex_turn_id")?
-            .to_owned(),
-        runtime_cell_id: runtime_cell_id.to_owned(),
+        thread_id: rollout_id(record, "thread_id")?,
+        turn_id: rollout_id(record, "codex_turn_id")?,
+        runtime_cell_id: rollout_id(cell, "runtime_cell_id")?,
     })
 }
 
@@ -20868,36 +21391,42 @@ async fn read_codex_rollout_trace(
 ) -> Result<(), String> {
     let mut entries = tokio::fs::read_dir(root)
         .await
-        .map_err(|error| format!("failed to read {}: {error}", root.display()))?;
+        .map_err(|error| format!("failed to read rollout directory: {error}"))?;
+    let mut seen = 0;
     while let Some(entry) = entries
         .next_entry()
         .await
-        .map_err(|error| format!("failed to enumerate {}: {error}", root.display()))?
+        .map_err(|error| format!("failed to enumerate rollout directory: {error}"))?
     {
         let trace_path = entry.path().join("trace.jsonl");
-        let Ok(metadata) = tokio::fs::metadata(&trace_path).await else {
-            continue;
+        let metadata = match tokio::fs::metadata(&trace_path).await {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !cursors.contains_key(&trace_path) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(format!("failed to inspect rollout trace: {error}")),
         };
+        seen += 1;
         let cursor = cursors.entry(trace_path.clone()).or_default();
         if metadata.len() < cursor.offset {
-            return Err(format!(
-                "rollout trace was truncated after Tyde read it: {}",
-                trace_path.display()
-            ));
+            return Err("rollout trace was truncated after Tyde read it".into());
         }
         if metadata.len() == cursor.offset {
             continue;
         }
         let mut file = tokio::fs::File::open(&trace_path)
             .await
-            .map_err(|error| format!("failed to open {}: {error}", trace_path.display()))?;
+            .map_err(|error| format!("failed to open rollout trace: {error}"))?;
         file.seek(SeekFrom::Start(cursor.offset))
             .await
-            .map_err(|error| format!("failed to seek {}: {error}", trace_path.display()))?;
+            .map_err(|error| format!("failed to seek rollout trace: {error}"))?;
         let bytes_read = file
             .read_to_end(&mut cursor.buffered)
             .await
-            .map_err(|error| format!("failed to read {}: {error}", trace_path.display()))?;
+            .map_err(|error| format!("failed to read rollout trace: {error}"))?;
         cursor.offset = cursor.offset.saturating_add(bytes_read as u64);
         while let Some(newline) = cursor.buffered.iter().position(|byte| *byte == b'\n') {
             let mut line = cursor.buffered.drain(..=newline).collect::<Vec<_>>();
@@ -20911,6 +21440,9 @@ async fn read_codex_rollout_trace(
                 return Ok(());
             }
         }
+    }
+    if seen != cursors.len() {
+        return Err("an established Codex rollout trace disappeared".into());
     }
     Ok(())
 }
@@ -20930,6 +21462,9 @@ fn codex_mcp_config_overrides(startup_mcp_servers: &[StartupMcpServer]) -> Vec<S
             continue;
         }
         let base = format!("mcp_servers.{name}");
+        if server.supports_parallel_tool_calls {
+            overrides.push(format!("{base}.supports_parallel_tool_calls=true"));
+        }
         if name == REVIEW_FEEDBACK_MCP_SERVER_NAME {
             for tool in [
                 "propose_review_comment",
@@ -21510,6 +22045,10 @@ struct CodexRpc {
     inbound: mpsc::UnboundedSender<CodexInbound>,
     stdout_task: JoinHandle<()>,
     stderr_task: JoinHandle<()>,
+    #[cfg(feature = "test-support")]
+    receipt_order: tokio::sync::watch::Sender<Option<CodexReceiptOrder>>,
+    #[cfg(feature = "test-support")]
+    early_cell_calls: std::sync::OnceLock<HashSet<String>>,
     rollout_trace_task: Option<JoinHandle<()>>,
     rollout_trace_root: Option<tempfile::TempDir>,
     tool_catalog: Option<tempfile::NamedTempFile>,
@@ -21753,6 +22292,10 @@ impl CodexRpc {
                 inbound: inbound_tx,
                 stdout_task,
                 stderr_task,
+                #[cfg(feature = "test-support")]
+                receipt_order: tokio::sync::watch::channel(None).0,
+                #[cfg(feature = "test-support")]
+                early_cell_calls: std::sync::OnceLock::new(),
                 rollout_trace_task,
                 rollout_trace_root,
                 tool_catalog,
@@ -22234,6 +22777,75 @@ struct CodexSteer {
 
 struct CodexInterrupt {
     reply: oneshot::Sender<bool>,
+}
+
+#[cfg(feature = "test-support")]
+impl CodexBackend {
+    pub fn order_next_receipts(&self, order: CodexReceiptOrder) {
+        let handle = self.compaction_handle.lock().expect("Codex command handle");
+        let rpc = &handle.as_ref().expect("live session").inner.rpc;
+        assert!(rpc.receipt_order.send_replace(Some(order)).is_none());
+    }
+
+    pub fn early_cell_calls_for_test(&self) -> HashSet<String> {
+        let handle = self.compaction_handle.lock().expect("Codex command handle");
+        handle
+            .as_ref()
+            .expect("live session")
+            .inner
+            .rpc
+            .early_cell_calls
+            .get()
+            .expect("one owning cell must end before either typed start")
+            .clone()
+    }
+
+    pub async fn observed_trace_root_for_test(&self, card: &str) -> PathBuf {
+        let handle = self
+            .compaction_handle
+            .lock()
+            .expect("Codex command handle")
+            .clone()
+            .expect("live session");
+        let card = card.to_owned();
+        let observed = handle
+            .inner
+            .state
+            .when(
+                move |state| {
+                    state.transport_closed
+                        || state.code_cell_tools.iter().any(|(owner, tools)| {
+                            owner.thread_id == state.thread_id
+                                && tools.iter().any(|id| {
+                                    state
+                                        .tool_call_identities
+                                        .pending
+                                        .get(&(owner.thread_id.clone(), id.clone()))
+                                        .is_some_and(|calls| {
+                                            calls.iter().any(|call| {
+                                                call.turn_id == owner.turn_id
+                                                    && call.canonical_id == card
+                                            })
+                                        })
+                                })
+                        })
+                },
+                |state| !state.transport_closed,
+            )
+            .await
+            .expect("rollout reader observation");
+        assert!(
+            observed,
+            "ownership tracking stopped before the held call was observed"
+        );
+        let root = handle
+            .inner
+            .rpc
+            .rollout_trace_root
+            .as_ref()
+            .expect("private session trace");
+        root.path().to_owned()
+    }
 }
 
 impl CodexBackend {
@@ -23277,14 +23889,23 @@ fn spawn_codex_subagent_event_bridge(
 ) {
     crate::backend::subprocess::spawn(async move {
         let mut normalization_failures = HashMap::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut events = EventStream::new_backend(rx);
         while let Some(raw) = raw_rx.recv().await {
-            if let Some(usage) = model_request_token_usage_from_raw(&raw) {
-                if model_usage_tx.send(usage).is_err() {
-                    break;
+            let live = forward_codex_backend_stream_event(raw, &tx, &mut normalization_failures);
+            while let Ok(event) = events.try_recv_backend() {
+                let dispatched = match event {
+                    BackendEvent::Chat(chat) => event_tx.send(chat).is_ok(),
+                    BackendEvent::ModelRequestTokenUsage(usage) => {
+                        model_usage_tx.send(usage).is_ok()
+                    }
+                    BackendEvent::Compaction(_) | BackendEvent::ResumeReplayComplete(_) => continue,
+                };
+                if !dispatched {
+                    return;
                 }
-                continue;
             }
-            if !forward_codex_backend_event(raw, &event_tx, &mut normalization_failures) {
+            if !live {
                 break;
             }
         }
@@ -23330,28 +23951,6 @@ fn forward_codex_backend_stream_event(
         .send(BackendEvent::Chat(event.chat_event))
         .is_err()
     {
-        return false;
-    }
-    !event.terminal
-}
-
-fn forward_codex_backend_event(
-    raw: Value,
-    events_tx: &mpsc::UnboundedSender<ChatEvent>,
-    normalization_failures: &mut HashMap<String, PendingToolNormalizationFailure>,
-) -> bool {
-    if model_request_token_usage_from_raw(&raw).is_some() {
-        return true;
-    }
-    let Some(event) = codex_backend_event_from_raw(&raw, normalization_failures) else {
-        return true;
-    };
-    if let Some(error) = event.normalization_error
-        && events_tx.send(error).is_err()
-    {
-        return false;
-    }
-    if events_tx.send(event.chat_event).is_err() {
         return false;
     }
     !event.terminal

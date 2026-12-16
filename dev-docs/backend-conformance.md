@@ -2570,19 +2570,32 @@ by `53466da71cb2071a61eae2a1a63b8ea8233fd18b` (2026-09-02). Codex commit
 `5b792948f9414288b9196ae0559f218439affe20`, committed 2026-10-23 at 00:45:20 UTC,
 bumped the raw trace schema to 2 when adding accepted-history records. The
 `tool_call_started`, `tool_call_ended` and terminal `code_cell_ended` ownership
-fields consumed here did not change. Both known schemas therefore use the same
-ownership projection; unknown or malformed schema versions still fail explicitly.
+fields consumed here did not change. Codex 0.177.1 writes schema 3 with the
+same thread, turn, runtime cell and tool identifiers on those events. Rejecting
+it stopped ownership tracking even for a successful background Stop. In schema
+3 an abandoned await gets `tool_call_ended` with status `aborted` before
+`code_cell_ended`, without a tool result. The cell retains ownership until
+its terminal so the outstanding card is cancelled once on its own stream.
+Unknown or malformed versions fail explicitly.
 Neither turn completion nor a yielded code cell sweeps genuinely active work.
 
-`real_codex_abandoned_agent_await` crosses the production Backend and real Codex
-MCP transport. It holds an await response at the fixture, confirms request
-admission through another MCP call, and explicitly cancels the owning code cell with native
-`functions.wait(terminate:true)` before that response. It requires exactly one cancellation and a final
-reply followed by backend idle. A second turn keeps an awaited request active
-until explicit fixture release, then requires normal completion and idle. This
-replaces the old 75-second child sleep, one-second admission guess and ten-second
-settlement threshold with event/state synchronization. Only Codex exposes the
-code-mode ownership trace this provider-specific scenario exercises.
+`real_codex_abandoned_agent_await` holds two concurrent awaits on each of
+the parent and a native child. Codex receives the host's declared parallel
+MCP capability so an admission probe can confirm both calls are held before
+`functions.wait(terminate:true)`. Reader barriers deliver the real cell
+terminal before the parent's typed calls and after the native child's turn
+terminal. Both streams must show the watched agent, Running and Stopped
+progress, and exactly one cancellation per await before idle. The same
+child must then run a command successfully. A genuinely awaited call must
+stay active until fixture release and succeed. Require clean shutdown,
+then remove the fixture's private trace during a held call in a fresh session.
+Expect one actionable error, cancellation before idle, stream closure and
+rejection of new input. Only Codex exposes this code-mode ownership trace.
+
+`real_codex_late_child_patch` uses a native fork so Codex reports typed
+file changes. Hold the child's actual patch receipt until its turn terminal.
+Both files must exist and their exact cards must each report the right
+line count once before idle, with one successful parent spawn terminal.
 
 ## Codex rejected code batches and post-terminal control
 

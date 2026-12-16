@@ -437,9 +437,9 @@ impl<B: Backend> ServerHandler for Endpoint<B> {
         if self.surface == Surface::Await && *self.service.await_held.borrow() {
             definitions.push((
                 "await_admitted",
-                "Return once the pending agent await has entered the MCP server.",
-                json!({}),
-                vec![],
+                "Return once this many agent awaits have entered the MCP server.",
+                json!({"count":{"type":"integer","minimum":1}}),
+                vec!["count"],
             ));
         }
         let tools = definitions
@@ -488,10 +488,11 @@ impl<B: Backend> ServerHandler for Endpoint<B> {
                     Ok(json!({"status":"queued"}))
                 }
                 "await_admitted" if self.surface == Surface::Await => {
+                    let required = args["count"].as_u64().ok_or("missing admission count")?;
                     self.service
                         .await_started
                         .subscribe()
-                        .wait_for(|count| *count > 0)
+                        .wait_for(|count| *count >= required)
                         .await
                         .map_err(|error| error.to_string())?;
                     Ok(json!({"admitted": true}))

@@ -11615,27 +11615,7 @@ async fn real_native_child_followup_after_parent_interrupt<B: Backend>(host: &mu
     );
     let next = ask(host, &parent, &task).await;
     assert_final_text_contains(&next, "PARENT_DONE");
-    let assert_original_progress = |turn: &Turn| {
-        use protocol::SubAgentProgressStatus::{Completed, Running};
-        assert!(
-            native_subagent_ids(turn).as_slice() == std::slice::from_ref(&original.id),
-            "follow-up must report running work on the original child"
-        );
-        let mut progress = turn.events().iter().filter_map(|event| match event {
-            ChatEvent::ToolProgress(update) if update.tool_call_id == original.tool_use_id => {
-                match &update.update {
-                    ToolProgressUpdate::SubAgent(child) if child.agent_id == original.id => {
-                        Some((child.status, child.completed))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        });
-        assert!(progress.any(|status| status == (Running, false)));
-        assert!(progress.any(|status| status == (Completed, true)));
-    };
-    assert_original_progress(&next);
+    assert_original_progress(&next, &original);
     let child = host
         .observer
         .resumed_child(1, original.events.len(), "child-followup")
@@ -11686,7 +11666,7 @@ async fn real_native_child_followup_after_parent_interrupt<B: Backend>(host: &mu
     // the response to this prompt. Its idle does not answer the follow-up.
     let reused = ask_until_marker_and_idle(host, &parent, &retry, "PARENT_REUSED").await;
     assert_final_text_contains(&reused, "PARENT_REUSED");
-    assert_original_progress(&reused);
+    assert_original_progress(&reused, &original);
     let reused_child = host
         .observer
         .resumed_child(1, child.events.len(), "child-reused")
@@ -12336,6 +12316,27 @@ fn codex_single_subagent_wait_prompt(
         workspace.display(),
         workspace.display(),
     )
+}
+
+fn assert_original_progress(turn: &Turn, original: &ChildObservation) {
+    use protocol::SubAgentProgressStatus::{Completed, Running};
+    assert!(
+        native_subagent_ids(turn).as_slice() == std::slice::from_ref(&original.id),
+        "follow-up must report running work on the original child"
+    );
+    let mut progress = turn.events().iter().filter_map(|event| match event {
+        ChatEvent::ToolProgress(update) if update.tool_call_id == original.tool_use_id => {
+            match &update.update {
+                ToolProgressUpdate::SubAgent(child) if child.agent_id == original.id => {
+                    Some((child.status, child.completed))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    assert!(progress.any(|status| status == (Running, false)));
+    assert!(progress.any(|status| status == (Completed, true)));
 }
 
 fn native_subagent_ids(turn: &Turn) -> Vec<AgentId> {
@@ -15771,25 +15772,26 @@ fn await_child_prompt(child_id: &protocol::AgentId) -> String {
     )
 }
 
-fn gated_child_await_prompt(child_id: &protocol::AgentId, cancel: bool) -> String {
-    let call = if cancel {
-        "const pending = tools[awaitName]({agent_ids});\n\
-         await tools[admitted[0].name]({});\n\
-         await yield_control();\nawait pending;"
+fn gated_child_await_prompt(child_id: &protocol::AgentId, cancel_after: Option<u64>) -> String {
+    let (call, finish, marker) = if let Some(count) = cancel_after {
+        (
+            format!(
+                "const pending = Promise.all([tools[awaitName]({{agent_ids}}), tools[awaitName]({{agent_ids}})]);\n\
+                 await tools[admitted[0].name]({{count: {count}}});\n\
+                 text('BATCH_ADMITTED');\nawait yield_control();\nawait pending;"
+            ),
+            "When the cell yields BATCH_ADMITTED, cancel it with functions.wait terminate:true. \
+             On an earlier automatic yield use functions.wait without terminating. Do not wait \
+             for the held calls to return.",
+            ABANDONED_AWAIT_MARKER,
+        )
     } else {
-        "await tools[awaitName]({agent_ids});"
-    };
-    let finish = if cancel {
-        "When the cell yields, call functions.wait exactly once for that cell with terminate:true. \
-         This explicit native cancellation is mandatory. Do not wait for the pending MCP call."
-    } else {
-        "If the cell yields, use functions.wait to wait for that exact cell's completion. \
-         Never terminate or cancel this awaited cell."
-    };
-    let marker = if cancel {
-        ABANDONED_AWAIT_MARKER
-    } else {
-        AWAITED_MARKER
+        (
+            "await tools[awaitName]({agent_ids});".to_owned(),
+            "If the cell yields, use functions.wait to wait for that exact cell's completion. \
+             Never terminate or cancel this awaited cell.",
+            AWAITED_MARKER,
+        )
     };
     format!(
         "Use exactly one functions.exec code-mode cell to execute this JavaScript:\n\n\
@@ -15804,33 +15806,183 @@ fn gated_child_await_prompt(child_id: &protocol::AgentId, cancel: bool) -> Strin
     )
 }
 
-fn assert_abandoned_await_was_cancelled(turn: &Turn) {
-    let await_request = turn
-        .tool_requests()
-        .find(|request| {
-            turn.declared_name(&request.tool_call_id)
-                .is_some_and(|name| name.contains("tyde_await_agents"))
-        })
-        .unwrap_or_else(|| panic!("{}: missing abandoned await request", turn.label()));
-    let completions = turn
-        .tool_completions()
-        .filter(|completion| completion.tool_call_id == await_request.tool_call_id)
-        .collect::<Vec<_>>();
-    let [completion] = completions.as_slice() else {
-        panic!(
-            "{}: abandoned await has {} completions, expected exactly one",
-            turn.label(),
-            completions.len(),
-        );
-    };
+fn assert_abandoned_awaits_cancelled(turn: &Turn, watched: &AgentId) {
+    let events = turn.events();
     assert!(
-        matches!(&completion.outcome, ToolExecutionOutcome::Cancelled { .. }),
-        "{}: abandoned await must complete as cancellation",
-        turn.label(),
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::StreamEnd(end)
+        if end.message.content.trim() == ABANDONED_AWAIT_MARKER))
     );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            ChatEvent::OperationCancelled(_)
+                | ChatEvent::MessageAdded(protocol::ChatMessage {
+                    sender: MessageSender::Error,
+                    ..
+                })
+        )),
+        "the owning turn must succeed, not cancel its tools through teardown"
+    );
+    let declarations = turn
+        .tool_declarations()
+        .filter(|call| call.name.ends_with("tyde_await_agents"))
+        .map(|call| &call.tool_call_id)
+        .collect::<Vec<_>>();
+    assert_eq!(declarations.len(), 2, "both held awaits must be declared");
+    let requests = turn
+        .tool_requests()
+        .filter(|request| matches!(request.tool_type, ToolRequestType::TydeAwaitAgents { .. }))
+        .map(|request| {
+            assert!(
+                matches!(&request.tool_type, ToolRequestType::TydeAwaitAgents { agent_ids }
+                if agent_ids.as_slice() == std::slice::from_ref(watched))
+            );
+            &request.tool_call_id
+        })
+        .collect::<BTreeSet<_>>();
+    assert!(
+        requests.len() == 2
+            && declarations.iter().all(|id| requests.contains(id))
+            && declarations[0] != declarations[1],
+        "await requests must match both declared IDs"
+    );
+    let idle = events
+        .iter()
+        .position(|event| matches!(event, ChatEvent::TypingStatusChanged(false)))
+        .expect("abandoned batch must settle");
+    for id in requests {
+        let statuses = events[..idle]
+            .iter()
+            .filter_map(|event| {
+                let ChatEvent::ToolProgress(progress) = event else {
+                    return None;
+                };
+                let ToolProgressUpdate::AgentControl(update) = &progress.update else {
+                    return None;
+                };
+                (progress.tool_call_id == *id
+                    && update.progress_kind == AgentControlProgressKind::Await
+                    && matches!(update.agents.as_slice(), [agent] if agent.agent_id == *watched))
+                .then_some(update.status)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            statuses,
+            [
+                AgentControlProgressStatus::Running,
+                AgentControlProgressStatus::Stopped
+            ]
+        );
+        let completions = events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| match event {
+                ChatEvent::ToolExecutionCompleted(end) if end.tool_call_id == *id => {
+                    Some((index, &end.outcome))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(completions.as_slice(), [(index, ToolExecutionOutcome::Cancelled { .. })] if *index < idle),
+            "each abandoned await must be cancelled exactly once before idle"
+        );
+    }
 }
 
 const ABANDONED_AWAIT_MARKER: &str = "TYDE_ABANDONED_AWAIT_FINAL";
+
+#[test]
+#[ignore = "real backend conformance; requires TYDE_RUN_REAL_AI_TESTS=1"]
+fn real_codex_late_child_patch() {
+    use server::backend::codex::CodexReceiptOrder;
+    run_codex_scenario("real_codex_late_child_patch", Profile::codex(), |host| {
+        Box::pin(async move {
+            // Native forks receive typed FileChange items, not raw responses.
+            let ready = launch_prompt();
+            let source = spawn_agent(host, &ready).await;
+            assert_ready_handshake(&collect_turn(host, &source, &ready).await);
+            assert_clean_close(host, &source).await;
+            let parent = fork_agent(host, &source.session_id, &ready).await;
+            assert_ready_handshake(&collect_turn(host, &parent, &ready).await);
+            host.backend_ref()
+                .order_next_receipts(CodexReceiptOrder::ChildTurnBeforeFiles);
+            let prompt = "Call spawn_agent exactly once. Give that worker the following exact task: \
+                Use the native apply_patch tool exactly once to create two files with this single \
+                patch. Do not use shell commands or other tools. Reply PATCHED when it succeeds.\n\
+                *** Begin Patch\n*** Add File: one.txt\n+one\n*** Add File: two.txt\n+one\n+two\n*** End Patch\n\
+                As the parent, call await_agents to wait for the worker. Do not touch files yourself, \
+                replace or close the worker. Reply PATCH_COMPLETE when it has finished.";
+            let mut delegated = ask(host, &parent, prompt).await;
+            assert_final_text_contains(&delegated, "PATCH_COMPLETE");
+            assert_eq!(native_subagent_ids(&delegated).len(), 1);
+            let child = host.observer.completed_children(1).await.remove(0);
+            let terminal = |event: &ChatEvent| {
+                matches!(event, ChatEvent::ToolExecutionCompleted(end)
+                if end.tool_call_id == child.tool_use_id)
+            };
+            if !delegated.events().iter().any(terminal) {
+                collect_control_events_until(host, &mut delegated, terminal).await;
+            }
+            let spawn = delegated
+                .tool_completions()
+                .filter(|end| end.tool_call_id == child.tool_use_id)
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(spawn.as_slice(), [end] if matches!(end.outcome, ToolExecutionOutcome::Succeeded { .. }))
+            );
+            assert_universal_contract(&[delegated]);
+            let mut native = host.turn(prompt);
+            native.events = child.events;
+            assert_no_error_message("late child file receipt", native.events());
+            let idle = native
+                .events()
+                .iter()
+                .position(|event| matches!(event, ChatEvent::TypingStatusChanged(false)))
+                .expect("file edit must release child idle");
+            let cards = native
+                .tool_requests()
+                .filter_map(|request| match &request.tool_type {
+                    ToolRequestType::ModifyFile { file_path, .. } => {
+                        Some((Path::new(file_path), &request.tool_call_id))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(cards.len(), 2, "both file edits must have real cards");
+            for (path, expected) in [("one.txt", "one\n"), ("two.txt", "one\ntwo\n")] {
+                let (_, id) = cards
+                    .iter()
+                    .find(|(file, _)| file.ends_with(path))
+                    .expect("declared file");
+                assert!(
+                    std::fs::read_to_string(host.workspace().join(path))
+                        .is_ok_and(|file| file == expected)
+                );
+                let receipts = native
+                    .events()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, event)| match event {
+                        ChatEvent::ToolExecutionCompleted(end) if end.tool_call_id == **id => {
+                            Some((index, &end.outcome))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    matches!(receipts.as_slice(), [(index, ToolExecutionOutcome::Succeeded {
+                    result: ToolExecutionResult::ModifyFile { lines_added, lines_removed: 0, .. }
+                })] if *index < idle && *lines_added as usize == expected.lines().count()),
+                    "each declared file must receive its own successful line counts once before idle"
+                );
+            }
+            assert_clean_close(host, &parent).await;
+        })
+    });
+}
 
 #[test]
 #[ignore = "real backend conformance; requires TYDE_RUN_REAL_AI_TESTS=1"]
@@ -16073,7 +16225,10 @@ fn real_codex_abandoned_agent_await() {
 
                 let (child_id, child) = host.start_await_child().await;
 
-                let prompt = gated_child_await_prompt(&child_id, true);
+                use server::backend::codex::CodexReceiptOrder;
+                host.backend_ref()
+                    .order_next_receipts(CodexReceiptOrder::CellBeforeRequests);
+                let prompt = gated_child_await_prompt(&child_id, Some(2));
                 send_prompt(host, &agent, &prompt).await;
                 let mut abandoned = host.turn(&prompt);
                 collect_turn_until(host, &mut abandoned, |event| {
@@ -16098,10 +16253,101 @@ fn real_codex_abandoned_agent_await() {
                 })
                 .await;
                 assert_final_text_contains(&abandoned, ABANDONED_AWAIT_MARKER);
-                assert_abandoned_await_was_cancelled(&abandoned);
+                assert_abandoned_awaits_cancelled(&abandoned, &child_id);
+                let early = host.backend_ref().early_cell_calls_for_test();
+                assert!(
+                    abandoned
+                        .tool_requests()
+                        .filter(|request| matches!(
+                            request.tool_type,
+                            ToolRequestType::TydeAwaitAgents { .. }
+                        ))
+                        .all(|request| early.contains(&request.tool_call_id)),
+                    "both declared awaits must belong to the cell delivered before their typed starts"
+                );
+
+                host.backend_ref()
+                    .order_next_receipts(CodexReceiptOrder::ChildTurnBeforeCell);
+
+                let child_task = gated_child_await_prompt(&child_id, Some(4));
+                let delegate = format!(
+                    "Use spawn_agent exactly once with this exact message, including the JavaScript, \
+                     between the delimiters. Do not run the code yourself. Wait for that child, \
+                     keep it open and reply NATIVE_CANCELLED.\n---\n{child_task}\n---"
+                );
+                let mut delegated = ask(host, &agent, &delegate).await;
+                assert_final_text_contains(&delegated, "NATIVE_CANCELLED");
+                assert_eq!(native_subagent_ids(&delegated).len(), 1);
+                let relay = host.observer.completed_children(1).await.remove(0);
+                let mut native = host.turn(&child_task);
+                native.events = relay.events.clone();
+                assert_abandoned_awaits_cancelled(&native, &child_id);
+                let terminal = |event: &ChatEvent| {
+                    matches!(event,
+                    ChatEvent::ToolExecutionCompleted(end) if end.tool_call_id == relay.tool_use_id)
+                };
+                if !delegated.events().iter().any(terminal) {
+                    collect_control_events_until(host, &mut delegated, terminal).await;
+                }
+                let terminals = delegated
+                    .tool_completions()
+                    .filter(|end| end.tool_call_id == relay.tool_use_id)
+                    .collect::<Vec<_>>();
+                assert!(
+                    matches!(terminals.as_slice(), [end] if matches!(
+                        end.outcome, ToolExecutionOutcome::Succeeded { .. }
+                    )),
+                    "native cell cancellation must allow its child to succeed exactly once"
+                );
+                let reused = ask(host, &agent,
+                    "Use followup_task on that same child. Tell it to run 'printf after-abort' \
+                     exactly once. Wait for completion and reply NATIVE_RESUMED. Do not spawn or close."
+                ).await;
+                assert_final_text_contains(&reused, "NATIVE_RESUMED");
+                assert_original_progress(&reused, &relay);
+                let resumed = host
+                    .observer
+                    .resumed_child(1, relay.events.len(), "after-abort")
+                    .await;
+                let events = &resumed.events[relay.events.len()..];
+                assert!(
+                    !events.iter().any(|event| matches!(
+                        event,
+                        ChatEvent::OperationCancelled(_)
+                            | ChatEvent::MessageAdded(protocol::ChatMessage {
+                                sender: MessageSender::Error,
+                                ..
+                            })
+                    )),
+                    "reuse must not fail or cancel the native relay"
+                );
+                let commands = events.iter().filter_map(|event| match event {
+                    ChatEvent::ToolRequest(request)
+                        if matches!(&request.tool_type, ToolRequestType::RunCommand { command, .. }
+                            if command.contains("after-abort")) => Some(&request.tool_call_id),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                let [command] = commands.as_slice() else {
+                    panic!("expected one follow-up command")
+                };
+                let results = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        ChatEvent::ToolExecutionCompleted(end) if end.tool_call_id == **command => {
+                            Some(&end.outcome)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    matches!(results.as_slice(), [ToolExecutionOutcome::Succeeded {
+                    result: ToolExecutionResult::RunCommand { exit_code: 0, stdout, .. }
+                }] if stdout.trim() == "after-abort"),
+                    "the original relay must return the follow-up command output once"
+                );
 
                 // An awaited cell still owns its foreground work until the MCP response.
-                let prompt = gated_child_await_prompt(&child_id, false);
+                let prompt = gated_child_await_prompt(&child_id, None);
                 send_prompt(host, &agent, &prompt).await;
                 let mut awaited = host.turn(&prompt);
                 collect_turn_until(host, &mut awaited, |event| {
@@ -16115,7 +16361,7 @@ fn real_codex_abandoned_agent_await() {
                         .any(|event| matches!(event, ChatEvent::TypingStatusChanged(false))),
                     "a genuinely active foreground await must not report idle"
                 );
-                host.wait_for_agent_awaits(2).await;
+                host.wait_for_agent_awaits(5).await;
                 held.send_replace(false);
                 collect_turn_until(host, &mut awaited, |event| {
                     matches!(event, ChatEvent::TypingStatusChanged(false))
@@ -16140,8 +16386,100 @@ fn real_codex_abandoned_agent_await() {
                     if matches!(completion.outcome, ToolExecutionOutcome::Succeeded { .. })),
                     "the genuinely awaited call must succeed exactly once, not be cancelled"
                 );
-                assert_universal_contract(&[launched, child, abandoned, awaited]);
+                assert_universal_contract(&[
+                    launched, child, abandoned, delegated, reused, awaited,
+                ]);
+                assert!(
+                    !host
+                        .protocol_violations()
+                        .iter()
+                        .any(|code| code == "codex_rollout_ownership_unavailable"),
+                    "ownership tracking must survive both cancelled and successful native awaits"
+                );
+                assert!(
+                    !host
+                        .protocol_violations()
+                        .iter()
+                        .any(|code| code == "idle_with_foreground_tool"),
+                    "the backend must close held cards before reporting idle"
+                );
+
                 assert_clean_close(host, &agent).await;
+
+                held.send_replace(true);
+                let agent = spawn_agent(host, &prompt).await;
+                let mut interrupted = host.turn(&prompt);
+                collect_turn_until(host, &mut interrupted, |event| {
+                    matches!(event, ChatEvent::ToolRequest(request)
+                        if matches!(request.tool_type, ToolRequestType::TydeAwaitAgents { .. }))
+                })
+                .await;
+                host.wait_for_agent_awaits(6).await;
+                let card = interrupted
+                    .tool_requests()
+                    .find(|request| {
+                        matches!(request.tool_type, ToolRequestType::TydeAwaitAgents { .. })
+                    })
+                    .expect("active await before losing the private trace")
+                    .tool_call_id
+                    .clone();
+                let root = host.backend_ref().observed_trace_root_for_test(&card).await;
+                let traces = std::fs::read_dir(root)
+                    .expect("private Codex trace directory")
+                    .map(|entry| {
+                        entry
+                            .expect("private session trace entry")
+                            .path()
+                            .join("trace.jsonl")
+                    })
+                    .filter(|path| path.is_file())
+                    .collect::<Vec<_>>();
+                let [trace] = traces.as_slice() else {
+                    panic!("expected one established Codex session trace");
+                };
+                std::fs::remove_file(trace).expect("remove this fixture's own live trace");
+                let closing = host.collect_until_backend_closed().await;
+                held.send_replace(false);
+                let errors = closing
+                    .iter()
+                    .filter_map(|event| match event {
+                        ChatEvent::MessageAdded(message)
+                            if matches!(message.sender, MessageSender::Error) =>
+                        {
+                            Some(&message.content)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    matches!(errors.as_slice(), [message]
+                    if message.contains("ownership tracking stopped") && message.contains("trace storage")),
+                    "trace loss must report only the actionable ownership error"
+                );
+                let idle = closing
+                    .iter()
+                    .position(|event| matches!(event, ChatEvent::TypingStatusChanged(false)))
+                    .expect("trace loss must release foreground work");
+                let completions = closing
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, event)| match event {
+                        ChatEvent::ToolExecutionCompleted(end) if end.tool_call_id == card => {
+                            Some((index, &end.outcome))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert!(
+                    matches!(completions.as_slice(),
+                    [(index, ToolExecutionOutcome::Cancelled { .. })] if *index < idle),
+                    "trace loss must cancel the held card once before idle"
+                );
+                assert!(matches!(
+                    try_send_prompt(host, &agent, &launch_prompt()).await,
+                    SendOutcome::Closed
+                ));
+                host.shutdown().await;
             })
         },
     );
