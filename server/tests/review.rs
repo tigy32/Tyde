@@ -6699,13 +6699,8 @@ async fn review_modes_share_persisted_aspects_and_exact_source_assignments() {
     );
 }
 
-/// Review feedback must reach agent-control coding agents (e.g. an
-/// implementer spawned by a coordinator), while read-only AI reviewers stay
-/// isolated. The server publishes the eligibility on `NewAgent` and enforces
-/// it at delivery, so a rejected target keeps every comment and an accepted
-/// target receives exactly one bundle carrying every comment.
 #[tokio::test]
-async fn review_feedback_reaches_agent_control_child_but_not_reviewer() {
+async fn review_feedback_rejects_children_and_reaches_top_level_author() {
     let fixture = Fixture::new().await;
     let mut client = fixture.connect().await;
     set_default_backend(&mut client, BackendKind::Claude).await;
@@ -6715,6 +6710,12 @@ async fn review_feedback_reaches_agent_control_child_but_not_reviewer() {
     seed_repo(&repo);
 
     let project = create_project(&mut client, &repo).await;
+    let _author_reservation = fixture
+        .reserve_next_mock_launch(
+            "Review Origin",
+            MockScript::new().with_unbounded_echo().with_user_bubbles(),
+        )
+        .await;
     let (author, _session_id) = spawn_idle_project_agent(&mut client, &project).await;
     assert!(
         author.review_recipient,
@@ -6722,10 +6723,7 @@ async fn review_feedback_reaches_agent_control_child_but_not_reviewer() {
     );
 
     let _implementer_reservation = fixture
-        .reserve_next_mock_launch(
-            "Implementer",
-            MockScript::new().with_unbounded_echo().with_user_bubbles(),
-        )
+        .reserve_next_mock_launch("Implementer", MockScript::one(MockTurn::echo()))
         .await;
     let caller = fixture.agent_control_caller(&author.agent_id).await;
     let (failed, spawned) = review_mcp_call(
@@ -6746,8 +6744,8 @@ async fn review_feedback_reaches_agent_control_child_but_not_reviewer() {
     assert_eq!(implementer.parent_agent_id.as_ref(), Some(&author.agent_id));
     assert_eq!(implementer.project_id.as_ref(), Some(&project.id));
     assert!(
-        implementer.review_recipient,
-        "a writable agent-control coding agent must be offered as a review recipient"
+        !implementer.review_recipient,
+        "a writable agent-control coding agent must not be offered as a review recipient"
     );
 
     let _analyst_reservation = fixture
@@ -6822,26 +6820,28 @@ async fn review_feedback_reaches_agent_control_child_but_not_reviewer() {
         "a read-only AI reviewer must never be offered as a review recipient"
     );
 
-    add_comment(&mut client, &review, "First implementer comment.").await;
-    add_comment(&mut client, &review, "Second implementer comment.").await;
+    add_comment(&mut client, &review, "First review comment.").await;
+    add_comment(&mut client, &review, "Second review comment.").await;
 
-    client
-        .review_action(&review.id, submit_to(&reviewer))
-        .await
-        .expect("submit to reviewer");
-    let error = expect_review_error(
-        &mut client,
-        "reviewer target error",
-        ReviewErrorCode::InvalidSubmitTarget,
-    )
-    .await;
-    assert!(!error.fatal);
-    assert!(
-        error.message.contains("cannot receive review feedback"),
-        "the live reviewer must be rejected for eligibility, not as offline: {}",
-        error.message
-    );
-    assert_no_trailing_review_snapshot(&mut client, "reviewer Submit error").await;
+    for child in [&implementer, &reviewer] {
+        client
+            .review_action(&review.id, submit_to(child))
+            .await
+            .expect("submit to child");
+        let error = expect_review_error(
+            &mut client,
+            "child target error",
+            ReviewErrorCode::InvalidSubmitTarget,
+        )
+        .await;
+        assert!(!error.fatal);
+        assert!(
+            error.message.contains("cannot receive review feedback"),
+            "the live child must be rejected for eligibility, not as offline: {}",
+            error.message
+        );
+        assert_no_trailing_review_snapshot(&mut client, "child Submit error").await;
+    }
     let retained = subscribe_review(&mut client, &review.id).await;
     assert!(matches!(retained.status, ReviewStatus::Draft));
     assert_eq!(
@@ -6851,12 +6851,12 @@ async fn review_feedback_reaches_agent_control_child_but_not_reviewer() {
     );
 
     client
-        .review_action(&review.id, submit_to(&implementer))
+        .review_action(&review.id, submit_to(&author))
         .await
-        .expect("submit to implementer");
+        .expect("submit to author");
     let mut cleared = false;
     let mut delivered = None;
-    next_frame_matching_on(&mut client, "implementer receives review", |env| {
+    next_frame_matching_on(&mut client, "author receives review", |env| {
         match env.kind {
             FrameKind::ReviewEvent => {
                 if let Ok(ReviewEventPayload::Cleared { review: done }) = env.parse_payload() {
@@ -6872,8 +6872,8 @@ async fn review_feedback_reaches_agent_control_child_but_not_reviewer() {
                 };
                 if message.content.contains("The user completed a review") {
                     assert_eq!(
-                        env.stream, implementer.instance_stream,
-                        "review feedback reached an agent other than the selected implementer"
+                        env.stream, author.instance_stream,
+                        "review feedback reached an agent other than the selected author"
                     );
                     if let Some(MessageOrigin::Review { review_id }) = &message.origin {
                         assert_eq!(review_id, &review.id);
@@ -6893,8 +6893,8 @@ async fn review_feedback_reaches_agent_control_child_but_not_reviewer() {
     .await;
     let delivered = delivered.expect("delivered review bundle");
     assert!(delivered.contains("The user completed a review with 2 comments."));
-    assert_eq!(delivered.matches("First implementer comment.").count(), 1);
-    assert_eq!(delivered.matches("Second implementer comment.").count(), 1);
+    assert_eq!(delivered.matches("First review comment.").count(), 1);
+    assert_eq!(delivered.matches("Second review comment.").count(), 1);
 }
 
 #[tokio::test]

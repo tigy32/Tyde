@@ -1032,8 +1032,7 @@ fn review_recipients(
 }
 
 /// The recipient a review most plausibly belongs to: the focused chat when it
-/// can receive the review, otherwise the newest eligible agent (an
-/// implementer a coordinator spawned last wins over the coordinator).
+/// can receive the review, otherwise the newest eligible agent.
 fn best_guess_recipient(
     candidates: &[RecipientCandidate],
     focused: Option<&protocol::AgentId>,
@@ -2874,20 +2873,15 @@ pub(crate) mod wasm_tests {
 
         state.agents.update(|agents| {
             agents.push(AgentInfo {
-                review_recipient: true,
                 created_at_ms: 20,
-                ..make_sub_agent(
-                    "Implementer Child",
-                    "a-implementer",
-                    AgentOrigin::AgentControl,
-                    "a-top",
-                )
+                ..make_agent("Second Chat", "a-second", Some("proj-1"))
             });
             agents.push(AgentInfo {
                 created_at_ms: 30,
                 ..make_agent("Other Project", "a-other", Some("proj-2"))
             });
             for (name, id, origin) in [
+                ("Implementer Child", "a-child", AgentOrigin::AgentControl),
                 ("AI Review", "a-reviewer", AgentOrigin::AgentControl),
                 ("Agent", "a-native", AgentOrigin::BackendNative),
                 ("Stats Wiring", "a-workflow", AgentOrigin::Workflow),
@@ -2903,7 +2897,7 @@ pub(crate) mod wasm_tests {
             .query_selector("[data-test=\"review-submit-target\"]")
             .unwrap()
             .unwrap();
-        for hidden in ["a-other", "a-reviewer", "a-native", "a-workflow"] {
+        for hidden in ["a-other", "a-child", "a-reviewer", "a-native", "a-workflow"] {
             assert!(
                 select
                     .query_selector(&format!("option[value=\"existing:{hidden}\"]"))
@@ -2914,7 +2908,7 @@ pub(crate) mod wasm_tests {
         }
         assert_eq!(
             selected_target(&container),
-            "existing:a-implementer",
+            "existing:a-second",
             "the newest eligible agent is the best guess"
         );
         assert!(!send.has_attribute("disabled"));
@@ -2935,12 +2929,12 @@ pub(crate) mod wasm_tests {
         );
 
         let select: web_sys::HtmlSelectElement = select.dyn_into().unwrap();
-        select.set_value("existing:a-implementer");
+        select.set_value("existing:a-second");
         select
             .dispatch_event(&web_sys::Event::new("change").unwrap())
             .unwrap();
         next_tick().await;
-        assert_eq!(selected_target(&container), "existing:a-implementer");
+        assert_eq!(selected_target(&container), "existing:a-second");
 
         // Every offered new-agent option must stay selected, never silently
         // falling back to the best-guess existing agent.
