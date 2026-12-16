@@ -450,6 +450,7 @@ pub fn SessionSettingsControls(
 pub(crate) fn session_settings_views(
     agent_ref: Signal<Option<ActiveAgentRef>>,
     composer: ComposerHandle,
+    read_only: Signal<bool>,
 ) -> (AnyView, AnyView) {
     let state = expect_context::<AppState>();
     let chat_appearance = state.chat_appearance;
@@ -528,6 +529,10 @@ pub(crate) fn session_settings_views(
         let state = state.clone();
         Memo::new(
             move |_| -> Option<(BackendKind, Option<SessionSchemaEntry>)> {
+                // Native relays deliberately have no editable schema.
+                if read_only.get() {
+                    return None;
+                }
                 let (host_id, backend_kind) = current_binding.get()?;
                 if let Some(agent_ref) = agent_ref.get() {
                     let schema = state
@@ -1786,7 +1791,7 @@ mod wasm_tests {
             let agent_ref = Signal::derive(move || agent_state.active_agent.get());
             let composer = state.composer_untracked();
             provide_context(state);
-            session_settings_views(agent_ref, composer).1
+            session_settings_views(agent_ref, composer, Signal::derive(|| false)).1
         })
     }
 
@@ -3140,7 +3145,7 @@ mod wasm_tests {
                     agent_id: AgentId("root".to_owned()),
                 })
             });
-            session_settings_views(agent_ref, composer).1
+            session_settings_views(agent_ref, composer, Signal::derive(|| false)).1
         });
         next_tick().await;
         let badge = query(&container, ".session-task-toggle").unwrap();

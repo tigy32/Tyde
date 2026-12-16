@@ -1885,7 +1885,7 @@ pub fn ChatInput(
     let notice_state = state.clone();
     let chat_appearance = state.chat_appearance;
     let (inline_session_settings, session_settings_footer) =
-        session_settings_views(agent_ref, composer.clone());
+        session_settings_views(agent_ref, composer.clone(), is_readonly.into());
 
     view! {
         <div class="chat-composer">
@@ -5074,6 +5074,10 @@ mod wasm_tests {
         configure(&state, true, true, "redirect this");
         state.agents.update(|agents| {
             agents[0].origin = AgentOrigin::BackendNative;
+            agents[0].backend_kind = BackendKind::Codex;
+        });
+        state.agent_session_schemas.update(|schemas| {
+            schemas.insert(AgentId(AGENT.to_owned()), None);
         });
         let mount_state = state.clone();
         let container = make_container();
@@ -5082,6 +5086,10 @@ mod wasm_tests {
             view! { <ChatInput /> }
         });
         next_tick().await;
+
+        let text = container.text_content().unwrap_or_default();
+        assert!(text.contains("Read-only: native sub-agent"));
+        assert!(!text.contains("settings unavailable"));
 
         let calls = stub_send_recording();
         for (meta, ctrl) in [(true, false), (false, true)] {
