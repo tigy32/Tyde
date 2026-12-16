@@ -4032,12 +4032,33 @@ struct CodexTurnTokenUsage {
     model_context_window: Option<u64>,
 }
 
+enum CodexChildCompletion {
+    Succeeded(String),
+    Failed,
+    Interrupted,
+    Command(String),
+    OwnerExit,
+}
+
+enum CodexChildTurnFailure {
+    Identity,
+    ThreadClosed(Option<String>),
+    MissingId,
+    Terminal(String),
+}
+
+#[derive(Default)]
+struct RejectedCodexChild {
+    awaiting_identity: bool,
+    stopping: HashSet<String>,
+}
+
 struct CodexSubAgentStream {
     relay_events: mpsc::UnboundedSender<ChatEvent>,
     emitter: Arc<TurnEmitter>,
     agent_id: protocol::AgentId,
     spawn_item_id: String,
-    progress_tool_call_id: String,
+    progress_tool_call_id: Arc<str>,
     activity_item_id: Option<String>,
     agent_path: String,
     agent_name: String,
@@ -4063,7 +4084,8 @@ struct CodexSubAgentStream {
     provider_item_tombstones: VecDeque<CodexProviderItemTombstone>,
     terminated_turns: VecDeque<TerminatedCodexTurn>,
     terminated_turn_awaiting_replacement: Option<String>,
-    pending_spawn_terminal_status: Option<String>,
+    completed_turn_ids: HashSet<String>,
+    waiting_for_command_turn: Option<String>,
     native_work_started: bool,
     background_work_failed: bool,
     generated_identity_epoch: u64,
@@ -4074,12 +4096,12 @@ struct CodexSubAgentStream {
 }
 
 impl CodexSubAgentStream {
-    /// Children are retained after their turns for follow-up routing; only
-    /// a spawn whose native turn has not begun or a live turn is running.
+    /// Retaining a child for follow-ups is not itself outstanding work.
     fn has_running_native_work(&self) -> bool {
         !self.native_work_started
             || self.active_turn_id.is_some()
             || self.current_message_id.is_some()
+            || self.waiting_for_command_turn.is_some()
     }
 
     fn has_replaceable_provider_reservation(&self) -> bool {
@@ -4121,10 +4143,7 @@ struct CompletedCodexSubAgentStream {
     agent_name: String,
     name_update_tx: Option<mpsc::UnboundedSender<String>>,
     sender_thread_id: String,
-    pending_message_metadata: Option<PendingCodexMessageMetadata>,
     model_token_usage_by_turn: HashMap<String, CodexTurnTokenUsage>,
-    provider_item_tombstones: VecDeque<CodexProviderItemTombstone>,
-    owner_terminated: bool,
 }
 
 struct FinalizedCodexSubAgentProviderItem {
@@ -4141,10 +4160,7 @@ struct FinalizedCodexSubAgentProviderItem {
     images: Vec<ImageData>,
 }
 
-fn completed_codex_subagent_stream(
-    stream: CodexSubAgentStream,
-    owner_terminated: bool,
-) -> CompletedCodexSubAgentStream {
+fn completed_codex_subagent_stream(stream: CodexSubAgentStream) -> CompletedCodexSubAgentStream {
     CompletedCodexSubAgentStream {
         emitter: stream.emitter,
         agent_id: stream.agent_id,
@@ -4154,10 +4170,7 @@ fn completed_codex_subagent_stream(
         agent_name: stream.agent_name,
         name_update_tx: stream.name_update_tx,
         sender_thread_id: stream.sender_thread_id,
-        pending_message_metadata: stream.pending_message_metadata,
         model_token_usage_by_turn: stream.model_token_usage_by_turn,
-        provider_item_tombstones: stream.provider_item_tombstones,
-        owner_terminated,
     }
 }
 
@@ -4186,6 +4199,11 @@ struct CodexBackgroundCommand {
     description: Option<String>,
 }
 
+enum CodexBackgroundStop {
+    Requested(String),
+    Accepted(String),
+}
+
 struct CodexBackgroundWake {
     tool_call_id: String,
     task_id: String,
@@ -4199,6 +4217,7 @@ struct CodexBackgroundCommandResult {
     description: Option<String>,
     exit_code: i32,
     output: String,
+    receipt_error: Option<&'static str>,
 }
 
 /// A `commandExecution` item between `item/started` and `item/completed`.
@@ -4285,6 +4304,8 @@ impl CodexBackgroundCommand {
 enum CodexNotificationOwner {
     Parent,
     LiveChild { thread_id: String },
+    InactiveChildTurn { thread_id: String },
+    RejectedChild { thread_id: String },
     CompletedChild { thread_id: String },
     Descendant { ancestor_thread_id: String },
     Unknown { thread_id: Option<String> },
@@ -4328,7 +4349,7 @@ struct CodexState {
     pending_tool_call_ids: HashSet<String>,
     tool_call_identities: CodexToolCallIdentities,
     background_commands: HashMap<(String, String), CodexBackgroundCommand>,
-    background_stops: HashMap<(String, String), oneshot::Receiver<bool>>,
+    background_stops: HashMap<(String, String), CodexBackgroundStop>,
     background_command_results: HashMap<(String, String), Vec<CodexBackgroundCommandResult>>,
     background_command_owner_active: bool,
     /// `commandExecution` items that have started and not yet completed, keyed
@@ -4372,6 +4393,7 @@ struct CodexState {
     pending_subagent_spawns: HashMap<String, CodexSubAgentSpawnInfo>,
     native_subagent_tool_call_ids: HashSet<String>,
     conflicting_subagent_threads: HashMap<String, String>,
+    rejected_subagent_threads: HashMap<String, RejectedCodexChild>,
     registering_subagent_threads: HashSet<String>,
     unknown_owner_notifications: HashSet<String>,
     descendant_owner_threads: HashMap<String, String>,
@@ -4392,6 +4414,23 @@ impl CodexState {
         {
             emitter.typing_status_changed(false);
         }
+    }
+
+    fn has_native_child_work(&self) -> bool {
+        !self.pending_subagent_spawns.is_empty()
+            || !self.registering_subagent_threads.is_empty()
+            || self
+                .rejected_subagent_threads
+                .values()
+                .any(|child| child.awaiting_identity || !child.stopping.is_empty())
+            || self
+                .outstanding_command_executions
+                .keys()
+                .any(|(id, _)| self.subagent_streams.contains_key(id))
+            || self
+                .subagent_streams
+                .values()
+                .any(CodexSubAgentStream::has_running_native_work)
     }
 
     fn root_turn_start_pending(&self) -> bool {
@@ -4535,6 +4574,7 @@ fn initial_codex_state(
         pending_subagent_spawns: HashMap::new(),
         native_subagent_tool_call_ids: HashSet::new(),
         conflicting_subagent_threads: HashMap::new(),
+        rejected_subagent_threads: HashMap::new(),
         registering_subagent_threads: HashSet::new(),
         unknown_owner_notifications: HashSet::new(),
         descendant_owner_threads: HashMap::new(),
@@ -4900,12 +4940,7 @@ impl CodexInner {
                     || !state.outstanding_command_executions.is_empty()
                     || !state.pending_background_wakes.is_empty()
                     || state.background_wake_request_in_flight
-                    || state
-                        .subagent_streams
-                        .values()
-                        .any(CodexSubAgentStream::has_running_native_work)
-                    || !state.pending_subagent_spawns.is_empty()
-                    || !state.registering_subagent_threads.is_empty()
+                    || state.has_native_child_work()
                 {
                     tracing::info!(
                         active_turn = state.active_turn_id.is_some(),
@@ -5126,11 +5161,7 @@ impl CodexInner {
                     reason: BackendCompactionDeferredReason::ToolLifecycleActive,
                 });
             }
-            if !state.background_commands.is_empty()
-                || !state.pending_subagent_spawns.is_empty()
-                || !state.registering_subagent_threads.is_empty()
-                || !state.subagent_streams.is_empty()
-            {
+            if !state.background_commands.is_empty() || state.has_native_child_work() {
                 return ControlFlow::Break(BackendCompactionStart::Deferred {
                     reason: BackendCompactionDeferredReason::BackgroundMutationActive,
                 });
@@ -6235,58 +6266,33 @@ impl CodexInner {
         tool_call_id: &str,
         item: &Value,
     ) {
-        {
-            {
-                let flow = {
-                    let item = item.clone();
-                    let provider_item_id = provider_item_id.to_owned();
-                    let tool_call_id = tool_call_id.to_owned();
-                    let notification_thread_id = extract_notification_thread_id(params);
-                    let notification_turn_id = extract_turn_id(params);
-                    self.state
-                        .with(move |state| {
-                            let item = &item;
-                            let provider_item_id = provider_item_id.as_str();
-                            let tool_call_id = tool_call_id.as_str();
-                            {
-                                if !state.background_command_owner_active {
-                                    return ControlFlow::Break(());
-                                }
-                                let thread_id = notification_thread_id
-                                    .unwrap_or_else(|| state.thread_id.clone());
-                                let turn_id = notification_turn_id
-                                    .or_else(|| {
-                                        if thread_id == state.thread_id {
-                                            state.active_turn_id.clone()
-                                        } else {
-                                            state
-                                                .subagent_streams
-                                                .get(&thread_id)
-                                                .and_then(|stream| stream.active_turn_id.clone())
-                                        }
-                                    })
-                                    .unwrap_or_else(|| "turn".to_owned());
-                                state.outstanding_command_executions.insert(
-                                    (thread_id, provider_item_id.to_owned()),
-                                    CodexOutstandingCommand {
-                                        tool_call_id: tool_call_id.to_owned(),
-                                        command: codex_command_text(item),
-                                        process_id: codex_process_id(item),
-                                        turn_id,
-                                    },
-                                );
-                                ControlFlow::Continue(())
-                            }
-                        })
-                        .await
-                };
-                match flow {
-                    ControlFlow::Continue(value) => value,
-                    ControlFlow::Break(early) => return early,
-                }
+        let (thread_id, turn_id) = match codex_command_owner(params) {
+            Ok(owner) => owner,
+            Err(message) => {
+                self.emitter.backend_error(message);
+                return;
             }
+        };
+        let key = (thread_id, provider_item_id.to_owned());
+        let command = CodexOutstandingCommand {
+            tool_call_id: tool_call_id.to_owned(),
+            command: codex_command_text(item),
+            process_id: codex_process_id(item),
+            turn_id,
+        };
+        let tracked = self
+            .state
+            .with(move |state| {
+                if !state.background_command_owner_active {
+                    return false;
+                }
+                state.outstanding_command_executions.insert(key, command);
+                true
+            })
+            .await;
+        if tracked {
+            self.spawn_background_terminal_poll();
         }
-        self.spawn_background_terminal_poll();
     }
 
     /// Emit a tool outcome, or hold it if its card has not been declared yet.
@@ -6404,27 +6410,58 @@ impl CodexInner {
         Option<CodexBackgroundCommand>,
         Option<CodexOutstandingCommand>,
     )> {
-        let item = provider_item_id.to_owned();
-        let thread = extract_notification_thread_id(params);
-        let (background, outstanding, stop) = self
-            .state
-            .with(move |state| {
-                let key = (thread.unwrap_or_else(|| state.thread_id.clone()), item);
+        let Some(thread) = extract_notification_thread_id(params) else {
+            self.emitter
+                .backend_error("Codex command receipt omitted its thread ID");
+            return None;
+        };
+        let key = (thread, provider_item_id.to_owned());
+        let turn_id = extract_turn_id(params).filter(|id| !id.trim().is_empty());
+        let failed = params.pointer("/item/exitCode").and_then(Value::as_i64) != Some(0)
+            || turn_id.is_none();
+        let result = self.state.when(
+            {
+                let key = key.clone();
+                let turn_id = turn_id.clone();
+                move |state| !matches!(state.background_stops.get(&key),
+                    Some(CodexBackgroundStop::Requested(id)) if turn_id.as_ref().is_none_or(|turn| turn == id))
+            },
+            move |state| {
+                let tracked = state.outstanding_command_executions.get(&key);
+                if let (Some(command), Some(turn)) = (tracked, &turn_id)
+                    && &command.turn_id != turn
+                {
+                    tracing::debug!("Ignoring command receipt from another Codex turn");
+                    return None;
+                }
+                if matches!(state.background_stops.get(&key), Some(CodexBackgroundStop::Accepted(id))
+                    if turn_id.as_ref() == Some(id) || turn_id.is_none() && tracked.is_none())
+                {
+                    state.background_stops.remove(&key);
+                    tracing::info!("Consumed native command exit for accepted background Stop");
+                    return None;
+                }
                 state.unowned_command_executions.remove(&key);
-                (
-                    state.background_commands.remove(&key),
-                    state.outstanding_command_executions.remove(&key),
-                    state.background_stops.remove(&key),
-                )
-            })
-            .await;
-        if let Some(stop) = stop
-            && matches!(stop.await, Ok(true))
-        {
-            tracing::info!("Consumed native command exit for accepted background Stop");
-            None
-        } else {
-            Some((background, outstanding))
+                let outstanding = state.outstanding_command_executions.remove(&key);
+                // Another card's Stop can settle this turn as soon as the
+                // reservation disappears. Record failure in the same transition.
+                if failed
+                    && let Some(command) = &outstanding
+                    && let Some(child) = state.subagent_streams.get_mut(&key.0)
+                    && (child.active_turn_id.as_ref() == Some(&command.turn_id)
+                        || child.waiting_for_command_turn.as_ref() == Some(&command.turn_id))
+                {
+                    child.background_work_failed = true;
+                }
+                Some((state.background_commands.remove(&key), outstanding))
+            },
+        ).await;
+        match result {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                self.emitter.backend_error(&error);
+                None
+            }
         }
     }
 
@@ -6584,47 +6621,60 @@ impl CodexInner {
                         processes.insert(key.clone(), process);
                     }
                 }
-                if processes
-                    .keys()
-                    .any(|key| state.background_stops.contains_key(key))
-                {
-                    return Err("This command is already being stopped");
-                }
-                let Some((thread, _)) = processes.keys().next() else {
+                let Some(key) = processes.keys().next() else {
                     return Ok(None);
                 };
-                let thread = thread.clone();
-                let emitter = if thread == state.thread_id {
-                    root_emitter
-                } else {
+                let thread = key.0.clone();
+                let turn = state
+                    .outstanding_command_executions
+                    .get(key)
+                    .ok_or("Codex background command has no owning turn")?
+                    .turn_id
+                    .clone();
+                for key in processes.keys() {
+                    if key.0 != thread
+                        || state
+                            .outstanding_command_executions
+                            .get(key)
+                            .is_none_or(|command| {
+                                command.turn_id != turn || command.tool_call_id != card
+                            })
+                    {
+                        return Err("Codex background card has conflicting command owners");
+                    }
+                    if matches!(
+                        state.background_stops.get(key),
+                        Some(CodexBackgroundStop::Requested(_))
+                    ) {
+                        return Err("This command is already being stopped");
+                    }
+                }
+                let child = thread != state.thread_id;
+                let emitter = if child {
                     state
                         .subagent_streams
                         .get(&thread)
-                        .map(|child| child.emitter.clone())
                         .ok_or("Codex background command owner is gone")?
+                        .emitter
+                        .clone()
+                } else {
+                    root_emitter
                 };
-                Ok(Some((
-                    thread,
-                    emitter,
-                    processes
-                        .into_iter()
-                        .map(|(key, process)| {
-                            let (tx, rx) = oneshot::channel();
-                            state.background_stops.insert(key.clone(), rx);
-                            (key, process, tx)
-                        })
-                        .collect::<Vec<_>>(),
-                )))
+                for key in processes.keys() {
+                    state
+                        .background_stops
+                        .insert(key.clone(), CodexBackgroundStop::Requested(turn.clone()));
+                }
+                Ok(Some((thread, emitter, turn, child, processes)))
             })
             .await;
-        let (thread, emitter, targets) = match targets {
+        let (thread, emitter, turn, child, targets) = match targets {
             Ok(None) => return CancelBackgroundTaskOutcome::NotTracked,
             Ok(Some(targets)) => targets,
             Err(error) => return CancelBackgroundTaskOutcome::Failed(error.to_owned()),
         };
         let mut error = None;
-        let mut decisions = Vec::new();
-        for (key, process, decision) in targets {
+        for (key, process) in &targets {
             if let Err(cause) = self
                 .rpc
                 .request(
@@ -6635,20 +6685,28 @@ impl CodexInner {
             {
                 error = Some(cause);
             }
-            decisions.push((key, decision));
         }
         let accepted = error.is_none();
-        self.state
+        let child_turn = child.then(|| turn.clone());
+        let claimed = self.state
             .with(move |state| {
-                for (key, decision) in decisions {
-                    if accepted {
+                let mut claimed = false;
+                for key in targets.into_keys() {
+                    if !matches!(state.background_stops.get(&key), Some(CodexBackgroundStop::Requested(id)) if id == &turn) {
+                        continue;
+                    }
+                    if accepted && state.outstanding_command_executions.get(&key)
+                        .is_some_and(|command| command.turn_id == turn)
+                    {
+                        claimed = true;
                         state.background_commands.remove(&key);
                         state.outstanding_command_executions.remove(&key);
+                        state.background_stops.insert(key, CodexBackgroundStop::Accepted(turn.clone()));
                     } else {
                         state.background_stops.remove(&key);
                     }
-                    let _ = decision.send(accepted);
                 }
+                claimed
             })
             .await;
         if let Some(error) = error {
@@ -6656,37 +6714,26 @@ impl CodexInner {
                 "Codex could not stop the entire background command: {error}"
             ));
         }
+        if !claimed {
+            return CancelBackgroundTaskOutcome::NotTracked;
+        }
         emitter.cancel_pending_tool(tool_call_id, "Tool execution was cancelled by user");
-        if thread == self.state.with(|state| state.thread_id.clone()).await {
-            self.mark_tool_completed(tool_call_id).await;
-        } else {
+        if child_turn.is_some() {
             self.complete_subagent_tool_calls(&thread, &[tool_call_id.to_owned()])
                 .await;
+        } else {
+            self.mark_tool_completed(tool_call_id).await;
         }
         let group = (thread.clone(), tool_call_id.to_owned());
-        let terminal = self
-            .state
+        self.state
             .with(move |state| {
                 state.background_command_results.remove(&group);
-                let running = state
-                    .background_commands
-                    .keys()
-                    .chain(state.outstanding_command_executions.keys())
-                    .any(|key| key.0 == thread);
-                if running {
-                    None
-                } else {
-                    state
-                        .subagent_streams
-                        .get_mut(&thread)
-                        .and_then(|child| child.pending_spawn_terminal_status.take())
-                        .map(|status| (thread, status))
-                }
             })
             .await;
-        if let Some((thread, status)) = terminal {
-            self.terminalize_codex_subagent_spawn(&thread, &status)
+        if let Some(turn_id) = child_turn {
+            self.finish_codex_child_work(&thread, CodexChildCompletion::Command(turn_id))
                 .await;
+            self.relocation_wake.send_replace(());
         }
         CancelBackgroundTaskOutcome::Cancelled
     }
@@ -6782,7 +6829,7 @@ impl CodexInner {
                 );
             }
             let listed = parse_codex_background_terminals(&result);
-            let (progress, cancelled) = {
+            let progress = {
                 {
                     let thread_id = thread_id.clone();
                     self.state
@@ -6795,7 +6842,7 @@ impl CodexInner {
                         .await
                 }
             };
-            if !progress.is_empty() || !cancelled.is_empty() {
+            if !progress.is_empty() {
                 let Some(emitter) = self.background_progress_emitter(&thread_id).await else {
                     // The child's stream is gone; its rows went with it.
                     continue;
@@ -6803,38 +6850,6 @@ impl CodexInner {
                 for update in &progress {
                     emitter.tool_progress(update);
                 }
-                for tool_call_id in cancelled {
-                    emitter.cancel_pending_tool(
-                        &tool_call_id,
-                        "Codex background command disappeared before reporting completion",
-                    );
-                }
-            }
-            let deferred_terminal =
-                {
-                    {
-                        let thread_id = thread_id.clone();
-                        self.state
-                            .with(move |state| {
-                                let still_running = state
-                                    .background_commands
-                                    .keys()
-                                    .chain(state.outstanding_command_executions.keys())
-                                    .any(|(owner_thread_id, _)| owner_thread_id == &thread_id);
-                                (!still_running)
-                                    .then(|| {
-                                        state.subagent_streams.get_mut(&thread_id).and_then(
-                                            |stream| stream.pending_spawn_terminal_status.take(),
-                                        )
-                                    })
-                                    .flatten()
-                            })
-                            .await
-                    }
-                };
-            if let Some(status) = deferred_terminal {
-                self.terminalize_codex_subagent_spawn(&thread_id, &status)
-                    .await;
             }
         }
         true
@@ -6875,6 +6890,7 @@ impl CodexInner {
         command: &CodexBackgroundCommand,
         exit_code: i32,
         output: &str,
+        receipt_error: Option<&'static str>,
     ) -> Option<ToolExecutionOutcome> {
         let thread_id = thread_id.to_owned();
         let tool_call_id = command.tool_call_id.clone();
@@ -6883,6 +6899,7 @@ impl CodexInner {
             description: command.description.clone(),
             exit_code,
             output: output.to_owned(),
+            receipt_error,
         };
         self.state
             .with(move |state| {
@@ -8997,7 +9014,7 @@ impl CodexInner {
                                 active.clone().or_else(|| compaction.clone()),
                                 active.is_none() && compaction.is_some(),
                                 (!state.background_commands.is_empty()
-                                    || !state.subagent_streams.is_empty())
+                                    || state.has_native_child_work())
                                     && active.is_none()
                                     && compaction.is_none(),
                                 cancelling_questions,
@@ -10851,6 +10868,17 @@ impl CodexInner {
                     );
                     return;
                 };
+                #[cfg(feature = "test-support")]
+                if let Some(gate) = self
+                    .state
+                    .with({
+                        let card = tool_call_id.clone();
+                        move |state| state.subagent_emitter.as_ref()?.command_receipt_gate(&card)
+                    })
+                    .await
+                {
+                    crate::host::wait_for_spawn_operation_test_gate_inner(&gate).await;
+                }
                 let Some(emitter) = self.background_progress_emitter(&thread_id).await else {
                     tracing::error!(
                         "Codex command execution completed with no emitter to report it on"
@@ -10863,16 +10891,35 @@ impl CodexInner {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let success = exit_code == 0;
+                let child = thread_id != self.state.with(|state| state.thread_id.clone()).await;
+                let receipt_error = (child
+                    && extract_turn_id(params).is_none_or(|id| id.trim().is_empty()))
+                .then_some("Codex child command completion omitted its turn ID");
+                if let Some(error) = receipt_error {
+                    self.emitter.backend_error(error);
+                }
+                let success = receipt_error.is_none() && exit_code == 0;
                 eprintln!(
-                    "TYDE CODEX COMMAND TERMINAL exit_code={exit_code} background_owner={} outstanding_owner={} child={} ",
+                    "TYDE CODEX COMMAND TERMINAL exit_code={exit_code} background_owner={} outstanding_owner={} child={child}",
                     background_command.is_some(),
                     outstanding_command.is_some(),
-                    thread_id != self.state.with(|state| state.thread_id.clone()).await,
                 );
                 let outcome = if let Some(command) = background_command.as_ref() {
-                    self.complete_background_command_group(&thread_id, command, exit_code, &output)
-                        .await
+                    self.complete_background_command_group(
+                        &thread_id,
+                        command,
+                        exit_code,
+                        &output,
+                        receipt_error,
+                    )
+                    .await
+                } else if let Some(error) = receipt_error {
+                    Some(codex_tool_execution_outcome(
+                        Value::Null,
+                        false,
+                        Some(error.to_owned()),
+                        None,
+                    ))
                 } else {
                     Some(codex_tool_execution_outcome(
                         json!({
@@ -10894,7 +10941,7 @@ impl CodexInner {
                         outcome,
                     )
                     .await;
-                    if thread_id == self.state.with(|state| state.thread_id.clone()).await {
+                    if !child {
                         self.mark_tool_completed(&tool_call_id).await;
                     } else {
                         self.complete_subagent_tool_calls(
@@ -10904,49 +10951,19 @@ impl CodexInner {
                         .await;
                     }
                 }
-                if thread_id == self.state.with(|state| state.thread_id.clone()).await {
+                if !child {
                     if let Some(command) = background_command {
                         self.enqueue_background_wake(command, exit_code, output)
                             .await;
                     }
+                } else if let Some(command) = outstanding_command {
+                    self.finish_codex_child_work(
+                        &thread_id,
+                        CodexChildCompletion::Command(command.turn_id),
+                    )
+                    .await;
                 } else {
-                    let pending_spawn_terminal = {
-                        {
-                            let thread_id = thread_id.clone();
-                            self.state
-                                .with(move |state| {
-                                    if !success
-                                        && let Some(stream) =
-                                            state.subagent_streams.get_mut(&thread_id)
-                                    {
-                                        stream.background_work_failed = true;
-                                        if stream.pending_spawn_terminal_status.is_some() {
-                                            stream.pending_spawn_terminal_status =
-                                                Some("failed".to_owned());
-                                        }
-                                    }
-                                    let still_running = state
-                                        .background_commands
-                                        .keys()
-                                        .chain(state.outstanding_command_executions.keys())
-                                        .any(|(owner_thread_id, _)| owner_thread_id == &thread_id);
-                                    (!still_running)
-                                        .then(|| {
-                                            state.subagent_streams.get_mut(&thread_id).and_then(
-                                                |stream| {
-                                                    stream.pending_spawn_terminal_status.take()
-                                                },
-                                            )
-                                        })
-                                        .flatten()
-                                })
-                                .await
-                        }
-                    };
-                    if let Some(status) = pending_spawn_terminal {
-                        self.terminalize_codex_subagent_spawn(&thread_id, &status)
-                            .await;
-                    }
+                    emitter.backend_error("Codex child command receipt lost its owning turn");
                 }
                 self.state
                     .with(move |state| {
@@ -11511,6 +11528,12 @@ impl CodexInner {
     }
 
     async fn handle_notification(self: &Arc<Self>, method: &str, params: &Value) {
+        if method == "thread/closed"
+            && let Some(thread_id) = extract_notification_thread_id(params)
+        {
+            self.handle_native_thread_closed(thread_id).await;
+            return;
+        }
         if method == "thread/status/changed" {
             if matches!(
                 params.pointer("/status/type").and_then(Value::as_str),
@@ -11619,6 +11642,12 @@ impl CodexInner {
         }
         self.trace_agent_message_identity_event(method, params)
             .await;
+        if self
+            .handle_subagent_notification_if_needed(method, params)
+            .await
+        {
+            return;
+        }
         if method == "rawResponse/completed" {
             self.observe_raw_response_completed(params).await;
             return;
@@ -11681,23 +11710,6 @@ impl CodexInner {
                 self.handle_raw_modify_completion(params).await;
             }
             return;
-        }
-        if method == "error"
-            && params
-                .get("willRetry")
-                .or_else(|| params.get("will_retry"))
-                .and_then(Value::as_bool)
-                == Some(true)
-        {
-            self.finalize_strict_response(params, CodexResponseEnd::RetryableFailure)
-                .await;
-        }
-        if method == "turn/completed" {
-            self.finalize_incomplete_strict_response(
-                params,
-                incomplete_turn_response_error(params),
-            )
-            .await;
         }
         if matches!(method, "subAgentActivity" | "sub_agent_activity") {
             let mut item = params
@@ -11825,13 +11837,12 @@ impl CodexInner {
             );
             return;
         }
-        if self
-            .handle_subagent_notification_if_needed(method, params)
-            .await
-        {
-            return;
-        }
         if method == "turn/completed" {
+            self.finalize_incomplete_strict_response(
+                params,
+                incomplete_turn_response_error(params),
+            )
+            .await;
             let outcome = match params
                 .get("turn")
                 .and_then(|turn| turn.get("status"))
@@ -12503,17 +12514,53 @@ impl CodexInner {
     ) -> bool {
         let explicitly_thread_scoped_control = matches!(method, "model/rerouted" | "error")
             && extract_notification_thread_id(params).is_some();
-        if !is_thread_scoped_codex_notification(method) && !explicitly_thread_scoped_control {
+        let raw = matches!(
+            method,
+            "rawResponse/completed" | "rawResponseItem/completed"
+        );
+        if !raw && !is_thread_scoped_codex_notification(method) && !explicitly_thread_scoped_control
+        {
             return false;
         }
-        let owner = {
-            self.state
-                .with({
-                    let thread_id = extract_notification_thread_id(params);
-                    move |state| classify_codex_notification_owner(state, thread_id)
-                })
-                .await
-        };
+        if method == "item/started"
+            && params.pointer("/item/type").and_then(Value::as_str) == Some("commandExecution")
+            && let Err(message) = codex_command_owner(params)
+        {
+            self.emitter.backend_error(message);
+            return true;
+        }
+        let thread_id = extract_notification_thread_id(params);
+        let turn_id = extract_turn_id(params);
+        let boundary = matches!(method, "turn/started" | "turn/completed");
+        let owner = self
+            .state
+            .with(move |state| {
+                classify_codex_notification_owner(state, thread_id, turn_id, boundary)
+            })
+            .await;
+        // Both raw and typed responses use the same splitter. Reject stale
+        // content before either can open or end the admitted turn's response.
+        if raw
+            && matches!(
+                owner,
+                CodexNotificationOwner::Parent | CodexNotificationOwner::LiveChild { .. }
+            )
+        {
+            return false;
+        }
+        if matches!(
+            owner,
+            CodexNotificationOwner::Parent | CodexNotificationOwner::LiveChild { .. }
+        ) && method == "error"
+            && params
+                .get("willRetry")
+                .or_else(|| params.get("will_retry"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            self.finalize_strict_response(params, CodexResponseEnd::RetryableFailure)
+                .await;
+        }
 
         match owner {
             CodexNotificationOwner::Parent => {
@@ -12533,76 +12580,35 @@ impl CodexInner {
                     })
                     .await;
                 tracing::info!(method, "Codex notification ownership: live child");
-                let relay_failure = if method == "turn/started" {
-                    self.reactivate_codex_child_relay(&thread_id).await.err()
-                } else {
-                    None
-                };
                 self.handle_subagent_notification(method, params, &thread_id, &model)
                     .await;
-                if method == "turn/started" && relay_failure.is_none() {
-                    let progress = self
-                        .state
-                        .with({
-                            let thread_id = thread_id.clone();
-                            move |state| {
-                                state.subagent_streams.get(&thread_id).map(|child| {
-                                    ToolProgressData {
-                                        tool_call_id: child.progress_tool_call_id.clone(),
-                                        execution_mode: ToolExecutionMode::Background,
-                                        cancellable: false,
-                                        update: ToolProgressUpdate::SubAgent(
-                                            protocol::SubAgentProgress {
-                                                backend_kind: None,
-                                                agent_id: child.agent_id.clone(),
-                                                agent_name: child.agent_name.clone(),
-                                                last_tool_name: None,
-                                                tool_calls: 0,
-                                                completed: false,
-                                                status: protocol::SubAgentProgressStatus::Running,
-                                            },
-                                        ),
-                                    }
-                                })
-                            }
-                        })
-                        .await;
-                    let Some(progress) = progress else {
-                        self.state.with(|state| state.transport_closed = true).await;
-                        let error = "Codex native turn start lost its original spawn attribution";
-                        self.emitter.backend_error(error);
-                        self.emitter.close(error);
-                        return true;
-                    };
-                    self.emitter.tool_progress(&progress);
-                }
-                if let Some(error) = relay_failure {
-                    self.state.with(|state| state.transport_closed = true).await;
-                    self.emitter.backend_error(&error);
-                    self.emitter.close(&error);
-                    return true;
-                }
                 if method == "turn/completed" || method == "item/completed" {
                     tracing::info!(target: "tyde_project_entry_diagnostic", method, subscribers = self.relocation_wake.receiver_count(), "Codex live child publishes readiness wake");
                     self.relocation_wake.send_replace(());
                 }
                 true
             }
+            CodexNotificationOwner::RejectedChild { thread_id } => {
+                self.handle_rejected_child_notification(thread_id, method, params)
+                    .await;
+                true
+            }
+            CodexNotificationOwner::InactiveChildTurn { thread_id } => {
+                self.handle_inactive_child_notification(&thread_id, method, params)
+                    .await;
+                true
+            }
             CodexNotificationOwner::CompletedChild { thread_id } => {
                 self.register_codex_descendant_from_notification(&thread_id, params)
                     .await;
-                let model = self
-                    .state
-                    .with(move |state| {
-                        state
-                            .effective_model
-                            .clone()
-                            .unwrap_or_else(|| "codex".to_string())
-                    })
-                    .await;
-                tracing::warn!(method, "Codex notification ownership: completed child");
-                self.handle_completed_subagent_notification(method, params, &thread_id, &model)
-                    .await;
+                if matches!(method, "thread/tokenUsage/updated" | "turn/completed")
+                    && let Err(error) = self
+                        .reconcile_own_request_usage(&thread_id, Some(params))
+                        .await
+                {
+                    self.emitter.backend_error(&error);
+                }
+                tracing::debug!(method, "Codex child notification after owner termination");
                 true
             }
             CodexNotificationOwner::Descendant { ancestor_thread_id } => {
@@ -12615,8 +12621,12 @@ impl CodexInner {
                 true
             }
             CodexNotificationOwner::Unknown { thread_id } => {
-                let thread_id = thread_id.unwrap_or_else(|| "<missing>".to_string());
-                let key = format!("{method}:{thread_id}");
+                let reason = if thread_id.is_some() {
+                    "an unregistered thread"
+                } else {
+                    "no thread ID"
+                };
+                let key = format!("{method}:{thread_id:?}");
                 let (first_observation, known_child_count) = {
                     self.state
                         .with(move |state| {
@@ -12629,7 +12639,7 @@ impl CodexInner {
                 };
                 if first_observation {
                     let message = format!(
-                        "Codex ownership invariant failed: thread-scoped notification '{method}' belongs to unregistered thread '{thread_id}'"
+                        "Codex ownership invariant failed: thread-scoped notification '{method}' has {reason}"
                     );
                     tracing::error!(
                         method,
@@ -12648,6 +12658,224 @@ impl CodexInner {
         }
     }
 
+    async fn handle_native_thread_closed(&self, thread_id: String) {
+        let key = thread_id.clone();
+        let (pending, closed) = self
+            .state
+            .with(move |state| {
+                if let Some(rejected) = state.rejected_subagent_threads.get_mut(&key) {
+                    rejected.awaiting_identity = false;
+                    rejected.stopping.clear();
+                }
+                if let Some(spawn) = state.pending_subagent_spawns.remove(&key) {
+                    state.native_subagent_tool_call_ids.remove(&spawn.item_id);
+                    state.rejected_subagent_threads.entry(key).or_default();
+                    return (Some(spawn.item_id), None);
+                }
+                let Some(child) = state.subagent_streams.get_mut(&key) else {
+                    return (None, None);
+                };
+                let running = child.has_running_native_work();
+                let active_id = child.active_turn_id.clone();
+                // Claim the deferred terminal before a concurrent Stop can observe
+                // the drained command set and publish success for this turn.
+                let deferred = child.waiting_for_command_turn.take();
+                let emitter = Arc::clone(&child.emitter);
+                let commands = take_codex_commands_for_thread(state, &key);
+                (
+                    None,
+                    Some((running, active_id, deferred, emitter, commands)),
+                )
+            })
+            .await;
+        let reason = "Codex child thread closed before its work finished";
+        if let Some(card) = pending {
+            tracing::warn!("Codex child closed during registration");
+            if self.emitter.fail_pending_tool(&card, reason) {
+                self.mark_tool_completed(&card).await;
+            } else {
+                self.emitter.backend_error(reason);
+            }
+        }
+        if let Some((running, active_id, deferred, emitter, commands)) = closed {
+            tracing::info!(
+                running,
+                deferred = deferred.is_some(),
+                commands = commands.len(),
+                "Codex child runtime closed"
+            );
+            if let Some(turn_id) = active_id {
+                self.finalize_incomplete_strict_response(
+                    &json!({ "threadId": thread_id, "turnId": turn_id }),
+                    None,
+                )
+                .await;
+            }
+            for command in commands {
+                emitter.cancel_pending_tool(&command.tool_call_id, reason);
+            }
+            // Relocation deliberately unloads idle native threads. Only an
+            // unsettled launch, turn or command needs a terminal here.
+            if running {
+                self.fail_subagent_turn(
+                    &thread_id,
+                    CodexChildTurnFailure::ThreadClosed(deferred),
+                    reason,
+                )
+                .await;
+            }
+        }
+        self.relocation_wake.send_replace(());
+    }
+
+    async fn handle_rejected_child_notification(
+        &self,
+        thread_id: String,
+        method: &str,
+        params: &Value,
+    ) {
+        let starting = method == "turn/started";
+        if !starting && method != "turn/completed" {
+            return;
+        }
+        let Some(turn_id) = extract_turn_id(params).filter(|id| !id.trim().is_empty()) else {
+            self.state
+                .with(move |state| {
+                    if let Some(child) = state.rejected_subagent_threads.get_mut(&thread_id) {
+                        child.awaiting_identity = true;
+                    }
+                })
+                .await;
+            self.emitter.backend_error(
+                "Codex rejected child omitted the turn ID required to confirm cancellation",
+            );
+            return;
+        };
+        if starting {
+            let interrupt = self
+                .state
+                .with({
+                    let key = thread_id.clone();
+                    let id = turn_id.clone();
+                    move |state| {
+                        state
+                            .rejected_subagent_threads
+                            .get_mut(&key)
+                            .is_some_and(|child| {
+                                child.awaiting_identity = false;
+                                child.stopping.insert(id)
+                            })
+                    }
+                })
+                .await;
+            if !interrupt {
+                return;
+            }
+            tracing::info!("Interrupting a Codex child whose host registration failed");
+            // Acceptance is not completion. Keep work reserved until the
+            // matching terminal, authoritative absence or native closure.
+            match self
+                .rpc
+                .request_typed(
+                    "turn/interrupt",
+                    json!({ "threadId": thread_id, "turnId": turn_id }),
+                )
+                .await
+            {
+                Ok(_) => return,
+                Err(error) if error.no_active_turn_to_interrupt() => {}
+                Err(error) => {
+                    self.emitter.backend_error(
+                        &error.lifecycle_diagnostic("rejected child turn/interrupt"),
+                    );
+                    return;
+                }
+            }
+        } else if !matches!(
+            params.pointer("/turn/status").and_then(Value::as_str),
+            Some("completed" | "failed" | "interrupted")
+        ) {
+            self.emitter
+                .backend_error("Codex rejected child omitted its terminal status");
+            return;
+        }
+        self.state
+            .with(move |state| {
+                if let Some(child) = state.rejected_subagent_threads.get_mut(&thread_id) {
+                    child.awaiting_identity = false;
+                    child.stopping.remove(&turn_id);
+                }
+            })
+            .await;
+        tracing::info!("Codex rejected child reached terminal state");
+        self.relocation_wake.send_replace(());
+    }
+
+    async fn handle_inactive_child_notification(
+        self: &Arc<Self>,
+        thread_id: &str,
+        method: &str,
+        params: &Value,
+    ) {
+        if method == "error" {
+            self.emitter.backend_error(
+                "Codex reported a native child error without a matching active turn",
+            );
+            return;
+        }
+        if method == "thread/tokenUsage/updated" {
+            if let Err(error) = self
+                .reconcile_own_request_usage(thread_id, Some(params))
+                .await
+            {
+                self.emitter.backend_error(&error);
+            }
+            let model = self.state.with(|state| state.effective_model.clone()).await;
+            self.handle_subagent_token_usage_updated(params, thread_id, model.as_deref())
+                .await;
+            return;
+        }
+        if method == "item/completed"
+            && params.pointer("/item/type").and_then(Value::as_str) == Some("commandExecution")
+            && let Some(item_id) = params.pointer("/item/id").and_then(Value::as_str)
+        {
+            // An omitted turn ID is a failed receipt for the tracked item,
+            // never permission to charge its exit to the currently active turn.
+            let turn_id = extract_turn_id(params).filter(|id| !id.trim().is_empty());
+            let key = (thread_id.to_owned(), item_id.to_owned());
+            if self
+                .state
+                .with(move |state| {
+                    if let Some(command) = state.outstanding_command_executions.get(&key) {
+                        return turn_id.is_none_or(|id| command.turn_id == id);
+                    }
+                    // An accepted Stop has already closed the card. Its late
+                    // receipt cannot own a newer turn's typed projection.
+                    if matches!(state.background_stops.get(&key),
+                        Some(CodexBackgroundStop::Accepted(id)) if turn_id.as_ref() == Some(id))
+                    {
+                        state.background_stops.remove(&key);
+                    }
+                    false
+                })
+                .await
+            {
+                let owner = self
+                    .finish_strict_typed_tool(params)
+                    .await
+                    .and_then(|(_, owner)| owner);
+                self.handle_strict_execution_only_tool_completed(params, owner)
+                    .await;
+                self.relocation_wake.send_replace(());
+                return;
+            }
+        }
+        tracing::debug!(
+            method,
+            "Ignoring content outside the admitted Codex child turn"
+        );
+    }
+
     async fn reactivate_codex_child_relay(&self, thread_id: &str) -> Result<(), String> {
         let registration = self
             .state
@@ -12658,7 +12886,7 @@ impl CodexInner {
                     child.relay_events.is_closed().then(|| {
                         (
                             state.subagent_emitter.clone(),
-                            child.progress_tool_call_id.clone(),
+                            child.progress_tool_call_id.to_string(),
                             child.agent_name.clone(),
                         )
                     })
@@ -12782,117 +13010,6 @@ impl CodexInner {
                 })
                 .map(str::len)
         );
-        {
-            let suppress_terminated_response = {
-                {
-                    let method = method.to_owned();
-                    let provider_item_id = params
-                        .get("item")
-                        .and_then(|item| item.get("id"))
-                        .and_then(Value::as_str)
-                        .or_else(|| params.get("itemId").and_then(Value::as_str))
-                        .or_else(|| params.get("item_id").and_then(Value::as_str))
-                        .map(str::to_owned);
-                    let notification_turn_id = extract_turn_id(params);
-                    let stream_key = stream_key.to_owned();
-                    self.state
-                        .with(move |state| {
-                            let method = method.as_str();
-                            let stream_key = stream_key.as_str();
-                            state
-                                .subagent_streams
-                                .get(stream_key)
-                                .is_some_and(|stream| {
-                                    let provider_item_id = provider_item_id.as_deref();
-                                    // Mirrors the root gate: only loss-recording
-                                    // tombstones bypass the post-violation quiet window.
-                                    let is_tombstoned_item =
-                                        provider_item_id.is_some_and(|message_id| {
-                                            stream.provider_item_tombstones.iter().any(
-                                                |tombstone| {
-                                                    tombstone.message_id.0 == message_id
-                                                && tombstone.disposition
-                                                    != CodexProviderItemDisposition::Completed
-                                                },
-                                            )
-                                        });
-                                    let is_explicitly_terminated_turn =
-                                        notification_turn_id.as_ref().is_some_and(|turn_id| {
-                                            stream
-                                                .terminated_turns
-                                                .iter()
-                                                .any(|terminated| terminated.turn_id == *turn_id)
-                                        });
-                                    let awaiting_new_turn_after_termination = notification_turn_id
-                                        .is_none()
-                                        && stream.active_turn_id.is_none()
-                                        && stream
-                                            .terminated_turn_awaiting_replacement
-                                            .as_ref()
-                                            .is_some_and(|awaiting_turn_id| {
-                                                stream.terminated_turns.iter().any(|terminated| {
-                                                    terminated.turn_id == *awaiting_turn_id
-                                                })
-                                            });
-                                    !matches!(method, "turn/started" | "turn/completed")
-                                        && !is_tombstoned_item
-                                        && (is_explicitly_terminated_turn
-                                            || awaiting_new_turn_after_termination)
-                                })
-                        })
-                        .await
-                }
-            };
-            if suppress_terminated_response {
-                if method == "item/completed"
-                    && let Some(item) = params.get("item")
-                    && item.get("type").and_then(Value::as_str) == Some("commandExecution")
-                    && let Some(provider_item_id) = item.get("id").and_then(Value::as_str)
-                {
-                    let Some((command, _)) =
-                        self.take_command_receipt(params, provider_item_id).await
-                    else {
-                        return;
-                    };
-                    self.warn_codex_raw_contract_drift_once_if_needed().await;
-                    if let Some(command) = command
-                        && let Some(emitter) = self.codex_subagent_emitter(stream_key).await
-                    {
-                        let exit_code = item
-                            .get("exitCode")
-                            .or_else(|| item.get("exit_code"))
-                            .and_then(Value::as_i64)
-                            .unwrap_or(-1);
-                        let output = item
-                            .get("aggregatedOutput")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let success = exit_code == 0;
-                        emitter.tool_completed(
-                            &command.tool_call_id,
-                            codex_tool_execution_outcome(
-                                json!({
-                                    "kind": "RunCommand",
-                                    "exit_code": exit_code,
-                                    "stdout": output,
-                                    "stderr": ""
-                                }),
-                                success,
-                                (!success)
-                                    .then(|| format!("Command failed with exit code {exit_code}")),
-                                None,
-                            ),
-                        );
-                    }
-                }
-                tracing::debug!(
-                    codex_method = method,
-                    "Ignoring late Codex response notification for terminated child turn"
-                );
-                return;
-            }
-        }
         match self.dispatch_response_notification(method, params).await {
             Ok(CodexResponseDispatch::ProviderResponse) => return,
             Ok(CodexResponseDispatch::ProviderItem | CodexResponseDispatch::Other) => {}
@@ -12903,76 +13020,7 @@ impl CodexInner {
             }
         }
         match method {
-            "turn/started" => {
-                self.close_subagent_tool_container_if_open(stream_key).await;
-                let turn_id = extract_turn_id(params).unwrap_or_else(|| "turn".to_string());
-                let (terminated, duplicate) = {
-                    {
-                        let flow = {
-                            let turn_id = turn_id.clone();
-                            {
-                                let stream_key = stream_key.to_owned();
-                                self.state
-                                    .with(move |state| {
-                                        let stream_key = stream_key.as_str();
-                                        ControlFlow::Continue({
-                                            let Some(stream) =
-                                                state.subagent_streams.get(stream_key)
-                                            else {
-                                                return ControlFlow::Break(());
-                                            };
-                                            (
-                                                stream
-                                                    .terminated_turns
-                                                    .iter()
-                                                    .any(|turn| turn.turn_id == turn_id),
-                                                stream.active_turn_id.as_ref() == Some(&turn_id),
-                                            )
-                                        })
-                                    })
-                                    .await
-                            }
-                        };
-                        match flow {
-                            ControlFlow::Continue(value) => value,
-                            ControlFlow::Break(early) => return early,
-                        }
-                    }
-                };
-                if terminated || duplicate {
-                    tracing::debug!(
-                        terminated,
-                        "Ignoring duplicate or locally terminated Codex child turn start"
-                    );
-                    return;
-                }
-                let Some(emitter) = self
-                    .update_codex_subagent_stream(stream_key, move |stream| {
-                        stream.terminated_turn_awaiting_replacement = None;
-                        stream.native_work_started = true;
-                        stream.active_turn_id = Some(turn_id);
-                        stream.current_message_id = None;
-                        stream.current_generated_identity = None;
-                        stream.current_reasoning_only = false;
-                        stream.current_stream_published = false;
-                        stream.current_response = None;
-                        stream.current_text.clear();
-                        stream.current_reasoning.clear();
-                        stream.current_tool_call_ids.clear();
-                        stream.current_images.clear();
-                        stream.pending_tool_call_ids.clear();
-                        stream.tool_container_images.clear();
-                        stream.retired_unpublished_message_ids.clear();
-                        stream.provider_supersessions_this_turn = 0;
-                        stream.supersession_warning_emitted = false;
-                        stream.pending_message_metadata = None;
-                    })
-                    .await
-                else {
-                    return;
-                };
-                emitter.typing_status_changed(true);
-            }
+            "turn/started" => self.handle_subagent_turn_started(params, stream_key).await,
             "item/agentMessage/delta" => {
                 let delta = params
                     .get("delta")
@@ -13581,7 +13629,7 @@ let stream_key = stream_key.as_str();
                 emitter.task_update(&tasks);
             }
             "thread/tokenUsage/updated" => {
-                self.handle_subagent_token_usage_updated(params, stream_key, model)
+                self.handle_subagent_token_usage_updated(params, stream_key, Some(model))
                     .await;
                 self.finalize_strict_response_at_token_usage(params).await;
             }
@@ -13618,229 +13666,6 @@ let stream_key = stream_key.as_str();
         }
     }
 
-    async fn handle_completed_subagent_notification(
-        &self,
-        method: &str,
-        params: &Value,
-        stream_key: &str,
-        model: &str,
-    ) {
-        if matches!(method, "thread/tokenUsage/updated" | "turn/completed")
-            && let Err(error) = self
-                .reconcile_own_request_usage(stream_key, Some(params))
-                .await
-        {
-            self.emitter.backend_error(&error);
-        }
-
-        if matches!(method, "item/started" | "item/completed")
-            && params
-                .pointer("/item/type")
-                .and_then(Value::as_str)
-                .is_some_and(|item_type| item_type.eq_ignore_ascii_case("subAgentActivity"))
-        {
-            tracing::info!(
-                codex_method = method,
-                "Accepted nested activity from completed Codex child"
-            );
-            return;
-        }
-        let owner_terminated = {
-            let stream_key = stream_key.to_owned();
-            self.state
-                .with(move |state| {
-                    state
-                        .completed_subagent_streams
-                        .get(&stream_key)
-                        .is_some_and(|stream| stream.owner_terminated)
-                })
-                .await
-        };
-        if owner_terminated {
-            tracing::debug!(
-                codex_method = method,
-                "Dropping late Codex child event after owner termination"
-            );
-            return;
-        }
-        if method == "item/completed"
-            && let Some(item) = params.get("item")
-            && item.get("type").and_then(Value::as_str) == Some("commandExecution")
-            && let Some(provider_item_id) = item.get("id").and_then(Value::as_str)
-        {
-            let Some((command, _)) = self.take_command_receipt(params, provider_item_id).await
-            else {
-                return;
-            };
-            self.warn_codex_raw_contract_drift_once_if_needed().await;
-            if let Some(command) = command {
-                let emitter = {
-                    {
-                        let stream_key = stream_key.to_owned();
-                        self.state
-                            .with(move |state| {
-                                let stream_key = stream_key.as_str();
-                                state
-                                    .completed_subagent_streams
-                                    .get(stream_key)
-                                    .map(|stream| Arc::clone(&stream.emitter))
-                            })
-                            .await
-                    }
-                };
-                if let Some(emitter) = emitter {
-                    let exit_code = item
-                        .get("exitCode")
-                        .or_else(|| item.get("exit_code"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(-1);
-                    let output = item
-                        .get("aggregatedOutput")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let success = exit_code == 0;
-                    emitter.tool_completed(
-                        &command.tool_call_id,
-                        codex_tool_execution_outcome(
-                            json!({
-                                "kind": "RunCommand",
-                                "exit_code": exit_code,
-                                "stdout": output,
-                                "stderr": ""
-                            }),
-                            success,
-                            (!success)
-                                .then(|| format!("Command failed with exit code {exit_code}")),
-                            None,
-                        ),
-                    );
-                }
-            }
-            tracing::debug!("Cleaned late command completion for completed Codex child");
-            return;
-        }
-        let provider_item_id = params
-            .get("item")
-            .and_then(|item| item.get("id"))
-            .and_then(Value::as_str)
-            .or_else(|| params.get("itemId").and_then(Value::as_str))
-            .or_else(|| params.get("item_id").and_then(Value::as_str))
-            .filter(|message_id| !message_id.trim().is_empty())
-            .map(|message_id| ChatMessageId(message_id.to_string()));
-        let late_event = match method {
-            "item/agentMessage/delta" => Some(CodexLateProviderEvent::Delta {
-                kind: CodexProviderItemKind::AgentMessage,
-                content: params
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            }),
-            reasoning_method if is_reasoning_notification_method(reasoning_method) => {
-                extract_codex_reasoning_delta_text(params).map(|content| {
-                    CodexLateProviderEvent::Delta {
-                        kind: CodexProviderItemKind::Reasoning,
-                        content,
-                    }
-                })
-            }
-            "item/started" => params
-                .pointer("/item/type")
-                .and_then(Value::as_str)
-                .and_then(|item_type| match item_type {
-                    "agentMessage" => Some(CodexProviderItemKind::AgentMessage),
-                    "reasoning" => Some(CodexProviderItemKind::Reasoning),
-                    _ => None,
-                })
-                .map(|kind| CodexLateProviderEvent::Started { kind }),
-            "item/completed" => {
-                let item = params.get("item");
-                item.and_then(|item| {
-                    item.get("type")
-                        .and_then(Value::as_str)
-                        .and_then(|item_type| match item_type {
-                            "agentMessage" => Some(CodexLateProviderEvent::Completion {
-                                kind: CodexProviderItemKind::AgentMessage,
-                                text: item
-                                    .get("text")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| extract_codex_item_text(item)),
-                                reasoning: extract_codex_item_reasoning(item),
-                            }),
-                            "reasoning" => Some(CodexLateProviderEvent::Completion {
-                                kind: CodexProviderItemKind::Reasoning,
-                                text: String::new(),
-                                reasoning: extract_codex_item_reasoning(item),
-                            }),
-                            _ => None,
-                        })
-                })
-            }
-            _ => None,
-        };
-        if let (Some(provider_item_id), Some(late_event)) = (provider_item_id, late_event) {
-            let outcome = {
-                let stream_key = stream_key.to_owned();
-                let provider_item_id = provider_item_id.clone();
-                self.state
-                    .with(move |state| {
-                        state
-                            .completed_subagent_streams
-                            .get_mut(&stream_key)
-                            .map(|stream| {
-                                classify_codex_late_provider_event(
-                                    &mut stream.provider_item_tombstones,
-                                    &stream_key,
-                                    None,
-                                    &provider_item_id,
-                                    &late_event,
-                                )
-                            })
-                            .unwrap_or(CodexLateProviderEventOutcome::NotFound)
-                    })
-                    .await
-            };
-            if !matches!(outcome, CodexLateProviderEventOutcome::NotFound) {
-                tracing::warn!(
-                    codex_method = method,
-                    "Dropping late provider-item event for completed Codex child"
-                );
-                return;
-            }
-        }
-        match method {
-            "thread/tokenUsage/updated" | "turn/completed" => {
-                self.handle_completed_subagent_token_usage(params, stream_key, model)
-                    .await;
-            }
-            _ => {
-                let emitter = {
-                    let stream_key = stream_key.to_owned();
-                    self.state
-                        .with(move |state| {
-                            state
-                                .completed_subagent_streams
-                                .get(&stream_key)
-                                .map(|stream| Arc::clone(&stream.emitter))
-                        })
-                        .await
-                };
-                if let Some(emitter) = emitter {
-                    let message = format!(
-                        "Codex ownership invariant failed: late child content '{method}' arrived after child thread '{stream_key}' completed"
-                    );
-                    tracing::error!(
-                        method,
-                        "Codex ownership invariant failed: late child content arrived after its child thread completed"
-                    );
-                    emitter.backend_error(&message);
-                }
-            }
-        }
-    }
-
     async fn codex_subagent_emitter(&self, stream_key: &str) -> Option<Arc<TurnEmitter>> {
         {
             let stream_key = stream_key.to_owned();
@@ -13854,21 +13679,6 @@ let stream_key = stream_key.as_str();
                 })
                 .await
         }
-    }
-
-    async fn update_codex_subagent_stream(
-        &self,
-        stream_key: &str,
-        update: impl FnOnce(&mut CodexSubAgentStream) + Send + 'static,
-    ) -> Option<Arc<TurnEmitter>> {
-        let stream_key = stream_key.to_owned();
-        self.state
-            .with(move |state| {
-                let stream = state.subagent_streams.get_mut(&stream_key)?;
-                update(stream);
-                Some(Arc::clone(&stream.emitter))
-            })
-            .await
     }
 
     async fn close_subagent_tool_container_if_open(&self, stream_key: &str) {
@@ -13916,6 +13726,13 @@ let stream_key = stream_key.as_str();
                                 else {
                                     return ControlFlow::Break(());
                                 };
+                                if images.is_empty()
+                                    && !tool_call_ids
+                                        .iter()
+                                        .any(|id| stream.pending_tool_call_ids.contains(id))
+                                {
+                                    return ControlFlow::Break(());
+                                }
                                 stream.tool_container_images.extend(images);
                                 for tool_call_id in tool_call_ids {
                                     stream.pending_tool_call_ids.remove(tool_call_id);
@@ -13944,128 +13761,127 @@ let stream_key = stream_key.as_str();
         violation: CodexProviderStreamConflict,
         method: &str,
     ) {
-        let (emitter, provider_turn_id, finalized, model, terminated_background_commands) = {
-            {
-                let flow = {
-                    let stream_key = stream_key.to_owned();
-                    self.state
-                        .with(move |state| {
-                            let stream_key = stream_key.as_str();
-                            ControlFlow::Continue({
-                                let model = state
-                                    .effective_model
-                                    .clone()
-                                    .unwrap_or_else(|| "codex".to_string());
-                                let (emitter, turn_id, provider_turn_id, finalized) = {
-                                    let Some(stream) = state.subagent_streams.get_mut(stream_key)
-                                    else {
-                                        return ControlFlow::Break(());
-                                    };
-                                    let provider_turn_id = stream.active_turn_id.clone();
-                                    let turn_id = provider_turn_id
-                                        .clone()
-                                        .unwrap_or_else(|| "<no-active-turn>".to_string());
-                                    if !push_codex_terminated_turn(
-                                        &mut stream.terminated_turns,
-                                        turn_id.clone(),
-                                    ) {
-                                        return ControlFlow::Break(());
-                                    }
-                                    stream.terminated_turn_awaiting_replacement =
-                                        Some(turn_id.clone());
-                                    let finalized =
-                                        stream.current_message_id.clone().map(|message_id| {
-                                            let kind = if stream.current_reasoning_only {
-                                                CodexProviderItemKind::Reasoning
-                                            } else {
-                                                CodexProviderItemKind::AgentMessage
-                                            };
-                                            Self::finalize_subagent_provider_stream(
-                                                stream_key,
-                                                stream,
-                                                None,
-                                                message_id,
-                                                kind,
-                                                &model,
-                                                CodexProviderStreamFinalization::TurnAborted,
-                                            )
-                                        });
-                                    if let Some(finalized) = finalized.as_ref() {
-                                        push_codex_provider_item_tombstone(
-                                            &mut stream.provider_item_tombstones,
-                                            CodexProviderItemTombstone {
-                                                owner_thread_id: stream_key.to_string(),
-                                                turn_id: finalized.turn_id.clone(),
-                                                message_id: finalized.message_id.clone(),
-                                                kind: finalized.kind,
-                                                disposition:
-                                                    CodexProviderItemDisposition::TurnTerminated,
-                                                accepted_text: finalized.content.clone(),
-                                                accepted_reasoning: finalized
-                                                    .reasoning
-                                                    .clone()
-                                                    .unwrap_or_default(),
-                                                late_text: String::new(),
-                                                late_reasoning: String::new(),
-                                                late_event_count: 0,
-                                                late_bytes: 0,
-                                            },
-                                        );
-                                    }
-                                    stream.active_turn_id = None;
-                                    stream.tool_container = None;
-                                    stream.pending_tool_call_ids.clear();
-                                    stream.tool_container_images.clear();
-                                    stream.pending_message_metadata = None;
-                                    (
-                                        Arc::clone(&stream.emitter),
-                                        turn_id,
-                                        provider_turn_id,
-                                        finalized,
-                                    )
-                                };
-                                let terminated_background_commands =
-                                    take_codex_commands_for_turn(state, stream_key, &turn_id);
-                                (
-                                    emitter,
-                                    provider_turn_id,
-                                    finalized,
-                                    model,
-                                    terminated_background_commands,
-                                )
-                            })
-                        })
-                        .await
-                };
-                match flow {
-                    ControlFlow::Continue(value) => value,
-                    ControlFlow::Break(early) => return early,
-                }
-            }
-        };
         tracing::warn!(
             codex_method = method,
             ?violation,
             "Terminating Codex child turn after provider-item identity violation"
         );
+        self.fail_subagent_turn(
+            stream_key,
+            CodexChildTurnFailure::Identity,
+            codex_stream_identity_violation_message(violation),
+        )
+        .await;
+    }
+
+    async fn fail_subagent_turn(
+        &self,
+        stream_key: &str,
+        failure: CodexChildTurnFailure,
+        reason: &'static str,
+    ) {
+        let key = stream_key.to_owned();
+        let Some((emitter, interrupt, finalized, model, commands)) = self
+            .state
+            .with(move |state| {
+                let stream = state.subagent_streams.get_mut(&key)?;
+                let interrupt = if matches!(failure, CodexChildTurnFailure::Identity) {
+                    stream.active_turn_id.clone()
+                } else {
+                    None
+                };
+                let turn_id = match failure {
+                    CodexChildTurnFailure::Identity => stream.active_turn_id.clone(),
+                    CodexChildTurnFailure::ThreadClosed(deferred) => {
+                        stream.active_turn_id.clone().or(deferred)
+                    }
+                    CodexChildTurnFailure::MissingId if !stream.native_work_started => None,
+                    CodexChildTurnFailure::Terminal(id)
+                        if !stream.native_work_started
+                            || stream.active_turn_id.as_ref() == Some(&id) =>
+                    {
+                        Some(id)
+                    }
+                    _ => return None,
+                };
+                if let Some(turn_id) = &turn_id {
+                    if !push_codex_terminated_turn(&mut stream.terminated_turns, turn_id.clone()) {
+                        return None;
+                    }
+                    stream.terminated_turn_awaiting_replacement = Some(turn_id.clone());
+                } else if stream.native_work_started {
+                    return None;
+                }
+                let model = state
+                    .effective_model
+                    .clone()
+                    .unwrap_or_else(|| "codex".to_owned());
+                let finalized = stream.current_message_id.clone().map(|message_id| {
+                    let kind = if stream.current_reasoning_only {
+                        CodexProviderItemKind::Reasoning
+                    } else {
+                        CodexProviderItemKind::AgentMessage
+                    };
+                    Self::finalize_subagent_provider_stream(
+                        &key,
+                        stream,
+                        None,
+                        message_id,
+                        kind,
+                        &model,
+                        CodexProviderStreamFinalization::TurnAborted,
+                    )
+                });
+                if let Some(finalized) = finalized.as_ref() {
+                    push_codex_provider_item_tombstone(
+                        &mut stream.provider_item_tombstones,
+                        CodexProviderItemTombstone {
+                            owner_thread_id: key.clone(),
+                            turn_id: finalized.turn_id.clone(),
+                            message_id: finalized.message_id.clone(),
+                            kind: finalized.kind,
+                            disposition: CodexProviderItemDisposition::TurnTerminated,
+                            accepted_text: finalized.content.clone(),
+                            accepted_reasoning: finalized.reasoning.clone().unwrap_or_default(),
+                            late_text: String::new(),
+                            late_reasoning: String::new(),
+                            late_event_count: 0,
+                            late_bytes: 0,
+                        },
+                    );
+                }
+                stream.active_turn_id = None;
+                stream.tool_container = None;
+                stream.pending_tool_call_ids.clear();
+                stream.tool_container_images.clear();
+                stream.pending_message_metadata = None;
+                let emitter = Arc::clone(&stream.emitter);
+                let commands = match turn_id {
+                    Some(id) => take_codex_commands_for_turn(state, &key, &id),
+                    None => Vec::new(),
+                };
+                Some((emitter, interrupt, finalized, model, commands))
+            })
+            .await
+        else {
+            // An unidentifiable notification must not cancel another turn.
+            self.emitter.backend_error(reason);
+            return;
+        };
         if let Some(finalized) = finalized {
             Self::emit_finalized_subagent_provider_item(finalized, &model);
         }
-        for command in terminated_background_commands {
-            emitter.cancel_pending_tool(
-                &command.tool_call_id,
-                "Codex background command was cancelled after a stream identity violation",
-            );
+        for command in commands {
+            emitter.cancel_pending_tool(&command.tool_call_id, reason);
         }
-        emitter.backend_error(codex_stream_identity_violation_message(violation));
-        emitter.operation_cancelled("Stream identity violation");
-        if let Some(provider_turn_id) = provider_turn_id {
+        emitter.backend_error(reason);
+        emitter.operation_cancelled(reason);
+        self.finish_codex_child_work(stream_key, CodexChildCompletion::Failed)
+            .await;
+        if let Some(turn_id) = interrupt {
             self.rpc.spawn_request(
                 "turn/interrupt",
-                json!({
-                    "threadId": stream_key,
-                    "turnId": provider_turn_id,
-                }),
+                json!({ "threadId": stream_key, "turnId": turn_id }),
             );
         }
     }
@@ -14463,7 +14279,9 @@ let stream_key = stream_key.as_str();
                 let item_id = self
                     .tool_call_completed_id(params, provider_item_id, "run_command")
                     .await;
-                let Some((_, _)) = self.take_command_receipt(params, provider_item_id).await else {
+                let Some((_, outstanding)) =
+                    self.take_command_receipt(params, provider_item_id).await
+                else {
                     return;
                 };
                 self.warn_codex_raw_contract_drift_once_if_needed().await;
@@ -14498,42 +14316,14 @@ let stream_key = stream_key.as_str();
                 );
                 self.complete_subagent_tool_calls(stream_key, std::slice::from_ref(&item_id))
                     .await;
-                let pending_spawn_terminal =
-                    {
-                        {
-                            let stream_key = stream_key.to_owned();
-                            self.state
-                                .with(move |state| {
-                                    let stream_key = stream_key.as_str();
-                                    if !success
-                                        && let Some(stream) =
-                                            state.subagent_streams.get_mut(stream_key)
-                                    {
-                                        stream.background_work_failed = true;
-                                        if stream.pending_spawn_terminal_status.is_some() {
-                                            stream.pending_spawn_terminal_status =
-                                                Some("failed".to_owned());
-                                        }
-                                    }
-                                    let still_running = state
-                                        .background_commands
-                                        .keys()
-                                        .chain(state.outstanding_command_executions.keys())
-                                        .any(|(thread_id, _)| thread_id == stream_key);
-                                    if still_running {
-                                        None
-                                    } else {
-                                        state.subagent_streams.get_mut(stream_key).and_then(
-                                            |stream| stream.pending_spawn_terminal_status.take(),
-                                        )
-                                    }
-                                })
-                                .await
-                        }
-                    };
-                if let Some(status) = pending_spawn_terminal {
-                    self.terminalize_codex_subagent_spawn(stream_key, &status)
-                        .await;
+                if let Some(command) = outstanding {
+                    self.finish_codex_child_work(
+                        stream_key,
+                        CodexChildCompletion::Command(command.turn_id),
+                    )
+                    .await;
+                } else {
+                    emitter.backend_error("Codex child command receipt lost its owning turn");
                 }
             }
             "fileChange" => {
@@ -14940,9 +14730,9 @@ let stream_key = stream_key.as_str();
         &self,
         params: &Value,
         stream_key: &str,
-        model: &str,
+        model: Option<&str>,
     ) {
-        let Some((turn_id, token_usage)) = extract_turn_token_usage(params, Some(model)) else {
+        let Some((turn_id, token_usage)) = extract_turn_token_usage(params, model) else {
             return;
         };
         if let Some((emitter, pending, token_usage, context_breakdown)) = self
@@ -14994,145 +14784,203 @@ let stream_key = stream_key.as_str();
         }
     }
 
-    async fn handle_completed_subagent_token_usage(
-        &self,
-        params: &Value,
-        stream_key: &str,
-        model: &str,
-    ) {
-        let Some((turn_id, token_usage)) = extract_turn_token_usage(params, Some(model)) else {
+    async fn handle_subagent_turn_started(&self, params: &Value, stream_key: &str) {
+        let Some(turn_id) = extract_turn_id(params).filter(|id| !id.trim().is_empty()) else {
+            self.fail_subagent_turn(
+                stream_key,
+                CodexChildTurnFailure::MissingId,
+                "Codex native child turn/started omitted the turn ID",
+            )
+            .await;
             return;
         };
-        if let Some((emitter, pending, token_usage, context_breakdown)) = self
-            .record_completed_subagent_token_usage(stream_key, turn_id, token_usage)
-            .await
-        {
-            emit_codex_message_metadata_update(
-                emitter.as_ref(),
-                pending,
-                Some(token_usage),
-                None,
-                context_breakdown,
-            );
-        }
-    }
-
-    async fn record_completed_subagent_token_usage(
-        &self,
-        stream_key: &str,
-        turn_id: String,
-        token_usage: Value,
-    ) -> Option<(
-        Arc<TurnEmitter>,
-        PendingCodexMessageMetadata,
-        Value,
-        Option<Value>,
-    )> {
-        {
-            let stream_key = stream_key.to_owned();
-            self.state
-                .with(move |state| {
-                    let stream_key = stream_key.as_str();
-                    let stream = state.completed_subagent_streams.get_mut(stream_key)?;
-                    let pending_ready = stream
-                        .pending_message_metadata
-                        .as_ref()
-                        .is_some_and(|pending| pending.turn_id == turn_id);
-                    if !pending_ready {
-                        return None;
-                    }
-                    let pending = stream.pending_message_metadata.take()?;
-                    Some((Arc::clone(&stream.emitter), pending, token_usage, None))
-                })
-                .await
-        }
-    }
-
-    async fn handle_subagent_turn_completed(&self, params: &Value, stream_key: &str, model: &str) {
-        let completed_turn_id = extract_turn_id(params);
-        let consumed_terminated_turn = {
-            {
-                let flow = {
-                    let completed_turn_id = completed_turn_id.clone();
-                    let stream_key = stream_key.to_owned();
-                    self.state
-                        .with(move |state| {
-                            let stream_key = stream_key.as_str();
-                            ControlFlow::Continue({
-                                let Some(stream) = state.subagent_streams.get_mut(stream_key)
-                                else {
-                                    return ControlFlow::Break(());
-                                };
-                                match completed_turn_id.as_ref() {
-                                    Some(completed_turn_id)
-                                        if stream
-                                            .terminated_turns
-                                            .iter()
-                                            .any(|turn| turn.turn_id == *completed_turn_id) =>
-                                    {
-                                        stream.token_usage_by_turn.remove(completed_turn_id);
-                                        stream.model_token_usage_by_turn.remove(completed_turn_id);
-                                        true
-                                    }
-                                    _ => false,
-                                }
-                            })
-                        })
-                        .await
-                };
-                match flow {
-                    ControlFlow::Continue(value) => value,
-                    ControlFlow::Break(early) => return early,
+        let Some((duplicate, busy)) = self
+            .state
+            .with({
+                let key = stream_key.to_owned();
+                let turn_id = turn_id.clone();
+                move |state| {
+                    let stream = state.subagent_streams.get(&key)?;
+                    let duplicate = stream.active_turn_id.as_ref() == Some(&turn_id)
+                        || stream.completed_turn_ids.contains(&turn_id)
+                        || stream.terminated_turns.iter().any(|t| t.turn_id == turn_id);
+                    Some((duplicate, stream.active_turn_id.is_some()))
                 }
-            }
+            })
+            .await
+        else {
+            return;
         };
-        if consumed_terminated_turn {
-            tracing::debug!("Consumed completion for terminated Codex child turn");
+        if duplicate {
+            tracing::debug!("Ignoring duplicate Codex child turn start");
+            return;
+        }
+        if busy {
+            self.emitter.backend_error(
+                "Codex native child started a different turn before finishing its active turn",
+            );
+            return;
+        }
+        if let Err(error) = self.reactivate_codex_child_relay(stream_key).await {
+            self.state.with(|state| state.transport_closed = true).await;
+            self.emitter.backend_error(&error);
+            self.emitter.close(&error);
             return;
         }
         self.close_subagent_tool_container_if_open(stream_key).await;
+        let key = stream_key.to_owned();
+        let Some((emitter, progress)) = self
+            .state
+            .with(move |state| {
+                let stream = state.subagent_streams.get_mut(&key)?;
+                stream.terminated_turn_awaiting_replacement = None;
+                stream.native_work_started = true;
+                stream.active_turn_id = Some(turn_id);
+                stream.current_message_id = None;
+                stream.current_generated_identity = None;
+                stream.current_reasoning_only = false;
+                stream.current_stream_published = false;
+                stream.current_response = None;
+                stream.current_text.clear();
+                stream.current_reasoning.clear();
+                stream.current_tool_call_ids.clear();
+                stream.current_images.clear();
+                stream.pending_tool_call_ids.clear();
+                stream.tool_container_images.clear();
+                stream.retired_unpublished_message_ids.clear();
+                stream.provider_supersessions_this_turn = 0;
+                stream.supersession_warning_emitted = false;
+                stream.pending_message_metadata = None;
+                stream.waiting_for_command_turn = None;
+                stream.background_work_failed = false;
+                let progress = ToolProgressData {
+                    tool_call_id: stream.progress_tool_call_id.to_string(),
+                    execution_mode: ToolExecutionMode::Background,
+                    cancellable: false,
+                    update: ToolProgressUpdate::SubAgent(protocol::SubAgentProgress {
+                        backend_kind: None,
+                        agent_id: stream.agent_id.clone(),
+                        agent_name: stream.agent_name.clone(),
+                        last_tool_name: None,
+                        tool_calls: 0,
+                        completed: false,
+                        status: protocol::SubAgentProgressStatus::Running,
+                    }),
+                };
+                Some((Arc::clone(&stream.emitter), progress))
+            })
+            .await
+        else {
+            self.state.with(|state| state.transport_closed = true).await;
+            let error = "Codex native turn start lost its original spawn attribution";
+            self.emitter.backend_error(error);
+            self.emitter.close(error);
+            return;
+        };
+        emitter.typing_status_changed(true);
+        self.emitter.tool_progress(&progress);
+    }
+
+    async fn handle_subagent_turn_completed(&self, params: &Value, stream_key: &str, model: &str) {
+        let Some(completed_turn_id) = extract_turn_id(params).filter(|id| !id.trim().is_empty())
+        else {
+            self.fail_subagent_turn(
+                stream_key,
+                CodexChildTurnFailure::MissingId,
+                "Codex native child turn/completed omitted the turn ID",
+            )
+            .await;
+            return;
+        };
+        // Late accounting for a previous turn must not close the current response or tools.
+        self.handle_subagent_token_usage_updated(params, stream_key, Some(model))
+            .await;
+        let Some((started, matching_turn, already_completed)) = self
+            .state
+            .with({
+                let key = stream_key.to_owned();
+                let turn_id = completed_turn_id.clone();
+                move |state| {
+                    let stream = state.subagent_streams.get_mut(&key)?;
+                    if stream.terminated_turns.iter().any(|t| t.turn_id == turn_id) {
+                        stream.token_usage_by_turn.remove(&turn_id);
+                        stream.model_token_usage_by_turn.remove(&turn_id);
+                        return None;
+                    }
+                    Some((
+                        stream.native_work_started,
+                        stream.active_turn_id.as_ref() == Some(&turn_id),
+                        stream.completed_turn_ids.contains(&turn_id),
+                    ))
+                }
+            })
+            .await
+        else {
+            return;
+        };
         let turn_status = params
             .get("turn")
-            .and_then(|v| v.get("status"))
+            .and_then(|turn| turn.get("status"))
             .and_then(Value::as_str)
-            .unwrap_or("completed")
-            .to_string();
-        let open_item_requires_termination = {
-            {
-                let completed_turn_id = completed_turn_id.clone();
-                let turn_status = turn_status.clone();
-                {
-                    let stream_key = stream_key.to_owned();
-                    self.state
-                        .with(move |state| {
-                            let stream_key = stream_key.as_str();
-                            state
-                                .subagent_streams
-                                .get(stream_key)
-                                .is_some_and(|stream| {
-                                    let matching_turn =
-                                        completed_turn_id.as_ref().is_none_or(|turn_id| {
-                                            stream.active_turn_id.as_ref() == Some(turn_id)
-                                        });
-                                    let durable_idless_reasoning = stream.current_reasoning_only
-                                        && stream.current_stream_published
-                                        && stream.current_generated_identity.as_ref().is_some_and(
-                                            |identity| {
-                                                identity.origin
-                                                    == CodexProviderResponseOrigin::IdlessReasoning
-                                            },
-                                        )
-                                        && contains_non_whitespace(&stream.current_reasoning);
-                                    stream.current_message_id.is_some()
-                                        && (!matching_turn
-                                            || (turn_status != "interrupted"
-                                                && !durable_idless_reasoning))
-                                })
-                        })
-                        .await
-                }
+            .filter(|status| matches!(*status, "completed" | "failed" | "interrupted"));
+        if started && !matching_turn {
+            if !already_completed {
+                self.emitter
+                    .backend_error("Codex native child completed a turn that never started");
+            } else if turn_status.is_none() {
+                self.emitter
+                    .backend_error("Codex native child turn/completed omitted a terminal status");
+            } else {
+                tracing::debug!("Received accounting for a completed Codex child turn");
             }
+            return;
+        }
+        let Some(turn_status) = turn_status.filter(|_| started) else {
+            let error = if started {
+                "Codex native child turn/completed omitted a terminal status"
+            } else {
+                "Codex native child completed before its first turn started"
+            };
+            self.finalize_incomplete_strict_response(params, None).await;
+            self.fail_subagent_turn(
+                stream_key,
+                CodexChildTurnFailure::Terminal(completed_turn_id),
+                error,
+            )
+            .await;
+            return;
         };
+        self.finalize_incomplete_strict_response(params, incomplete_turn_response_error(params))
+            .await;
+        self.close_subagent_tool_container_if_open(stream_key).await;
+        let interrupted = turn_status == "interrupted";
+        let completion = match turn_status {
+            "completed" => CodexChildCompletion::Succeeded(completed_turn_id.clone()),
+            "interrupted" => CodexChildCompletion::Interrupted,
+            _ => CodexChildCompletion::Failed,
+        };
+        let open_item_requires_termination = self
+            .state
+            .with({
+                let key = stream_key.to_owned();
+                move |state| {
+                    state.subagent_streams.get(&key).is_some_and(|stream| {
+                        let durable_idless_reasoning = stream.current_reasoning_only
+                            && stream.current_stream_published
+                            && stream
+                                .current_generated_identity
+                                .as_ref()
+                                .is_some_and(|identity| {
+                                    identity.origin == CodexProviderResponseOrigin::IdlessReasoning
+                                })
+                            && contains_non_whitespace(&stream.current_reasoning);
+                        stream.current_message_id.is_some()
+                            && !interrupted
+                            && !durable_idless_reasoning
+                    })
+                }
+            })
+            .await;
         if open_item_requires_termination {
             self.reject_subagent_message_identity(
                 stream_key,
@@ -15142,19 +14990,6 @@ let stream_key = stream_key.as_str();
             .await;
             return;
         }
-        if let Some((turn_id, token_usage)) = extract_turn_token_usage(params, Some(model))
-            && let Some((emitter, pending, token_usage, context_breakdown)) = self
-                .record_subagent_token_usage(stream_key, turn_id, token_usage)
-                .await
-        {
-            emit_codex_message_metadata_update(
-                emitter.as_ref(),
-                pending,
-                Some(token_usage),
-                None,
-                context_breakdown,
-            );
-        }
         let Some((
             emitter,
             interrupted_published_stream,
@@ -15162,26 +14997,23 @@ let stream_key = stream_key.as_str();
             terminated_turn_id,
         )) = ({
             {
-                let turn_status = turn_status.clone();
-                let notification_turn_id = extract_turn_id(params);
                 let stream_key = stream_key.to_owned();
                 self.state
                     .with(move |state| {
-                        let stream_key = stream_key.as_str();
-                        state.subagent_streams.get_mut(stream_key).map(|stream| {
-                            let open_item_published = stream.current_stream_published;
-                            let mut interrupted_published_stream = None;
-                            let mut partial_idless_reasoning = None;
-                            let mut terminated_turn_id = None;
-                            if notification_turn_id.as_ref().is_none_or(|turn_id| {
-                                stream.active_turn_id.as_ref() == Some(turn_id)
-                            }) {
-                                let locally_completed_turn_id = completed_turn_id
-                                    .clone()
-                                    .or_else(|| stream.active_turn_id.clone());
+                        state
+                            .subagent_streams
+                            .get_mut(&stream_key)
+                            .and_then(|stream| {
+                                if stream.active_turn_id.as_ref() != Some(&completed_turn_id) {
+                                    return None;
+                                }
+                                let open_item_published = stream.current_stream_published;
+                                let mut interrupted_published_stream = None;
+                                let mut partial_idless_reasoning = None;
+                                let mut terminated_turn_id = None;
                                 let reasoning = contains_non_whitespace(&stream.current_reasoning)
                                     .then(|| stream.current_reasoning.clone());
-                                if turn_status == "interrupted"
+                                if interrupted
                                     && open_item_published
                                     && let Some(message_id) = stream.current_message_id.clone()
                                 {
@@ -15237,18 +15069,17 @@ let stream_key = stream_key.as_str();
                                         ));
                                     }
                                 }
-                                if turn_status == "interrupted"
-                                    || partial_idless_reasoning.is_some()
-                                {
+                                if interrupted || partial_idless_reasoning.is_some() {
                                     stream.pending_message_metadata = None;
-                                    if let Some(turn_id) = locally_completed_turn_id {
-                                        terminated_turn_id = Some(turn_id.clone());
-                                        push_codex_terminated_turn(
-                                            &mut stream.terminated_turns,
-                                            turn_id.clone(),
-                                        );
-                                        stream.terminated_turn_awaiting_replacement = Some(turn_id);
-                                    }
+                                    terminated_turn_id = Some(completed_turn_id.clone());
+                                    push_codex_terminated_turn(
+                                        &mut stream.terminated_turns,
+                                        completed_turn_id.clone(),
+                                    );
+                                    stream.terminated_turn_awaiting_replacement =
+                                        Some(completed_turn_id);
+                                } else {
+                                    stream.completed_turn_ids.insert(completed_turn_id);
                                 }
                                 stream.active_turn_id = None;
                                 stream.current_message_id = None;
@@ -15260,14 +15091,13 @@ let stream_key = stream_key.as_str();
                                 stream.current_reasoning.clear();
                                 stream.current_tool_call_ids.clear();
                                 stream.current_images.clear();
-                            }
-                            (
-                                Arc::clone(&stream.emitter),
-                                interrupted_published_stream,
-                                partial_idless_reasoning,
-                                terminated_turn_id,
-                            )
-                        })
+                                Some((
+                                    Arc::clone(&stream.emitter),
+                                    interrupted_published_stream,
+                                    partial_idless_reasoning,
+                                    terminated_turn_id,
+                                ))
+                            })
                     })
                     .await
             }
@@ -15303,8 +15133,6 @@ let stream_key = stream_key.as_str();
                     ..StreamEndPayload::default()
                 },
             );
-            emitter.operation_cancelled("Operation cancelled");
-            return;
         }
 
         if let Some((response, reasoning)) = partial_idless_reasoning {
@@ -15319,10 +15147,12 @@ let stream_key = stream_key.as_str();
                 },
             );
             emitter.operation_cancelled("Codex child turn ended before reasoning item completion");
+            self.finish_codex_child_work(stream_key, CodexChildCompletion::Interrupted)
+                .await;
             return;
         }
 
-        if turn_status == "interrupted" {
+        if interrupted {
             emitter.operation_cancelled("Operation cancelled");
         } else {
             emitter.typing_status_changed(false);
@@ -15341,157 +15171,125 @@ let stream_key = stream_key.as_str();
             status = turn_status,
             "Codex child turn completed; retaining ownership for possible follow-up"
         );
-        let deferred_for_background_work = {
-            {
-                let turn_status = turn_status.clone();
-                let stream_key = stream_key.to_owned();
-                self.state.with(move |state| {
-let stream_key = stream_key.as_str();
-            let has_background_work = state
-                .background_commands
-                .keys()
-                .chain(state.outstanding_command_executions.keys())
-                .any(|(thread_id, _)| thread_id == stream_key);
-            let terminal_status = if state
-                .subagent_streams
-                .get(stream_key)
-                .is_some_and(|stream| stream.background_work_failed)
-            {
-                "failed"
-            } else {
-                turn_status.as_str()
-            }
-            .to_owned();
-            eprintln!(
-                "TYDE CODEX CHILD TURN TERMINAL provider_status={turn_status} background_work_failed={} has_background_work={has_background_work} terminal_status={terminal_status}",
-                state
-                    .subagent_streams
-                    .get(stream_key)
-                    .is_some_and(|stream| stream.background_work_failed),
-            );
-            if has_background_work && turn_status == "completed" {
-                if let Some(stream) = state.subagent_streams.get_mut(stream_key) {
-                    stream.pending_spawn_terminal_status = Some(terminal_status);
-                }
-                true
-            } else {
-                false
-            }
-})
-.await
-            }
-        };
-        if deferred_for_background_work {
-            tracing::info!("Deferring native spawn terminal until child background work completes");
-            return;
-        }
-        let terminal_status = {
-            let stream_key = stream_key.to_owned();
-            self.state
-                .with(move |state| {
-                    let stream_key = stream_key.as_str();
-                    if state
-                        .subagent_streams
-                        .get(stream_key)
-                        .is_some_and(|stream| stream.background_work_failed)
-                    {
-                        "failed"
-                    } else {
-                        turn_status.as_str()
-                    }
-                    .to_owned()
-                })
-                .await
-        };
-        self.terminalize_codex_subagent_spawn(stream_key, &terminal_status)
-            .await;
+        self.finish_codex_child_work(stream_key, completion).await;
     }
 
-    async fn terminalize_codex_subagent_spawn(&self, stream_key: &str, turn_status: &str) {
-        let terminal = {
-            {
-                let stream_key = stream_key.to_owned();
-                self.state
-                    .with(move |state| {
-                        let stream_key = stream_key.as_str();
-                        let terminal = state.subagent_streams.get_mut(stream_key).map(|stream| {
-                            stream.native_work_started = true;
-                            (
-                                stream.spawn_item_id.clone(),
-                                stream.progress_tool_call_id.clone(),
-                                stream.agent_id.clone(),
-                                stream.agent_name.clone(),
-                                stream.current_tool_call_ids.len() as u64,
-                            )
-                        });
-                        if let Some((tool_call_id, ..)) = terminal.as_ref() {
-                            state.native_subagent_tool_call_ids.remove(tool_call_id);
+    async fn finish_codex_child_work(&self, stream_key: &str, event: CodexChildCompletion) {
+        let key = stream_key.to_owned();
+        let parent = Arc::clone(&self.emitter);
+        let relocation_wake = self.relocation_wake.clone();
+        // Command completion can run independently of the notification reader.
+        // Check readiness, consume the terminal and publish it in one transition
+        // so an old command cannot finish a new turn on this relay.
+        let terminal = self
+            .state
+            .with(move |state| {
+                let stream = state.subagent_streams.get_mut(&key)?;
+                let (turn_status, command_turn) = match &event {
+                    CodexChildCompletion::Command(turn_id) => {
+                        if stream.waiting_for_command_turn.as_ref() != Some(turn_id) {
+                            return None;
                         }
-                        terminal
+                        ("completed", Some(turn_id))
+                    }
+                    CodexChildCompletion::Succeeded(id) => ("completed", Some(id)),
+                    CodexChildCompletion::Failed => ("failed", None),
+                    CodexChildCompletion::Interrupted => ("interrupted", None),
+                    CodexChildCompletion::OwnerExit => {
+                        if !stream.has_running_native_work() {
+                            return None;
+                        }
+                        ("cancelled", None)
+                    }
+                };
+                let has_background_work = command_turn.is_some_and(|turn_id| {
+                    state.outstanding_command_executions.iter().any(|((thread_id, _), command)| {
+                        thread_id == &key && &command.turn_id == turn_id
                     })
-                    .await
-            }
-        };
-        if let Some((_, tool_call_id, agent_id, agent_name, tool_calls)) = terminal {
-            eprintln!(
-                "TYDE CODEX CHILD SPAWN TERMINALIZE pending={} status={turn_status}",
-                self.emitter.has_pending_tool_request(&tool_call_id)
-            );
-            tracing::info!(
-                status = turn_status,
-                "Terminalizing Codex native background spawn"
-            );
-            let success = turn_status == "completed";
-            let cancelled = matches!(
-                turn_status,
-                "interrupted" | "cancelled" | "canceled" | "stopped"
-            );
-            let status = if success {
-                protocol::SubAgentProgressStatus::Completed
-            } else if cancelled {
-                protocol::SubAgentProgressStatus::Stopped
-            } else {
-                protocol::SubAgentProgressStatus::Failed
-            };
-            self.emitter.tool_progress(&ToolProgressData {
-                tool_call_id: tool_call_id.clone(),
-                execution_mode: ToolExecutionMode::Background,
-                cancellable: false,
-                update: ToolProgressUpdate::SubAgent(protocol::SubAgentProgress {
-                    backend_kind: None,
-                    agent_id,
-                    agent_name,
-                    last_tool_name: None,
-                    tool_calls,
-                    completed: true,
-                    status,
-                }),
-            });
-            if !self.emitter.has_pending_tool_request(&tool_call_id) {
-                return;
-            }
-            if cancelled {
-                self.emitter.cancel_pending_tool(
-                    &tool_call_id,
-                    "Codex child was cancelled before it completed",
+                });
+                let terminal_status = if turn_status == "completed" && stream.background_work_failed {
+                    "failed"
+                } else {
+                    turn_status
+                };
+                if !matches!(event, CodexChildCompletion::Command(_) | CodexChildCompletion::OwnerExit) {
+                    eprintln!(
+                        "TYDE CODEX CHILD TURN TERMINAL provider_status={turn_status} background_work_failed={} has_background_work={has_background_work} terminal_status={terminal_status}",
+                        stream.background_work_failed,
+                    );
+                }
+                if has_background_work {
+                    stream.waiting_for_command_turn = command_turn.cloned();
+                    tracing::info!("Deferring native spawn terminal until child background work completes");
+                    return None;
+                }
+                stream.native_work_started = true;
+                stream.background_work_failed = false;
+                stream.waiting_for_command_turn = None;
+                state.native_subagent_tool_call_ids.remove(&stream.spawn_item_id);
+                let status = match terminal_status {
+                    "completed" => protocol::SubAgentProgressStatus::Completed,
+                    "interrupted" | "cancelled" => protocol::SubAgentProgressStatus::Stopped,
+                    _ => protocol::SubAgentProgressStatus::Failed,
+                };
+                let tool_call_id = stream.progress_tool_call_id.to_string();
+                eprintln!(
+                    "TYDE CODEX CHILD SPAWN TERMINALIZE pending={} status={terminal_status}",
+                    parent.has_pending_tool_request(&tool_call_id)
                 );
-                self.mark_tool_completed(&tool_call_id).await;
-            } else {
-                let tool_name = self
-                    .emitter
-                    .tool_request_name(&tool_call_id)
-                    .unwrap_or_else(|| "spawnAgent".to_owned());
-                self.emit_tool_execution_completed(
-                    &tool_call_id,
-                    &tool_name,
-                    success,
-                    json!({ "kind": "Other", "result": { "status": turn_status } }),
-                    (!success)
-                        .then(|| format!("Codex child turn ended with status '{turn_status}'")),
-                )
-                .await;
+                tracing::info!(
+                    status = terminal_status,
+                    "Terminalizing Codex native background spawn"
+                );
+                parent.tool_progress(&ToolProgressData {
+                    tool_call_id: tool_call_id.clone(),
+                    execution_mode: ToolExecutionMode::Background,
+                    cancellable: false,
+                    update: ToolProgressUpdate::SubAgent(protocol::SubAgentProgress {
+                        backend_kind: None,
+                        agent_id: stream.agent_id.clone(),
+                        agent_name: stream.agent_name.clone(),
+                        last_tool_name: None,
+                        tool_calls: stream.current_tool_call_ids.len() as u64,
+                        completed: true,
+                        status,
+                    }),
+                });
+                if parent.has_pending_tool_request(&tool_call_id) {
+                    Some((tool_call_id, terminal_status.to_owned()))
+                } else {
+                    relocation_wake.send_replace(());
+                    None
+                }
+            })
+            .await;
+        let Some((tool_call_id, turn_status)) = terminal else {
+            return;
+        };
+        if matches!(turn_status.as_str(), "interrupted" | "cancelled") {
+            self.emitter.cancel_pending_tool(
+                &tool_call_id,
+                "Codex child was cancelled before it completed",
+            );
+            self.mark_tool_completed(&tool_call_id).await;
+        } else if let Some(tool_name) = self.emitter.tool_request_name(&tool_call_id) {
+            let success = turn_status == "completed";
+            self.emit_tool_execution_completed(
+                &tool_call_id,
+                &tool_name,
+                success,
+                json!({ "kind": "Other", "result": { "status": turn_status } }),
+                (!success).then(|| format!("Codex child turn ended with status '{turn_status}'")),
+            )
+            .await;
+        } else {
+            let message = "Codex native spawn lost its tool declaration";
+            if !self.emitter.fail_pending_tool(&tool_call_id, message) {
+                self.emitter.backend_error(message);
             }
+            self.mark_tool_completed(&tool_call_id).await;
         }
+        self.relocation_wake.send_replace(());
     }
 
     async fn handle_legacy_codex_event(&self, method: &str, params: &Value) {
@@ -15827,7 +15625,7 @@ let stream_key = stream_key.as_str();
                 .await
         };
         if terminal {
-            self.complete_all_codex_subagents().await;
+            self.cancel_unregistered_codex_spawns().await;
             if let ChatEvent::MessageAdded(error) = backend_error_message(message) {
                 let id = self.emitter.diagnostic_message(error);
                 self.record_native_retry_diagnostic(
@@ -17388,7 +17186,10 @@ let stream_key = stream_key.as_str();
                 {
                     let receiver_thread_id = receiver_thread_id.clone();
                     self.state.with(move |state| {
-                if spawn.sender_thread_id != state.thread_id {
+                if state.rejected_subagent_threads.contains_key(&receiver_thread_id) {
+                    tracing::info!("Ignoring repeated metadata for a rejected Codex child");
+                    (None, true)
+                } else if spawn.sender_thread_id != state.thread_id {
                     let message = format!(
                         "Codex ownership invariant failed: spawn metadata for child thread '{}' names sender '{}' instead of parent thread '{}'",
                         receiver_thread_id, spawn.sender_thread_id, state.thread_id
@@ -17499,7 +17300,9 @@ let stream_key = stream_key.as_str();
                 let agent_path = activity.agent_path.clone();
                 let activity_item_id = activity.item_id.clone();
                 self.state.with(move |state| {
-            if let Some(message) = state.conflicting_subagent_threads.get(&thread_id) {
+            if state.rejected_subagent_threads.contains_key(&thread_id) {
+                (None, None, None, true, false)
+            } else if let Some(message) = state.conflicting_subagent_threads.get(&thread_id) {
                 (None, None, Some(message.clone()), false, false)
             } else if let Some(stream) = state.subagent_streams.get(&thread_id) {
                 if (stream.activity_item_id.is_none() || stream.agent_path == agent_path)
@@ -17631,24 +17434,29 @@ let stream_key = stream_key.as_str();
         } else {
             spawn_item_id.clone()
         };
-        let handle = match subagent_sink
-            .on_subagent_spawned(
-                progress_tool_call_id.clone(),
-                spawn.name,
-                spawn_prompt
-                    .clone()
-                    .unwrap_or_else(|| activity.agent_path.clone()),
-                spawn.agent_type,
-                Some(SessionId(thread_id.clone())),
-            )
-            .await
-        {
+        let registration = async {
+            let progress_owner = self
+                .emitter
+                .retain_tool_progress(&progress_tool_call_id)
+                .ok_or_else(|| "Codex child has no registered spawn request".to_owned())?;
+            let handle = subagent_sink
+                .on_subagent_spawned(
+                    progress_tool_call_id.clone(),
+                    spawn.name,
+                    spawn_prompt
+                        .clone()
+                        .unwrap_or_else(|| activity.agent_path.clone()),
+                    spawn.agent_type,
+                    Some(SessionId(thread_id.clone())),
+                )
+                .await?;
+            Ok::<_, String>((handle, progress_owner))
+        }
+        .await;
+        let (handle, progress_owner) = match registration {
             Ok(handle) => handle,
             Err(error) => {
-                let message = format!(
-                    "Codex child relay registration failed for thread '{}': {error}",
-                    thread_id
-                );
+                let message = format!("Codex child relay registration failed: {error}");
                 {
                     {
                         let progress_tool_call_id = progress_tool_call_id.clone();
@@ -17656,6 +17464,13 @@ let stream_key = stream_key.as_str();
                         self.state
                             .with(move |state| {
                                 state.registering_subagent_threads.remove(&thread_id);
+                                state.rejected_subagent_threads.insert(
+                                    thread_id,
+                                    RejectedCodexChild {
+                                        awaiting_identity: true,
+                                        stopping: HashSet::new(),
+                                    },
+                                );
                                 state
                                     .native_subagent_tool_call_ids
                                     .remove(&progress_tool_call_id);
@@ -17664,13 +17479,15 @@ let stream_key = stream_key.as_str();
                     }
                 }
                 tracing::error!(%error, "Codex child relay registration failed");
-                self.complete_all_codex_subagents().await;
-                if !self
+                if self
                     .emitter
                     .fail_pending_tool(&progress_tool_call_id, &message)
                 {
+                    self.mark_tool_completed(&progress_tool_call_id).await;
+                } else {
                     self.emitter.backend_error(&message);
                 }
+                self.relocation_wake.send_replace(());
                 return;
             }
         };
@@ -17720,7 +17537,7 @@ let stream_key = stream_key.as_str();
                                             emitter,
                                             agent_id: child_agent_id,
                                             spawn_item_id: spawn_item_id.clone(),
-                                            progress_tool_call_id: progress_tool_call_id.clone(),
+                                            progress_tool_call_id: progress_owner,
                                             activity_item_id: activity.item_id.clone(),
                                             agent_path: activity.agent_path.clone(),
                                             agent_name: spawn_name.clone(),
@@ -17745,7 +17562,8 @@ let stream_key = stream_key.as_str();
                                             provider_item_tombstones: VecDeque::new(),
                                             terminated_turns: VecDeque::new(),
                                             terminated_turn_awaiting_replacement: None,
-                                            pending_spawn_terminal_status: None,
+                                            completed_turn_ids: HashSet::new(),
+                                            waiting_for_command_turn: None,
                                             native_work_started: false,
                                             background_work_failed: false,
                                             generated_identity_epoch:
@@ -17795,12 +17613,39 @@ let stream_key = stream_key.as_str();
         }
     }
 
+    async fn cancel_unregistered_codex_spawns(&self) {
+        let pending = self
+            .state
+            .with(|state| {
+                let mut pending = Vec::new();
+                for (_, spawn) in state.pending_subagent_spawns.drain() {
+                    state.native_subagent_tool_call_ids.remove(&spawn.item_id);
+                    pending.push(spawn.item_id);
+                }
+                pending
+            })
+            .await;
+        for id in pending {
+            if self
+                .emitter
+                .cancel_pending_tool(&id, "Codex child registration ended before it completed")
+            {
+                self.mark_tool_completed(&id).await;
+            }
+        }
+    }
+
     async fn complete_all_codex_subagents(&self) {
         let (stream_keys, native_ids, pending_spawns) = {
             self.state
                 .with(move |state| {
                     (
-                        state.subagent_streams.keys().cloned().collect::<Vec<_>>(),
+                        state
+                            .subagent_streams
+                            .iter()
+                            .filter(|(_, stream)| stream.has_running_native_work())
+                            .map(|(key, _)| key.clone())
+                            .collect::<Vec<_>>(),
                         state.native_subagent_tool_call_ids.len(),
                         state.pending_subagent_spawns.len(),
                     )
@@ -17812,38 +17657,14 @@ let stream_key = stream_key.as_str();
             stream_keys.len()
         );
         for stream_key in stream_keys {
-            self.terminalize_codex_subagent_spawn(&stream_key, "cancelled")
+            self.finish_codex_child_work(&stream_key, CodexChildCompletion::OwnerExit)
                 .await;
         }
-        let unregistered_spawn_ids = {
-            self.state
-                .with(move |state| {
-                    state.pending_subagent_spawns.clear();
-                    state.registering_subagent_threads.clear();
-                    state
-                        .native_subagent_tool_call_ids
-                        .drain()
-                        .collect::<Vec<_>>()
-                })
-                .await
-        };
-        for recorded_tool_call_id in unregistered_spawn_ids {
-            let tool_call_id = if self
-                .emitter
-                .has_pending_tool_request(&recorded_tool_call_id)
-            {
-                recorded_tool_call_id
-            } else {
-                format!("codex-native-spawn:{recorded_tool_call_id}")
-            };
-            if self.emitter.cancel_pending_tool(
-                &tool_call_id,
-                "Codex child registration ended with its parent",
-            ) {
-                self.mark_tool_completed(&tool_call_id).await;
-            }
-        }
+        self.cancel_unregistered_codex_spawns().await;
         self.state.with(move |state| {
+        state.registering_subagent_threads.clear();
+        state.rejected_subagent_threads.clear();
+        state.native_subagent_tool_call_ids.clear();
         let streams = state.subagent_streams.drain().collect::<Vec<_>>();
         for (item_id, mut stream) in streams {
             let commands = take_codex_commands_for_thread(state, &item_id);
@@ -17882,38 +17703,10 @@ let stream_key = stream_key.as_str();
             }
             state
                 .completed_subagent_streams
-                .insert(item_id, completed_codex_subagent_stream(stream, true));
+                .insert(item_id, completed_codex_subagent_stream(stream));
         }
 })
 .await
-    }
-
-    async fn retire_idle_codex_subagents(&self) {
-        self.state
-            .with(move |state| {
-                let idle = state
-                    .subagent_streams
-                    .iter()
-                    .filter(|(thread_id, stream)| {
-                        stream.active_turn_id.is_none()
-                            && stream.current_message_id.is_none()
-                            && !state
-                                .background_commands
-                                .keys()
-                                .chain(state.outstanding_command_executions.keys())
-                                .any(|(owner_thread_id, _)| owner_thread_id == *thread_id)
-                    })
-                    .map(|(thread_id, _)| thread_id.clone())
-                    .collect::<Vec<_>>();
-                for thread_id in idle {
-                    if let Some(stream) = state.subagent_streams.remove(&thread_id) {
-                        state
-                            .completed_subagent_streams
-                            .insert(thread_id, completed_codex_subagent_stream(stream, false));
-                    }
-                }
-            })
-            .await
     }
 
     fn handle_plan_update(&self, params: &Value) {
@@ -18235,7 +18028,7 @@ let stream_key = stream_key.as_str();
         }
         if let Some((response, reasoning)) = partial_idless_reasoning {
             if turn_status == "failed" {
-                self.complete_all_codex_subagents().await;
+                self.cancel_unregistered_codex_spawns().await;
             }
             self.trace_terminal_emission("stream_end", None).await;
             self.emitter.stream_end(
@@ -18254,7 +18047,7 @@ let stream_key = stream_key.as_str();
         }
         if open_item_without_completion {
             if turn_status == "failed" {
-                self.complete_all_codex_subagents().await;
+                self.cancel_unregistered_codex_spawns().await;
             }
             let _ = open_item_published;
             self.emitter
@@ -18275,9 +18068,8 @@ let stream_key = stream_key.as_str();
         }
 
         if turn_status == "interrupted" || completed_after_interrupt {
-            self.retire_idle_codex_subagents().await;
-            // emitter.operation_cancelled runs the full cancel tail:
-            // flush pending tools → OperationCancelled → TypingStatusChanged(false).
+            // Stopping a parent turn does not end its native child threads.
+            // A later turn/started still belongs to the original child relay.
             self.emitter.operation_cancelled("Operation cancelled");
             return;
         }
@@ -18295,7 +18087,7 @@ let stream_key = stream_key.as_str();
                     .and_then(Value::as_str)
                     .unwrap_or("Codex turn failed")
                     .to_string();
-                self.complete_all_codex_subagents().await;
+                self.cancel_unregistered_codex_spawns().await;
                 self.emit_turn_retry_failure(params, message).await;
             }
             return;
@@ -18309,7 +18101,7 @@ let stream_key = stream_key.as_str();
                 .and_then(Value::as_str)
                 .unwrap_or("Codex turn failed")
                 .to_string();
-            self.complete_all_codex_subagents().await;
+            self.cancel_unregistered_codex_spawns().await;
             self.emit_turn_retry_failure(params, message).await;
         }
         self.trace_terminal_emission("idle", None).await;
@@ -18845,9 +18637,21 @@ fn is_thread_scoped_codex_notification(method: &str) -> bool {
         || is_reasoning_notification_method(method)
 }
 
+fn codex_command_owner(params: &Value) -> Result<(String, String), &'static str> {
+    let thread_id = extract_notification_thread_id(params)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("Codex command start omitted its thread ID")?;
+    let turn_id = extract_turn_id(params)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("Codex command start omitted its turn ID")?;
+    Ok((thread_id, turn_id))
+}
+
 fn classify_codex_notification_owner(
     state: &CodexState,
     thread_id: Option<String>,
+    turn_id: Option<String>,
+    turn_boundary: bool,
 ) -> CodexNotificationOwner {
     let Some(thread_id) = thread_id else {
         return CodexNotificationOwner::Unknown { thread_id: None };
@@ -18857,8 +18661,14 @@ fn classify_codex_notification_owner(
     {
         return CodexNotificationOwner::Parent;
     }
-    if state.subagent_streams.contains_key(&thread_id) {
-        return CodexNotificationOwner::LiveChild { thread_id };
+    if let Some(stream) = state.subagent_streams.get(&thread_id) {
+        if turn_boundary || turn_id.is_some() && stream.active_turn_id == turn_id {
+            return CodexNotificationOwner::LiveChild { thread_id };
+        }
+        return CodexNotificationOwner::InactiveChildTurn { thread_id };
+    }
+    if state.rejected_subagent_threads.contains_key(&thread_id) {
+        return CodexNotificationOwner::RejectedChild { thread_id };
     }
     if state.completed_subagent_streams.contains_key(&thread_id) {
         return CodexNotificationOwner::CompletedChild { thread_id };
@@ -20395,6 +20205,9 @@ fn take_codex_commands_for_thread(
     thread_id: &str,
 ) -> Vec<CodexCommandTermination> {
     state
+        .background_stops
+        .retain(|(owner, _), _| owner != thread_id);
+    state
         .unowned_command_executions
         .retain(|(owner_thread_id, _), _| owner_thread_id != thread_id);
     let keys = state
@@ -20457,12 +20270,11 @@ fn reconcile_codex_background_terminals(
     state: &mut CodexState,
     thread_id: &str,
     listed: &[CodexBackgroundTerminalRow],
-) -> (Vec<ToolProgressData>, Vec<String>) {
+) -> Vec<ToolProgressData> {
     if !state.background_command_owner_active {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let mut progress = Vec::new();
-    let cancelled = Vec::new();
     for row in listed {
         let key = (thread_id.to_owned(), row.item_id.clone());
         if state.background_commands.contains_key(&key) {
@@ -20485,7 +20297,7 @@ fn reconcile_codex_background_terminals(
         progress.push(command.progress());
         state.background_commands.insert(key, command);
     }
-    (progress, cancelled)
+    progress
 }
 
 fn codex_command_text(item: &Value) -> Option<String> {
@@ -23385,6 +23197,9 @@ fn codex_tool_execution_outcome(
 fn codex_background_command_group_outcome(
     mut results: Vec<CodexBackgroundCommandResult>,
 ) -> ToolExecutionOutcome {
+    if let Some(error) = results.iter().find_map(|command| command.receipt_error) {
+        return codex_tool_execution_outcome(Value::Null, false, Some(error.to_owned()), None);
+    }
     results.sort_by(|left, right| left.task_id.cmp(&right.task_id));
     if results.len() == 1 {
         let result = results.pop().expect("one background command result");
@@ -24597,6 +24412,17 @@ impl Backend for CodexBackend {
             SendOutcome::Closed => eprintln!("TYDE CODEX USER TURN ADMISSION closed"),
         }
         outcome
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn unload_native_child_for_test(&self, child: &SessionId) -> Result<(), String> {
+        let handle = self
+            .compaction_handle
+            .lock()
+            .expect("Codex command handle")
+            .clone()
+            .ok_or("Codex is not ready")?;
+        handle.inner.rpc.unload_idle_thread(&child.0).await
     }
 
     #[cfg(feature = "test-support")]

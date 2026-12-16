@@ -1044,9 +1044,32 @@ async fn board_lanes_cards_tools_steering_and_restart() {
         }
     );
     eprintln!("BOARD FLOW phase=restart");
-    f.restart_host().await;
+    // D and F are still open. Host bootstrap can report zero agents and
+    // restoration can publish both before the next board read.
+    let sessions = [&did, &fid].map(|id| card(&board, id).session_id.clone().expect("open card"));
+    let restore = server::new_spawn_operation_test_gate();
+    let restart = f
+        .restart_host_with_runtime_config(|config| {
+            config.restoration_snapshot_test_gate = Some(restore.shared());
+        })
+        .await;
+    restore.wait_until_entered().await;
     board = read(&mut f, &project.id).await;
     assert!(board.cards.is_empty() && board.live_agents.is_empty());
+    restore.release_one();
+    let restored = f.restored_agents(&restart, &sessions).await;
+    board = read(&mut f, &project.id).await;
+    eprintln!(
+        "BOARD FLOW phase=restored cards={} live={}",
+        board.cards.len(),
+        board.live_agents.len()
+    );
+    assert_eq!(board.cards.len(), 2);
+    assert_eq!(board.live_agents.len(), 2);
+    for (id, session) in [&did, &fid].into_iter().zip(&sessions) {
+        assert!(card(&board, id).agent_id == restored[session].agent_id);
+    }
+    assert!(card(&board, &did).location == BoardLocation::Parent { card_id: fid });
     let database = rusqlite::Connection::open(server::store::session::SessionStore::database_path(
         &f.session_store_path(),
     ))

@@ -1623,6 +1623,13 @@ impl<B: Backend> Harness<B> {
     }
 
     pub async fn collect_rejected_child_failure(&mut self) -> bool {
+        self.observe_rejected_child_failure(|_| {}).await
+    }
+
+    pub async fn observe_rejected_child_failure(
+        &mut self,
+        mut observe: impl FnMut(&ChatEvent),
+    ) -> bool {
         let mut idle = false;
         let mut failed = false;
         loop {
@@ -1640,6 +1647,7 @@ impl<B: Backend> Harness<B> {
                 return true;
             };
             if let BackendEvent::Chat(event) = event {
+                observe(&event);
                 match event {
                     ChatEvent::TypingStatusChanged(active) => idle = !active,
                     ChatEvent::MessageAdded(message)
@@ -2236,6 +2244,8 @@ pub async fn install_skill<B: Backend>(
 #[derive(Default)]
 pub struct Observer {
     capacity: std::sync::Mutex<Vec<(BackendKind, protocol::BackendCapacityState)>>,
+    pub command_receipt_gate:
+        std::sync::OnceLock<(String, std::sync::Arc<server::SpawnOperationTestGateInner>)>,
     pub children: std::sync::Arc<std::sync::Mutex<Vec<ChildObservation>>>,
     child_closers: std::sync::Arc<
         std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
@@ -2269,6 +2279,32 @@ impl Observer {
         !self
             .reject_next_registration
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub async fn child_after_tool_completion(
+        &self,
+        owner: &protocol::AgentId,
+        card: &str,
+    ) -> ChildObservation {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let children = self.children.lock().expect("native child observations");
+                let child = children
+                    .iter()
+                    .find(|child| child.id == *owner)
+                    .expect("the child must retain its relay");
+                if child.events.iter().any(|event| {
+                    matches!(event,
+                    ChatEvent::ToolExecutionCompleted(end) if end.tool_call_id == card)
+                }) {
+                    return child.clone();
+                }
+            }
+            changed.await;
+        }
     }
 
     pub async fn completed_child_command(
@@ -2401,6 +2437,14 @@ impl Observer {
 }
 
 impl server::backend::SubAgentEmitter for Observer {
+    fn command_receipt_gate(
+        &self,
+        card: &str,
+    ) -> Option<std::sync::Arc<server::SpawnOperationTestGateInner>> {
+        let (held, gate) = self.command_receipt_gate.get()?;
+        (held == card).then(|| gate.clone())
+    }
+
     fn on_backend_capacity(&self, kind: BackendKind, state: protocol::BackendCapacityState) {
         self.capacity
             .lock()
@@ -2498,6 +2542,7 @@ impl server::backend::SubAgentEmitter for Observer {
                 name_update_tx: Some(name_update_tx),
                 subagent_emitter: Some(std::sync::Arc::new(Self {
                     capacity: Default::default(),
+                    command_receipt_gate: self.command_receipt_gate.clone(),
                     children: self.children.clone(),
                     child_closers: self.child_closers.clone(),
                     parent_agent_id: Some(id),

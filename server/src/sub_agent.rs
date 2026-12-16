@@ -52,6 +52,10 @@ fn child_name_quality(name: &str) -> u8 {
 
 pub trait SubAgentEmitter: Send + Sync {
     fn on_backend_capacity(&self, _backend_kind: BackendKind, _state: BackendCapacityState) {}
+    #[cfg(feature = "test-support")]
+    fn command_receipt_gate(&self, _card: &str) -> Option<Arc<crate::SpawnOperationTestGateInner>> {
+        None
+    }
     fn on_subagent_spawned(
         &self,
         tool_use_id: String,

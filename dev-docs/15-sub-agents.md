@@ -299,12 +299,19 @@ creates a registration race with the native child thread.
 Codex uses `subAgentActivity.agentThreadId` as the child identity. A
 `collabAgentToolCall` supplies the associated `senderThreadId` and
 `receiverThreadId` parent-tool metadata; the thread ID is the routing key.
-Only thread-scoped notifications are classified as parent, live child, completed
-child, or unknown before event semantics run. Connection/account/MCP notifications
-without a thread ID retain their global handlers. Unknown/missing ownership for a
-thread-scoped notification is a surfaced server invariant error, never parent
-content. `wait` results do not alter child lifecycle; a child turn terminal only
-ends that turn, while parent terminal lifecycle owns permanent relay teardown.
+Route thread-scoped notifications before projecting content. Unknown or missing
+ownership is a server invariant error, never parent content. Connection, account
+and MCP notifications keep their global handlers.
+
+Stopping a Codex parent turn does not tear down its native children. An idle
+child retains its relay and spawn link for the next `turn/started` without
+counting as running work. Only the admitted turn can change its response.
+Late usage and command receipts belong to their original turn. Neither a
+`wait` result nor a terminal-list snapshot ends a turn.
+
+A rejected child registration fails that spawn, not its siblings. Repeated
+metadata cannot reopen a rejected registration. Only owner teardown retires
+the registered children.
 
 Emitter updates on resume/fork return contextual errors. Do not attach an
 emitter to relay agents in v1.
@@ -482,9 +489,9 @@ stored `resumable = false` value.
 
 User-spawned children cascade from the parent.
 
-The parent backend owns backend-native children, but ending the parent turn
-must close every live child's typed emitter lifecycle. Cancellation and
-abandonment emit the child's ordered terminal tail on the child's own stream:
+The parent backend owns backend-native children. Ending the owner must close
+every running child's typed emitter lifecycle without cancelling idle ones.
+Cancellation and abandonment emit the child's ordered terminal tail on its own stream:
 `StreamEnd`, pending tool completions, `OperationCancelled`, then
 `TypingStatusChanged(false)`. Dropping an emitter or removing bookkeeping is
 not a lifecycle transition; terminal state must remain replayable.

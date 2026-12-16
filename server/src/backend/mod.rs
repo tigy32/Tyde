@@ -1853,6 +1853,16 @@ pub trait Backend: Send + Sync + 'static {
         ))
     }
 
+    #[cfg(feature = "test-support")]
+    fn unload_native_child_for_test(
+        &self,
+        _child: &SessionId,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Err(
+            "Backend has no native child unload operation".to_owned()
+        ))
+    }
+
     /// Backend-owned native activity can settle without a parent chat event.
     /// This wake only permits another admission attempt; it never asserts idle.
     /// Owners capture it once when the Backend is returned, so it must already

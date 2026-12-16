@@ -12,6 +12,7 @@
 //! therefore did not fail loudly on a violation — it silently stopped emitting.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -48,11 +49,13 @@ const RETIRED_TOOL_CALL_LEDGER_CAP: usize = 1024;
 struct EmittedToolRequest {
     tool_type: ToolRequestType,
     execution_mode: ToolExecutionMode,
+    progress_owner: Option<Weak<str>>,
 }
 
 struct CompletedToolRequest {
     tool_type: ToolRequestType,
     outcome: ToolExecutionOutcome,
+    progress_owner: Option<Weak<str>>,
 }
 
 #[derive(Clone)]
@@ -214,6 +217,26 @@ impl TurnEmitter {
 
     pub(crate) fn has_pending_tool_request(&self, tool_call_id: &str) -> bool {
         self.lock().is_tool_pending(tool_call_id)
+    }
+
+    /// A live background owner can publish progress long after its launch
+    /// completes. Its request enters the bounded ledger only after release.
+    pub(crate) fn retain_tool_progress(&self, id: &str) -> Option<Arc<str>> {
+        let mut state = self.lock();
+        if let Some(request) = state.retired_tool_call_ids.shift_remove(id) {
+            state.completed_tool_requests.insert(id.to_owned(), request);
+        }
+        let owner = if let Some(request) = state.open_tool_requests.get_mut(id) {
+            &mut request.progress_owner
+        } else {
+            &mut state.completed_tool_requests.get_mut(id)?.progress_owner
+        };
+        if let Some(existing) = owner.as_ref().and_then(Weak::upgrade) {
+            return Some(existing);
+        }
+        let handle = Arc::from(id);
+        *owner = Some(Arc::downgrade(&handle));
+        Some(handle)
     }
 
     pub(crate) fn has_known_tool_request(&self, tool_call_id: &str) -> bool {
@@ -1125,6 +1148,7 @@ impl TurnEmitterState {
             EmittedToolRequest {
                 tool_type: tool_type.clone(),
                 execution_mode: ToolExecutionMode::Foreground,
+                progress_owner: None,
             },
         );
         let tool_name = self
@@ -1175,6 +1199,7 @@ impl TurnEmitterState {
             EmittedToolRequest {
                 tool_type: tool_type.clone(),
                 execution_mode: ToolExecutionMode::Foreground,
+                progress_owner: None,
             },
         );
         self.send_chat(ChatEvent::ToolRequest(ToolRequest {
@@ -1277,6 +1302,7 @@ impl TurnEmitterState {
             CompletedToolRequest {
                 tool_type: request.tool_type,
                 outcome: outcome.clone(),
+                progress_owner: request.progress_owner,
             },
         );
         // The declaration outlives the completion on purpose. A tool declared on
@@ -1383,7 +1409,12 @@ impl TurnEmitterState {
     }
 
     fn retire_completed_tools(&mut self) {
-        let completed = std::mem::take(&mut self.completed_tool_requests);
+        let completed = self.completed_tool_requests.extract_if(|_, request| {
+            request
+                .progress_owner
+                .as_ref()
+                .is_none_or(|owner| owner.strong_count() == 0)
+        });
         for (tool_call_id, outcome) in completed {
             self.retired_tool_call_ids.insert(tool_call_id, outcome);
         }

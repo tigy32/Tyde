@@ -11293,6 +11293,445 @@ async fn real_native_wait_excludes_completed_children<B: Backend>(host: &mut Har
 }
 
 conformance2_scenario!(
+    real_native_child_unload_during_background_command,
+    [
+        BackendCapability::RetainedNativeSubagentSessions,
+        BackendCapability::BackgroundTasks,
+        BackendCapability::SetWorkspaceRoots,
+    ]
+);
+
+async fn real_native_child_unload_during_background_command<B: Backend>(host: &mut Harness<B>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let launch = format!(
+        "Use spawn_agent once. The child must run this command once via exec_command with \
+         yield_time_ms=1: `python3 -c \"import socket; s=socket.create_connection(('127.0.0.1',{})); s.recv(1)\"`. \
+         Tell it to leave the process running, not poll, and immediately reply STARTED when the \
+         command yields. As parent, wait for the child's STARTED reply, do not close it or use \
+         shell commands yourself, then reply LAUNCHED.",
+        listener.local_addr().unwrap().port()
+    );
+    let parent = spawn_agent(host, &launch).await;
+    let started = collect_turn(host, &parent, &launch).await;
+    assert_final_text_contains(&started, "LAUNCHED");
+    let child = host.observer.completed_children(1).await.remove(0);
+    assert!(
+        child.events.iter().any(|event| matches!(event,
+        ChatEvent::ToolProgress(update) if update.execution_mode == ToolExecutionMode::Background))
+    );
+    let spawn = &child.tool_use_id;
+    assert!(
+        !started
+            .tool_completions()
+            .any(|end| end.tool_call_id == *spawn)
+    );
+    let (held, _) = listener.accept().await.unwrap();
+    eprintln!("REAL native child unload: held command and deferred spawn");
+    host.backend_ref()
+        .unload_native_child_for_test(
+            child
+                .session_id_hint
+                .as_ref()
+                .expect("native child session"),
+        )
+        .await
+        .expect("unload the actual native runtime");
+    // The control reply can precede notification dispatch. A real parent
+    // response crosses the same provider stream after the native closure.
+    let observed = ask(host, &parent, "Do not use tools. Reply only CHECKED.").await;
+    assert_final_text_contains(&observed, "CHECKED");
+    let terminals = observed
+        .tool_completions()
+        .filter(|end| end.tool_call_id == *spawn)
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(terminals.as_slice(), [end] if matches!(end.outcome,
+        ToolExecutionOutcome::Failed { .. } | ToolExecutionOutcome::Cancelled { .. })),
+        "unloading a child with a held command must fail or cancel its original spawn exactly once"
+    );
+    let destination = tempfile::tempdir().expect("new workspace");
+    assert!(
+        set_workspace_roots(
+            host,
+            vec![destination.path().to_string_lossy().into_owned()]
+        )
+        .await
+        .is_ok(),
+        "unloaded child must release relocation readiness"
+    );
+    drop(held);
+    assert_clean_close(host, &parent).await;
+}
+
+conformance2_scenario!(
+    real_native_child_stop_after_command_failure,
+    [
+        BackendCapability::RetainedNativeSubagentSessions,
+        BackendCapability::BackgroundTasks,
+        BackendCapability::CancelsBackgroundTasks,
+    ]
+);
+
+async fn real_native_child_stop_after_command_failure<B: Backend>(host: &mut Harness<B>) {
+    use protocol::SubAgentProgressStatus::{Completed, Failed};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let fail = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let stop = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let command = |gate: &TcpListener, exit: i32| {
+        format!(
+            "python3 -c \"import socket; s=socket.create_connection(('127.0.0.1',{})); s.recv(1); exit({exit})\"",
+            gate.local_addr().unwrap().port()
+        )
+    };
+    let launch = format!(
+        "Use spawn_agent exactly once. Pass the following instructions to the child: \
+         Run these two commands once each in two SEPARATE exec_command calls with yield_time_ms=1. \
+         First: `{}`. Second: `{}`. Both processes must stay running after you reply. \
+         Do not poll, stop or wait for them or use shell backgrounding. Reply STARTED immediately \
+         after both calls yield. End of child instructions. As parent, do not run commands. \
+         Wait for the child's STARTED reply, keep it open for reuse, then reply LAUNCHED.",
+        command(&fail, 7),
+        command(&stop, 0)
+    );
+    let parent = spawn_agent(host, &launch).await;
+    let mut first = collect_turn(host, &parent, &launch).await;
+    assert_final_text_contains(&first, "LAUNCHED");
+    let child = host.observer.completed_children(1).await.remove(0);
+    let spawn = &child.tool_use_id;
+    assert!(
+        first
+            .tool_requests()
+            .any(|request| request.tool_call_id == *spawn
+                && matches!(request.tool_type, ToolRequestType::AgentSpawn { .. }))
+    );
+    assert!(
+        !first
+            .tool_completions()
+            .any(|end| end.tool_call_id == *spawn),
+        "a child with two live commands must not complete its spawn"
+    );
+    let card = |gate: &TcpListener| {
+        let port = gate.local_addr().unwrap().port().to_string();
+        let id = child
+            .events
+            .iter()
+            .find_map(|event| match event {
+                ChatEvent::ToolRequest(request)
+                    if matches!(&request.tool_type,
+                ToolRequestType::RunCommand { command, .. } if command.contains(&port)) =>
+                {
+                    Some(request.tool_call_id.clone())
+                }
+                _ => None,
+            })
+            .expect("child must own each command");
+        assert!(child.events.iter().any(|event| matches!(event,
+            ChatEvent::ToolProgress(update) if update.tool_call_id == id && update.cancellable
+                && update.execution_mode == ToolExecutionMode::Background)));
+        id
+    };
+    let failed = card(&fail);
+    let stopped = card(&stop);
+    assert!(
+        failed != stopped,
+        "the child must expose two independent cards"
+    );
+    let (mut failing_process, _) = fail.accept().await.unwrap();
+    let (mut held_process, _) = stop.accept().await.unwrap();
+    // Hold the claimed native exit before it reaches the child's tool card.
+    // Stop must settle while that notification is still in flight.
+    let receipt = server::new_spawn_operation_test_gate();
+    assert!(
+        host.observer
+            .command_receipt_gate
+            .set((failed.clone(), receipt.shared()))
+            .is_ok()
+    );
+    failing_process.write_all(&[1]).await.unwrap();
+    receipt.wait_until_entered().await;
+    cancel_background_task(host, &parent, &stopped).await;
+    receipt.release_one();
+    assert_eq!(held_process.read(&mut [0]).await.unwrap(), 0);
+    let failure = host
+        .observer
+        .child_after_tool_completion(&child.id, &failed)
+        .await;
+    assert!(failure.events.iter().any(|event| matches!(event,
+        ChatEvent::ToolExecutionCompleted(end) if end.tool_call_id == failed
+            && matches!(end.outcome, ToolExecutionOutcome::Failed { .. }))));
+    let finished = host
+        .observer
+        .child_after_tool_completion(&child.id, &stopped)
+        .await;
+    assert_owned_background_terminal(&finished.events, &stopped);
+    collect_control_events_until(host, &mut first, |event| {
+        matches!(event,
+        ChatEvent::ToolExecutionCompleted(end) if end.tool_call_id == *spawn)
+    })
+    .await;
+    let terminal = |turn: &Turn| {
+        turn.events()
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::ToolProgress(update) if update.tool_call_id == *spawn => {
+                    match &update.update {
+                        ToolProgressUpdate::SubAgent(progress)
+                            if progress.agent_id == child.id && progress.completed =>
+                        {
+                            Some(progress.status)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(terminal(&first), [Failed]);
+    assert!(
+        first
+            .tool_completions()
+            .any(|end| end.tool_call_id == *spawn
+                && matches!(end.outcome, ToolExecutionOutcome::Failed { .. })),
+        "stopping one command cannot erase a sibling command's failure"
+    );
+
+    let next = ask(
+        host,
+        &parent,
+        "Use followup_task once on that same child. Ask it to reply exactly READY without \
+         running any commands. Wait for its reply, then reply exactly REUSED. Do not close it.",
+    )
+    .await;
+    assert_final_text_contains(&next, "REUSED");
+    assert_eq!(
+        terminal(&next),
+        [Completed],
+        "failure must stay on its own turn"
+    );
+    assert_clean_close(host, &parent).await;
+}
+
+conformance2_scenario!(
+    real_native_child_followup_after_parent_interrupt,
+    [
+        BackendCapability::RetainedNativeSubagentSessions,
+        BackendCapability::Interrupt,
+        BackendCapability::CompactionReported
+    ]
+);
+
+async fn real_native_child_followup_after_parent_interrupt<B: Backend>(host: &mut Harness<B>) {
+    let (spawn, followup) = match host.backend() {
+        BackendKind::Codex => ("spawn_agent", "followup_task"),
+        BackendKind::Grok => (
+            "spawn_subagent with background=true",
+            "send_subagent_message with delivery=queue",
+        ),
+        _ => (
+            "native background agent spawn",
+            "native completed-child follow-up",
+        ),
+    };
+    let launch = format!(
+        "Use {spawn} exactly once. Tell the child to run `exit 7` exactly once (the nonzero \
+         exit is intentional), then reply exactly CHILD_READY. \
+         Wait for the child's actual completion, then reply exactly PARENT_READY. \
+         Keep this child for another task. Do not close it or use any MCP tool."
+    );
+    let parent = spawn_agent(host, &launch).await;
+    let mut first = collect_turn(host, &parent, &launch).await;
+    assert_final_text_contains(&first, "PARENT_READY");
+    assert_eq!(native_subagent_ids(&first).len(), 1);
+    let original = host.observer.completed_children(1).await.remove(0);
+    assert!(
+        first
+            .tool_requests()
+            .any(|request| request.tool_call_id == original.tool_use_id
+                && matches!(request.tool_type, ToolRequestType::AgentSpawn { .. }))
+    );
+    let is_spawn_terminal = |event: &ChatEvent| {
+        matches!(event,
+        ChatEvent::ToolExecutionCompleted(completion) if completion.tool_call_id == original.tool_use_id)
+    };
+    if !first.events().iter().any(is_spawn_terminal) {
+        collect_control_events_until(host, &mut first, is_spawn_terminal).await;
+    }
+    assert_eq!(
+        first
+            .events()
+            .iter()
+            .filter(|event| is_spawn_terminal(event))
+            .count(),
+        1
+    );
+    assert!(original.events.iter().any(|event| matches!(event,
+        ChatEvent::ToolExecutionCompleted(completion)
+            if matches!(completion.outcome, ToolExecutionOutcome::Failed { .. }))));
+    assert!(original.events.iter().any(|event| matches!(event,
+        ChatEvent::StreamEnd(end) if end.message.content.trim() == "CHILD_READY")));
+
+    let gate = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind parent foreground command barrier");
+    let address = gate.local_addr().expect("barrier address");
+    let hold = format!(
+        "Run only this foreground command yourself and wait for it to finish. Do not delegate. \
+         `python3 -c \"import socket; s=socket.create_connection(('127.0.0.1',{})); s.recv(1)\"`",
+        address.port()
+    );
+    send_prompt(host, &parent, &hold).await;
+    let mut stopped = host.turn(&hold);
+    collect_turn_until(host, &mut stopped, |event| {
+        matches!(event, ChatEvent::ToolRequest(request)
+            if matches!(&request.tool_type, ToolRequestType::RunCommand { command, .. }
+                if command.contains("socket.create_connection")))
+    })
+    .await;
+    let (command, _) = gate.accept().await.expect("parent command started");
+    interrupt_backend(host).await;
+    collect_control_events_until(host, &mut stopped, |event| {
+        matches!(event, ChatEvent::TypingStatusChanged(false))
+    })
+    .await;
+    drop(command);
+    assert!(
+        stopped
+            .events()
+            .iter()
+            .any(|event| matches!(event, ChatEvent::OperationCancelled(_))),
+        "the held parent turn must actually be interrupted"
+    );
+
+    let task = format!(
+        "Use {followup} exactly once to start a NEW TURN on the SAME finished child. \
+         Its task is: Run `printf child-followup` exactly once, then reply exactly CHILD_DONE. \
+         Do not spawn, close, run commands yourself or use MCP tools. Wait for the child's \
+         actual completion, then reply exactly PARENT_DONE."
+    );
+    let next = ask(host, &parent, &task).await;
+    assert_final_text_contains(&next, "PARENT_DONE");
+    let assert_original_progress = |turn: &Turn| {
+        use protocol::SubAgentProgressStatus::{Completed, Running};
+        assert!(
+            native_subagent_ids(turn).as_slice() == std::slice::from_ref(&original.id),
+            "follow-up must report running work on the original child"
+        );
+        let mut progress = turn.events().iter().filter_map(|event| match event {
+            ChatEvent::ToolProgress(update) if update.tool_call_id == original.tool_use_id => {
+                match &update.update {
+                    ToolProgressUpdate::SubAgent(child) if child.agent_id == original.id => {
+                        Some((child.status, child.completed))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        assert!(progress.any(|status| status == (Running, false)));
+        assert!(progress.any(|status| status == (Completed, true)));
+    };
+    assert_original_progress(&next);
+    let child = host
+        .observer
+        .resumed_child(1, original.events.len(), "child-followup")
+        .await;
+    let events = &child.events[original.events.len()..];
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::TypingStatusChanged(true)))
+    );
+    assert!(events.iter().any(|event| matches!(event,
+        ChatEvent::StreamEnd(end) if end.message.content.trim() == "CHILD_DONE")));
+    assert!(events.iter().any(|event| matches!(event,
+        ChatEvent::ToolExecutionCompleted(completion)
+            if matches!(completion.outcome, ToolExecutionOutcome::Succeeded { .. }))));
+    assert!(!events.iter().any(|event| matches!(event,
+        ChatEvent::MessageAdded(message) if matches!(message.sender, MessageSender::Error))));
+
+    // Reject an unrelated spawn while the original relay is still usable.
+    // Deliberate shutdown would disconnect parent progress before teardown.
+    host.observer.reject_next_child_registration();
+    let fresh = format!(
+        "Use {spawn} exactly once to create a NEW background child to reply HELLO. Do not \
+         reuse or close earlier children. End your turn immediately when the launch tool \
+         returns. Do not wait for any child, ask for status, retry or call any other tool."
+    );
+    send_prompt(host, &parent, &fresh).await;
+    let closed = host
+        .observe_rejected_child_failure(|event| {
+            assert!(
+                !matches!(event,
+            ChatEvent::ToolProgress(progress) if matches!(&progress.update,
+                ToolProgressUpdate::SubAgent(child) if child.agent_id == original.id
+                    && child.status == protocol::SubAgentProgressStatus::Stopped)),
+                "rejecting another spawn must not cancel a completed child"
+            );
+        })
+        .await;
+    assert!(host.observer.child_registration_rejection_consumed());
+    assert!(!closed, "registration rejection closed the parent");
+    let retry = format!(
+        "Use {followup} once on the ORIGINAL child that ran `printf child-followup`, not the \
+         most recent spawn. Its new task: run `printf child-reused` exactly once and reply \
+         exactly CHILD_REUSED. Do not spawn, close or replace any children. Wait for that \
+         child's actual completion, then reply exactly PARENT_REUSED."
+    );
+    // The rejected launch can generate an unsolicited provider turn before
+    // the response to this prompt. Its idle does not answer the follow-up.
+    let reused = ask_until_marker_and_idle(host, &parent, &retry, "PARENT_REUSED").await;
+    assert_final_text_contains(&reused, "PARENT_REUSED");
+    assert_original_progress(&reused);
+    let reused_child = host
+        .observer
+        .resumed_child(1, child.events.len(), "child-reused")
+        .await;
+    assert!(
+        reused_child.events[child.events.len()..]
+            .iter()
+            .any(|event| matches!(event,
+        ChatEvent::StreamEnd(end) if end.message.content.trim() == "CHILD_REUSED"))
+    );
+
+    use server::backend::compaction::{
+        BackendCompactionDispatchState, BackendCompactionMutationState, BackendCompactionRequest,
+        BackendCompactionStart,
+    };
+    let request = BackendCompactionRequest {
+        operation_id: protocol::CompactionOperationId(Uuid::new_v4().to_string()),
+        trigger: protocol::CompactionTrigger::UserRequested,
+        focus: None,
+        transcript_authoritative: true,
+    };
+    let BackendCompactionStart::Accepted(accepted) =
+        host.backend_ref().begin_compaction(request).await
+    else {
+        panic!("idle native children must not block compaction");
+    };
+    let terminal = accepted.terminal.await.expect("compaction terminal");
+    assert!(terminal.operation_id == accepted.operation_id);
+    assert!(terminal.provider_session_id.as_ref() == Some(&parent.session_id));
+    assert_eq!(terminal.dispatch, BackendCompactionDispatchState::Accepted);
+    assert_eq!(terminal.mutation, BackendCompactionMutationState::Completed);
+    assert!(terminal.outcome.is_ok(), "native compaction failed");
+    assert_clean_close(host, &parent).await;
+    assert_eq!(
+        host.observer
+            .children
+            .lock()
+            .expect("child observations")
+            .len(),
+        1,
+        "duplicate launch metadata must not retry a rejected registration"
+    );
+}
+
+conformance2_scenario!(
     real_resumed_background_child_reuses_relay,
     [BackendCapability::ResumableBackgroundSubagents]
 );
