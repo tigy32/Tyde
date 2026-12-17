@@ -4870,7 +4870,7 @@ type CodexStateChange = Box<dyn FnOnce(&mut CodexState) + Send>;
 enum CodexStateTransition {
     Now(CodexStateChange),
     /// Starts provider work, so it must not interleave with a workspace
-    /// relocation whose `thread/settings/update` is still unresolved.
+    /// relocation whose native settings change is still unresolved.
     AfterRelocation(CodexStateChange),
     When {
         ready: Box<dyn Fn(&CodexState) -> bool + Send>,
@@ -5165,41 +5165,111 @@ impl CodexInner {
                 "Codex relocation parent is not loaded".to_owned(),
             ));
         }
+        use super::WorkspaceRelocationError::{OutcomeUnknown, Rejected};
+        let execution_roots = super::execution_workspace_roots(&roots).map_err(|_| {
+            Rejected(
+                "Codex could not resolve execution workspace roots before relocation".to_owned(),
+            )
+        })?;
+        // The V2 owner keeps an evicted child's original environment even
+        // after settings/update. Only reloading the idle owner releases it.
+        let loaded_children = !children.is_empty();
+        let resume = self
+            .state
+            .with(move |state| {
+                if !loaded_children
+                    && state.subagent_streams.is_empty()
+                    && state.rejected_subagent_threads.is_empty()
+                {
+                    return Ok(None);
+                }
+                if state.ephemeral {
+                    return Err(Rejected(
+                        "An ephemeral Codex owner cannot relocate retained children".to_owned(),
+                    ));
+                }
+                Ok(Some(json!({
+                    "model": state.model_override,
+                    "reasoning_effort": state.reasoning_effort_override,
+                    "speed": state.speed_override,
+                })))
+            })
+            .await?;
+        let Some(settings) = resume else {
+            self.rpc
+                .request_typed(
+                    "thread/settings/update",
+                    json!({"threadId": thread_id, "cwd": execution_roots[0]}),
+                )
+                .await
+                .map_err(|error| {
+                    OutcomeUnknown(error.lifecycle_diagnostic("thread/settings/update"))
+                })?;
+            relocation.finish(Some(execution_roots));
+            return Ok(());
+        };
+        let snapshot = self
+            .rpc
+            .request_typed(
+                "thread/read",
+                json!({"threadId": thread_id, "includeTurns": false}),
+            )
+            .await
+            .map_err(|error| Rejected(error.lifecycle_diagnostic("thread/read")))?;
+        match snapshot
+            .pointer("/thread/status/type")
+            .and_then(Value::as_str)
+        {
+            Some("idle") => {}
+            Some("active") => return Err(super::WorkspaceRelocationError::Busy),
+            _ => {
+                return Err(Rejected(
+                    "Codex owner is not idle for native relocation".to_owned(),
+                ));
+            }
+        }
+        let mut params = self
+            .resume_params(&thread_id, &settings, &execution_roots[0], &execution_roots)
+            .await
+            .map_err(|_| {
+                Rejected("Codex could not prepare native owner resume settings".to_owned())
+            })?;
+        params["excludeTurns"] = json!(true);
         children.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
-        tracing::info!(target: "tyde_project_entry_diagnostic", loaded_children = children.len(), "Codex native idle runtime unload plan");
+        tracing::info!(target: "tyde_project_entry_diagnostic", loaded_children = children.len(), "Reloading idle Codex owner and native workspace");
         for (_, child) in children {
             self.rpc
                 .unload_idle_thread(&child)
                 .await
-                .map_err(super::WorkspaceRelocationError::OutcomeUnknown)?;
+                .map_err(OutcomeUnknown)?;
         }
-        tracing::info!(?roots, "Changing Codex workspace roots");
-        tracing::info!(target: "tyde_project_entry_diagnostic", "Codex native thread/settings/update dispatch");
-        let execution_roots = super::execution_workspace_roots(&roots).map_err(|_| {
-            super::WorkspaceRelocationError::Rejected(
-                "Codex could not resolve execution workspace roots before relocation".to_owned(),
-            )
-        })?;
-        let updated = self
+        self.rpc
+            .unload_idle_thread(&thread_id)
+            .await
+            .map_err(OutcomeUnknown)?;
+        let resumed = self
             .rpc
-            .request_typed(
-                "thread/settings/update",
-                json!({"threadId": thread_id, "cwd": execution_roots[0]}),
-            )
-            .await;
-        // Loaded thread/resume ignores root overrides. The native settings
-        // setter accepts cwd; runtime roots are applied on each next turn.
-        tracing::info!(target: "tyde_project_entry_diagnostic", accepted = updated.is_ok(), "Codex native thread/settings/update result");
-        relocation.finish(updated.is_ok().then_some(execution_roots));
-        updated.map_err(|error| {
-            super::WorkspaceRelocationError::OutcomeUnknown(
-                error.lifecycle_diagnostic("thread/settings/update"),
-            )
-        })?;
-        tracing::info!(
-            ?roots,
-            "Codex accepted cwd and staged runtime roots for subsequent turns"
-        );
+            .request_typed("thread/resume", params)
+            .await
+            .map_err(|error| OutcomeUnknown(error.lifecycle_diagnostic("thread/resume")))?;
+        let identity =
+            resumed.pointer("/thread/id").and_then(Value::as_str) == Some(thread_id.as_str());
+        let cwd = resumed.get("cwd").and_then(Value::as_str) == Some(execution_roots[0].as_str());
+        let runtime_roots = resumed.get("runtimeWorkspaceRoots") == Some(&json!(execution_roots));
+        tracing::info!(target: "tyde_project_entry_diagnostic", identity, cwd, runtime_roots, "Codex native workspace resume confirmation");
+        if !identity || !cwd || !runtime_roots {
+            return Err(OutcomeUnknown(
+                "Codex did not confirm the owning conversation and destination workspace"
+                    .to_owned(),
+            ));
+        }
+        let effective_model = resumed
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.state
+            .apply(move |state| state.effective_model = effective_model);
+        relocation.finish(Some(execution_roots));
         Ok(())
     }
 
@@ -9288,6 +9358,56 @@ impl CodexInner {
         Ok(())
     }
 
+    async fn resume_params(
+        &self,
+        session_id: &str,
+        settings: &Value,
+        cwd: &str,
+        roots: &[String],
+    ) -> Result<Value, String> {
+        let developer_instructions = match &self.steering_tempfile {
+            Some(path) => Some(
+                tokio::fs::read_to_string(path)
+                    .await
+                    .map_err(|error| format!("Failed to read Codex resume steering: {error}"))?,
+            ),
+            None => None,
+        };
+        tracing::debug!(
+            steering_bytes = developer_instructions.as_deref().map_or(0, str::len),
+            "Reapplying Tyde steering to resumed Codex thread"
+        );
+        let mut params = codex_thread_settings_update_params(session_id, settings)?;
+        if let Some(effort) = params
+            .as_object_mut()
+            .and_then(|params| params.remove("effort"))
+            && let Some(effort) = effort.as_str().and_then(normalize_reasoning_effort)
+        {
+            params["config"] = json!({ "model_reasoning_effort": effort });
+        }
+        let mode = self.state.with(|state| state.execution_mode).await;
+        params["cwd"] = json!(cwd);
+        params["runtimeWorkspaceRoots"] = json!(roots);
+        params["sandbox"] = json!(codex_sandbox_mode(mode));
+        params["approvalPolicy"] = json!(codex_approval_policy(mode));
+        // Upstream Codex ignores this on thread/resume and acknowledges
+        // false; resumed sessions therefore lack raw-only activity. That
+        // is an accepted upstream limitation, not something Tyde recovers.
+        params["experimentalRawEvents"] = json!(CODEX_ENABLE_EXPERIMENTAL_RAW_EVENTS);
+        tracing::info!(
+            sandbox = params["sandbox"].as_str(),
+            workspace_root_count = params["runtimeWorkspaceRoots"].as_array().map(Vec::len),
+            model_override = params.get("model").is_some_and(|model| model.is_string()),
+            effort_override = params.get("config").is_some(),
+            service_tier_override = params.get("serviceTier").is_some(),
+            "Applying Codex execution settings atomically with resume"
+        );
+        if let Some(developer_instructions) = developer_instructions {
+            params["developerInstructions"] = Value::String(developer_instructions);
+        }
+        Ok(params)
+    }
+
     async fn resume_session(&self, session_id: String, settings: &Value) -> Result<(), String> {
         let (reply, resumed) = oneshot::channel();
         self.rpc
@@ -9317,53 +9437,18 @@ impl CodexInner {
                 .await
         };
         let resumed = async {
-            let developer_instructions = self
-                .steering_tempfile
-                .as_ref()
-                .map(std::fs::read_to_string)
-                .transpose()
-                .map_err(|error| format!("Failed to read Codex resume steering: {error}"))?;
-            tracing::debug!(
-                steering_bytes = developer_instructions.as_deref().map_or(0, str::len),
-                "Reapplying Tyde steering to resumed Codex thread"
-            );
-            let mut params = codex_thread_settings_update_params(&session_id, settings)?;
-            if let Some(effort) = params
-                .as_object_mut()
-                .and_then(|params| params.remove("effort"))
-                && let Some(effort) = effort.as_str().and_then(normalize_reasoning_effort)
-            {
-                params["config"] = json!({ "model_reasoning_effort": effort });
-            }
-            let (runtime_workspace_roots, sandbox, approval_policy) = self
+            let roots = self
                 .state
-                .with(|state| {
-                    (
-                        json!(state.workspace_roots_override.as_deref().unwrap_or(&[])),
-                        json!(codex_sandbox_mode(state.execution_mode)),
-                        json!(codex_approval_policy(state.execution_mode)),
-                    )
-                })
+                .with(|state| state.workspace_roots_override.clone())
                 .await;
-            params["cwd"] = json!(self.launch_cwd);
-            params["runtimeWorkspaceRoots"] = runtime_workspace_roots;
-            params["sandbox"] = sandbox;
-            params["approvalPolicy"] = approval_policy;
-            // Upstream Codex ignores this on thread/resume and acknowledges
-            // false; resumed sessions therefore lack raw-only activity. That
-            // is an accepted upstream limitation, not something Tyde recovers.
-            params["experimentalRawEvents"] = json!(CODEX_ENABLE_EXPERIMENTAL_RAW_EVENTS);
-            tracing::info!(
-                sandbox = params["sandbox"].as_str(),
-                workspace_root_count = params["runtimeWorkspaceRoots"].as_array().map(Vec::len),
-                model_override = params.get("model").is_some_and(|model| model.is_string()),
-                effort_override = params.get("config").is_some(),
-                service_tier_override = params.get("serviceTier").is_some(),
-                "Applying Codex execution settings atomically with resume"
-            );
-            if let Some(developer_instructions) = developer_instructions {
-                params["developerInstructions"] = Value::String(developer_instructions);
-            }
+            let params = self
+                .resume_params(
+                    &session_id,
+                    settings,
+                    &self.launch_cwd,
+                    roots.as_deref().unwrap_or(&[]),
+                )
+                .await?;
             let response = self.rpc.request("thread/resume", params).await?;
 
             let raw_events_enabled = match response.get("experimentalRawEvents") {
@@ -22379,17 +22464,25 @@ impl CodexRpc {
         Ok(())
     }
 
-    async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_typed(method, params)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn request_typed(&self, method: &str, mut params: Value) -> Result<Value, CodexRpcError> {
         if self.agent_delegation_excluded
             && matches!(method, "thread/start" | "thread/fork" | "thread/resume")
         {
             let config = params
                 .as_object_mut()
-                .ok_or("Codex thread parameters must be an object")?
+                .ok_or_else(|| {
+                    CodexRpcError::transport("Codex thread parameters must be an object")
+                })?
                 .entry("config")
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
-                .ok_or("Codex thread config must be an object")?;
+                .ok_or_else(|| CodexRpcError::transport("Codex thread config must be an object"))?;
             // Feature flags alone allow Fork/Resume to inherit V2 from history.
             // agents.enabled=false supplies the native explicit Disabled override.
             for key in CODEX_AGENT_DELEGATION_EXCLUSION_KEYS {
@@ -22402,12 +22495,6 @@ impl CodexRpc {
                 "Applying native Codex delegation exclusion at thread boundary"
             );
         }
-        self.request_typed(method, params)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn request_typed(&self, method: &str, params: Value) -> Result<Value, CodexRpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",

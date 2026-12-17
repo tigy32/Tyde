@@ -4323,9 +4323,29 @@ conformance2_scenario!(
 
 async fn real_retained_child_relocation_followup<B: Backend>(host: &mut Harness<B>) {
     let workspace = host.workspace().to_path_buf();
-    let first = unique_payload();
-    let second = unique_payload();
-    let prompt = subagent_prompt(host.backend(), &workspace, &first, &second);
+    let first = format!("bluebell-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let second = format!("lilac-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    std::fs::write(workspace.join("first-flower.txt"), format!("{first}\n"))
+        .expect("write public first label");
+    std::fs::write(workspace.join("second-flower.txt"), format!("{second}\n"))
+        .expect("write public second label");
+    let tools = match host.backend() {
+        BackendKind::Codex => "call spawn_agent twice in parallel and then await_agents",
+        BackendKind::Grok => {
+            "call spawn_subagent twice with background=true and then get_command_or_subagent_output"
+        }
+        _ => "start two native subagents concurrently and wait for both",
+    };
+    let prompt = format!(
+        "Test a workspace move with two real native workers. As your first action {tools}. \
+         Keep both workers open. Do not run commands or read files in the parent. Tell each \
+         worker its flower label is public sample data for use before and after the move in \
+         both temporary directories. Each must run exactly one shell command in {} and reply \
+         with its output. First worker: `cp first-flower.txt {HELLO_FILE} && cat {HELLO_FILE}`. \
+         Second worker: `cp second-flower.txt {BG_FILE} && cat {BG_FILE}`. When both finish, \
+         reply with just their two labels in task order on separate lines.",
+        workspace_root(&workspace)
+    );
     let parent = spawn_agent(host, &prompt).await;
     let mut actor_wake = host.backend_ref().workspace_relocation_wake();
     eprintln!(
@@ -4335,6 +4355,15 @@ async fn real_retained_child_relocation_followup<B: Backend>(host: &mut Harness<
     eprintln!("REAL RETAINED RELOCATION phase=delegation");
     let delegated = collect_native_subagent_turn(host, &parent, &prompt, &[&first, &second]).await;
     assert_universal_contract(std::slice::from_ref(&delegated));
+    assert_eq!(
+        delegated
+            .tool_requests()
+            .filter(|request| matches!(request.tool_type, ToolRequestType::AgentSpawn { .. }))
+            .count(),
+        2,
+        "relocation requires two real delegated tasks"
+    );
+    assert_eq!(native_subagent_ids(&delegated).len(), 2);
     let children = host.observer.completed_children(2).await;
     let child = children.iter().find(|child| child.events.iter().any(|event| matches!(event,
         ChatEvent::ToolRequest(request) if matches!(&request.tool_type, ToolRequestType::RunCommand { command, .. } if command.contains(HELLO_FILE)))))
@@ -4474,10 +4503,26 @@ async fn real_retained_child_relocation_followup<B: Backend>(host: &mut Harness<
         .expect("native child observations")
         .len();
     let prompt = format!(
-        "{native_send} on the SAME original native child that wrote {HELLO_FILE}, with this follow-up: Use your native shell/terminal tool exactly once, in its current runtime default working directory, to write retained-child-result.txt using only a relative filename, containing only the single synthetic task payload TOKEN from your INITIAL task (the TYDE_PAYLOAD_ prefix and its uppercase letters/digits). Use printf %s with that remembered token as its argument; do not include a newline, literal backslash-n suffix, quotes, or other text in the file. Do not use cd or set an explicit tool cwd. Do not spawn any new child. The parent must wait for that same child's actual completion, then reply RETAINED_CHILD_RELOCATED."
+        "{native_send} on the SAME original native child that wrote {HELLO_FILE}. Tell it: \
+         We have moved to the second temporary directory in the same workspace test. \
+         Write the public flower label from your first task into retained-child-result.txt \
+         here. Run the native shell exactly once, using printf %s with that label and the \
+         relative filename. No newline, cd, explicit cwd or other content. As the parent, \
+         do not repeat the label or spawn a replacement. Wait for that child's actual \
+         completion, then reply RETAINED_CHILD_RELOCATED."
     );
     eprintln!("REAL RETAINED RELOCATION phase=starting destination follow-up");
-    let moved = ask_until_marker_and_idle(host, &parent, &prompt, "RETAINED_CHILD_RELOCATED").await;
+    // An explicit refusal followed by idle is an answer, not a reason to
+    // wait forever for another copy of the same turn.
+    let moved = ask(host, &parent, &prompt).await;
+    let reply = moved.events().iter().rev().find_map(|event| match event {
+        ChatEvent::StreamEnd(end) => Some(&end.message.content),
+        _ => None,
+    });
+    assert!(
+        reply.is_some_and(|content| content.contains("RETAINED_CHILD_RELOCATED")),
+        "the completed native response must confirm the relocated child"
+    );
     assert_no_error_message("relocated native follow-up", moved.events());
     assert!(
         moved

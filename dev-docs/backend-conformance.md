@@ -187,9 +187,16 @@ entry is pending. That callback must finish before provider entry is released;
 a Busy response after completion must not lose the wake. Both orders preserve
 subtree project binding and exactly-once queued input.
 
-Codex v2 rejects direct child `thread/settings/update`. The adapter checks the
-authoritative loaded-thread inventory and native status, then unsubscribes only
-idle children, deepest first. Native zero idle-retention policy and an actual
+Codex v2 rejects direct child `thread/settings/update`. Codex 0.177.1 also
+retains an unloaded child's old environment on its owner. With retained
+children, the adapter checks the native inventory and idle statuses, unloads
+children deepest first, then unloads the idle owner. It resumes that same
+conversation with the new workspace and existing execution settings, without
+replaying history or replacing child relays. The provider must confirm the
+owner ID, cwd and ordered runtime roots. Sessions without native descendants
+use the in-place settings update.
+
+Native zero idle-retention policy and an actual
 `thread/closed` event establish runtime unload without archiving conversation
 history. The RPC reader delivers that closure to the waiting relocation owner,
 so its own notification queue cannot deadlock it. Native follow-up resumes the
@@ -249,7 +256,9 @@ a third resume must register exactly one fresh relay that runs its command and
 settles idle.
 
 `real_retained_child_relocation_followup` additionally requires
-`RetainedNativeSubagentSessions` (Codex and Grok). It closes downstream relays,
+`RetainedNativeSubagentSessions` (Codex and Grok). Two real workers each
+read a public label from a separate fixture file. The labels are absent
+from the parent prompt. The fixture closes downstream relays,
 starts another real turn in the original child, holds a real command on an
 explicit socket event, requires Busy without mutation, releases that command,
 and waits for an authoritative readiness wake. After entry it closes the relay
