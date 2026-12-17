@@ -2,6 +2,13 @@
   "retrieved": "2026-10-20",
   "assets": [
     {
+      "file": "bob.svg",
+      "retrieved": "2026-12-17",
+      "source": "https://bob.ibm.com/icon.svg?v=1",
+      "archive_member": null,
+      "sha256": "2d0239059a21146a37f2b1c365ae83724b564e078b78e1f57990537712ca01a6"
+    },
+    {
       "file": "openai-black.svg",
       "source": "https://cdn.openai.com/brand/openai-logos.zip",
       "archive_member": "OpenAI-logos/SVGs/OAI_OpenAI-Blossom_Black.svg",

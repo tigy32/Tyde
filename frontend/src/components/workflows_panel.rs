@@ -24,6 +24,7 @@ fn backend_class(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "backend-badge antigravity",
         BackendKind::Hermes => "backend-badge hermes",
         BackendKind::Grok => "backend-badge grok",
+        BackendKind::Bob => "backend-badge bob",
         BackendKind::Opencode => "backend-badge opencode",
         BackendKind::Muse => "backend-badge muse",
     }
@@ -38,6 +39,7 @@ fn backend_label(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "Antigravity",
         BackendKind::Hermes => "Hermes",
         BackendKind::Grok => "Grok",
+        BackendKind::Bob => "IBM Bob",
         BackendKind::Opencode => "OpenCode",
         BackendKind::Muse => "Muse",
     }

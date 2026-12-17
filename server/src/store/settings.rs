@@ -14,26 +14,28 @@ use settings_model::{
     TYDE_AGENT_CONTROL_MAX_DEPTH_MIN,
 };
 
-const CANONICAL_BACKENDS: [BackendKind; 8] = [
+const CANONICAL_BACKENDS: [BackendKind; 9] = [
     BackendKind::Kiro,
     BackendKind::Claude,
     BackendKind::Codex,
     BackendKind::Antigravity,
     BackendKind::Hermes,
     BackendKind::Grok,
+    BackendKind::Bob,
     BackendKind::Opencode,
     BackendKind::Muse,
 ];
 
 /// Preference order for choosing the initial default backend when seeding a
 /// brand-new install. Most capable / most widely used first.
-const DEFAULT_BACKEND_PREFERENCE: [BackendKind; 8] = [
+const DEFAULT_BACKEND_PREFERENCE: [BackendKind; 9] = [
     BackendKind::Claude,
     BackendKind::Codex,
     BackendKind::Antigravity,
     BackendKind::Hermes,
     BackendKind::Kiro,
     BackendKind::Grok,
+    BackendKind::Bob,
     BackendKind::Opencode,
     BackendKind::Muse,
 ];
@@ -1194,6 +1196,7 @@ fn backend_slug(backend_kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "antigravity",
         BackendKind::Hermes => "hermes",
         BackendKind::Grok => "grok",
+        BackendKind::Bob => "bob",
         BackendKind::Opencode => "opencode",
         BackendKind::Muse => "muse",
     }

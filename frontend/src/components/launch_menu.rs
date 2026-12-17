@@ -17,6 +17,7 @@ fn backend_label_for(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "Antigravity",
         BackendKind::Hermes => "Hermes",
         BackendKind::Grok => "Grok",
+        BackendKind::Bob => "IBM Bob",
         BackendKind::Opencode => "OpenCode",
         BackendKind::Muse => "Muse",
     }
@@ -84,6 +85,12 @@ pub(super) fn backend_icon(kind: BackendKind) -> impl IntoView {
         ),
         BackendKind::Hermes => (
             include_bytes!("../../provider-icons/hermes.svg"),
+            None,
+            "image/svg+xml",
+            None,
+        ),
+        BackendKind::Bob => (
+            include_bytes!("../../provider-icons/bob.svg"),
             None,
             "image/svg+xml",
             None,

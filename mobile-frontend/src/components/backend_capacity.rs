@@ -28,6 +28,7 @@ fn backend_label(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "Antigravity",
         BackendKind::Hermes => "Hermes",
         BackendKind::Grok => "Grok",
+        BackendKind::Bob => "IBM Bob",
         BackendKind::Opencode => "OpenCode",
         BackendKind::Muse => "Muse",
         BackendKind::Kiro => "Kiro",
@@ -44,6 +45,7 @@ fn backend_rank(kind: BackendKind) -> usize {
         BackendKind::Claude => 1,
         BackendKind::Hermes => 2,
         BackendKind::Grok => 5,
+        BackendKind::Bob => 9,
         BackendKind::Opencode => 6,
         BackendKind::Muse => 7,
         BackendKind::Antigravity => 3,
@@ -135,6 +137,7 @@ fn source_label(source: CapacitySource) -> &'static str {
         CapacitySource::CodexAccountRateLimitsUpdated => "Codex",
         CapacitySource::AntigravityUsageCommand => "Antigravity",
         CapacitySource::KiroUsageCommand => "Kiro",
+        CapacitySource::BobProfile => "IBM Bob",
         CapacitySource::GrokBilling => "Grok",
         CapacitySource::MuseUsage => "Muse",
     }
@@ -230,6 +233,7 @@ fn bucket_vendor_id_text(id: &CapacityBucketId) -> &'static str {
         CapacityBucketId::ClaudeModel { .. } => "claude model",
         CapacityBucketId::Antigravity { .. } => "antigravity",
         CapacityBucketId::Kiro { .. } => "kiro",
+        CapacityBucketId::BobMonthly => "bob",
         CapacityBucketId::Grok { .. } => "grok",
         CapacityBucketId::Muse { .. } => "muse",
     }

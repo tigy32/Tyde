@@ -953,6 +953,7 @@ fn canonicalize_backends(mut backends: Vec<BackendKind>) -> Vec<BackendKind> {
         BackendKind::Antigravity => 3,
         BackendKind::Hermes => 4,
         BackendKind::Grok => 5,
+        BackendKind::Bob => 9,
         BackendKind::Opencode => 6,
         BackendKind::Muse => 7,
     });

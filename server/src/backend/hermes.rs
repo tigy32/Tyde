@@ -4435,6 +4435,7 @@ impl HermesSessionActor {
                         model_info: optional_string(&payload, &["model"])
                             .map(|model| ModelInfo { model }),
                         token_usage: token_usage.map(|usage| MessageTokenUsage {
+                            session_meter: None,
                             request: TokenUsageScope::Unavailable {
                                 reason: TokenUsageUnavailableReason::ProviderScopeAmbiguous,
                             },
@@ -7385,6 +7386,7 @@ impl HermesEventMapper {
                 let turn = add_token_usage(self.message_generation_usage_so_far.as_ref(), &request);
                 self.message_generation_usage_so_far = Some(turn.clone());
                 Some(MessageTokenUsage {
+                    session_meter: None,
                     request: TokenUsageScope::Known {
                         usage: Box::new(request),
                     },

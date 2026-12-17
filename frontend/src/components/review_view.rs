@@ -963,6 +963,7 @@ fn backend_kind_label(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "Antigravity",
         BackendKind::Hermes => "Hermes",
         BackendKind::Grok => "Grok",
+        BackendKind::Bob => "IBM Bob",
         BackendKind::Opencode => "OpenCode",
         BackendKind::Muse => "Muse",
     }
@@ -1057,6 +1058,7 @@ fn parse_backend_kind(s: &str) -> Option<BackendKind> {
         "Antigravity" => Some(BackendKind::Antigravity),
         "Hermes" => Some(BackendKind::Hermes),
         "Grok" => Some(BackendKind::Grok),
+        "IBM Bob" => Some(BackendKind::Bob),
         "OpenCode" => Some(BackendKind::Opencode),
         "Muse" => Some(BackendKind::Muse),
         _ => None,

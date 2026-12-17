@@ -2316,6 +2316,7 @@ pub(crate) fn backend_kind_label(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "Antigravity",
         BackendKind::Hermes => "Hermes",
         BackendKind::Grok => "Grok",
+        BackendKind::Bob => "IBM Bob",
         BackendKind::Opencode => "OpenCode",
         BackendKind::Muse => "Muse",
     }
@@ -2330,6 +2331,7 @@ fn backend_kind_value(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "antigravity",
         BackendKind::Hermes => "hermes",
         BackendKind::Grok => "grok",
+        BackendKind::Bob => "bob",
         BackendKind::Opencode => "opencode",
         BackendKind::Muse => "muse",
     }
@@ -2343,6 +2345,7 @@ fn parse_backend_kind(value: &str) -> Option<BackendKind> {
         "antigravity" => Some(BackendKind::Antigravity),
         "hermes" => Some(BackendKind::Hermes),
         "grok" => Some(BackendKind::Grok),
+        "bob" => Some(BackendKind::Bob),
         "opencode" => Some(BackendKind::Opencode),
         _ => None,
     }

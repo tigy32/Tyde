@@ -120,6 +120,7 @@ struct KiroSpawnMode<'a> {
     adapter: Arc<dyn AcpAgentAdapter>,
     ephemeral: bool,
     admin_session: bool,
+    resume_id: Option<&'a str>,
     initial_model: Option<&'a str>,
     startup_mcp_servers: &'a [StartupMcpServer],
     steering_content: Option<&'a str>,
@@ -353,6 +354,7 @@ impl KiroSession {
     pub async fn spawn_for_agent(
         workspace_roots: &[String],
         agent: Option<&protocol::AcpAgentSpec>,
+        resume_id: Option<&str>,
         initial_model: Option<&str>,
         startup_mcp_servers: &[StartupMcpServer],
         config: &ResolvedSpawnConfig,
@@ -372,6 +374,7 @@ impl KiroSession {
             KiroSpawnMode {
                 ephemeral: false,
                 admin_session: false,
+                resume_id,
                 initial_model,
                 startup_mcp_servers,
                 steering_content: steering_content.as_deref(),
@@ -393,6 +396,7 @@ impl KiroSession {
             KiroSpawnMode {
                 ephemeral: true,
                 admin_session: true,
+                resume_id: None,
                 initial_model: None,
                 startup_mcp_servers: &[],
                 steering_content: None,
@@ -456,7 +460,13 @@ impl KiroSession {
         // methods must succeed before a session can be created.
         authenticate_if_required(&bridge, &capabilities, adapter.as_ref()).await?;
 
+        let direct_resume = mode
+            .resume_id
+            .filter(|_| adapter.resumes_on_fresh_connection());
         let session_result: Result<(String, Value), String> = async {
+            if let Some(id) = direct_resume {
+                return Ok((id.to_owned(), Value::Null));
+            }
             let mut session_params = json!({
                 "cwd": tyde_process_env::launch::WorkspacePath::host(&roots.session_cwd)?.execution_string()?,
                 "mcpServers": acp_mcp_servers_json(adapter.acp_mcp_servers(mode.startup_mcp_servers))
@@ -495,13 +505,14 @@ impl KiroSession {
         }
         .await;
 
-        let (session_id, session_started) = session_result?;
+        let (session_id, mut session_started) = session_result?;
+        adapter.normalize_session_settings(&mut session_started);
         tracing::info!(
             target: "tyde_acp_resume",
             phase = "startup",
             backend = ?adapter.backend_kind(),
             identity_present = !session_id.is_empty(),
-            "ACP session/new established current identity"
+            "ACP connection initialized"
         );
 
         let backend_kind = adapter.backend_kind();
@@ -597,8 +608,8 @@ impl KiroSession {
             }
         });
 
-        // Emit SessionStarted so forward_events sets backend_session_id on the store record
-        {
+        // A direct resume publishes SessionStarted only after the native load succeeds.
+        if direct_resume.is_none() {
             inner
                 .state
                 .with({
@@ -1481,6 +1492,7 @@ impl KiroInner {
             })
             .await;
         if self.capacity_probe.is_none()
+            && self.adapter.account_capacity().is_none()
             && !matches!(
                 self.adapter.backend_kind(),
                 protocol::BackendKind::Grok | protocol::BackendKind::Antigravity
@@ -1525,6 +1537,9 @@ impl KiroInner {
     }
 
     async fn read_capacity(&self) -> BackendCapacityState {
+        if let Some(read) = self.adapter.account_capacity() {
+            return read.await;
+        }
         if self.adapter.backend_kind() == protocol::BackendKind::Grok {
             return self.read_grok_capacity().await;
         }
@@ -2070,7 +2085,7 @@ impl KiroInner {
             let steered = if self.adapter.delivers_system_prompt_natively() {
                 message.clone()
             } else if let Some(ref s) = steering {
-                format!("{}\n\n{}", s, message)
+                self.adapter.steered_prompt(s, &message)
             } else {
                 message.clone()
             };
@@ -2313,54 +2328,8 @@ impl KiroInner {
     /// the bound returns what was collected rather than failing, because a
     /// truncated list is more useful than none.
     async fn list_sessions_via_acp(&self) -> Result<Vec<BackendSession>, String> {
-        const MAX_PAGES: usize = 100;
-
-        let workspace_root = self.state.with(|state| state.workspace_root.clone()).await;
-        let mut sessions = Vec::new();
-        let mut cursor: Option<String> = None;
-
-        for page in 0..MAX_PAGES {
-            let mut params = json!({});
-            if !workspace_root.is_empty() {
-                params["cwd"] = Value::String(
-                    tyde_process_env::launch::WorkspacePath::host(&workspace_root)?
-                        .execution_string()?,
-                );
-            }
-            if let Some(cursor) = &cursor {
-                params["cursor"] = Value::String(cursor.clone());
-            }
-
-            let response = self.bridge.request("session/list", params).await?;
-            let page_sessions = response
-                .get("sessions")
-                .and_then(Value::as_array)
-                .ok_or_else(|| format!("ACP session/list response missing sessions: {response}"))?;
-            for session in page_sessions {
-                if let Some(session) =
-                    acp_session_info_to_backend_session(session, self.adapter.backend_kind())
-                {
-                    sessions.push(session);
-                }
-            }
-
-            cursor = response
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|cursor| !cursor.is_empty());
-            if cursor.is_none() {
-                return Ok(sessions);
-            }
-            if page + 1 == MAX_PAGES {
-                tracing::warn!(
-                    pages = MAX_PAGES,
-                    "ACP session/list kept paginating; returning a truncated list"
-                );
-            }
-        }
-
-        Ok(sessions)
+        let root = self.state.with(|state| state.workspace_root.clone()).await;
+        list_acp_pages(&self.bridge, &root, self.adapter.backend_kind()).await
     }
 
     async fn list_sessions(&self) -> Result<(), String> {
@@ -2485,7 +2454,11 @@ impl KiroInner {
                 capabilities: &self.capabilities,
             },
         )?;
-        let response = match self.bridge.request("session/load", load_params).await {
+        let super::adapter::LoadedSession {
+            mut response,
+            updates,
+            metadata,
+        } = match self.adapter.load_session(&self.bridge, load_params).await {
             Ok(response) => response,
             Err(err) => {
                 self.state
@@ -2530,6 +2503,12 @@ impl KiroInner {
                 })
                 .await;
             return Err(format!("Failed to finish ACP session replay: {err}"));
+        }
+
+        self.adapter.normalize_session_settings(&mut response);
+        for update in updates {
+            self.dispatch_session_update(update.session_update, &update.params)
+                .await;
         }
 
         // Acquire only after the inbound barrier has been handled. Holding this
@@ -2617,6 +2596,9 @@ std::ops::ControlFlow::Continue(())
         }
 
         self.flush_replay_assistant_message().await;
+        if let Some(metadata) = metadata {
+            self.emitter.message_metadata_updated(metadata);
+        }
         if self.adapter.backend_kind() == protocol::BackendKind::Antigravity {
             let prior = self
                 .adapter
@@ -5749,6 +5731,7 @@ std::ops::ControlFlow::Continue({
                         message_id,
                         model_info: Some(ModelInfo { model }),
                         token_usage: Some(MessageTokenUsage {
+                            session_meter: None,
                             request: request.map_or(
                                 TokenUsageScope::Unavailable {
                                     reason: TokenUsageUnavailableReason::BackendDidNotReport,
@@ -6856,13 +6839,23 @@ std::ops::ControlFlow::Continue({
                 .map(estimate_context_breakdown_from_usage)
                 .and_then(|value| serde_json::from_value::<ContextBreakdown>(value).ok())
         };
-        let message_token_usage = self
+        let mut message_token_usage = self
             .adapter
             .map_usage(token_usage.as_ref())
             .or_else(|| normalized_usage.as_ref().map(kiro_message_token_usage))
             .unwrap_or_else(|| {
                 MessageTokenUsage::unavailable(TokenUsageUnavailableReason::BackendDidNotReport)
             });
+        if end_typing && token_usage.is_some() {
+            match self.adapter.session_meter(&self.bridge, &session_id).await {
+                Ok(meter) => message_token_usage.session_meter = meter.map(Box::new),
+                Err(error) => {
+                    message_token_usage.session_meter =
+                        Some(Box::new(protocol::types::SessionMeter::Unavailable));
+                    self.emitter.warning_message(&error);
+                }
+            }
+        }
         let tool_calls_for_events = tool_calls.clone();
 
         self.emitter.stream_end(
@@ -8508,10 +8501,89 @@ pub(crate) fn pick_workspace_root(workspace_roots: &[String]) -> Result<String, 
     crate::backend::pick_workspace_root(workspace_roots, "Kiro")
 }
 
+pub(crate) async fn list_native_sessions(
+    adapter: &dyn AcpAgentAdapter,
+    workspace_roots: &[String],
+) -> Result<Vec<BackendSession>, String> {
+    let roots = adapter
+        .resolve_roots(
+            workspace_roots,
+            AcpSessionKind {
+                admin_session: true,
+                ephemeral: true,
+            },
+        )
+        .await?;
+    let (bridge, _inbound) = AcpBridge::spawn(adapter.spawn_spec(&roots)?).await?;
+    let result = async {
+        let init = bridge
+            .request("initialize", acp_initialize_params(adapter))
+            .await?;
+        let mut caps = parse_capabilities(&init);
+        adapter.normalize_capabilities(&mut caps);
+        if !caps.session_list {
+            return Err("ACP agent did not advertise session listing".into());
+        }
+        authenticate_if_required(&bridge, &caps, adapter)
+            .await
+            .map_err(String::from)?;
+        list_acp_pages(&bridge, &roots.scope_root, adapter.backend_kind()).await
+    }
+    .await;
+    bridge.shutdown().await;
+    result
+}
+
+async fn list_acp_pages(
+    bridge: &AcpBridge,
+    workspace_root: &str,
+    kind: BackendKind,
+) -> Result<Vec<BackendSession>, String> {
+    let mut seen = HashSet::new();
+    let mut sessions = Vec::new();
+    let mut cursor: Option<String> = None;
+
+    loop {
+        let mut params = json!({});
+        if !workspace_root.is_empty() {
+            params["cwd"] = Value::String(
+                tyde_process_env::launch::WorkspacePath::host(workspace_root)?
+                    .execution_string()?,
+            );
+        }
+        if let Some(cursor) = &cursor {
+            params["cursor"] = Value::String(cursor.clone());
+        }
+
+        let response = bridge.request("session/list", params).await?;
+        let page_sessions = response
+            .get("sessions")
+            .and_then(Value::as_array)
+            .ok_or("ACP session/list response missing sessions")?;
+        for (index, session) in page_sessions.iter().enumerate() {
+            let entry = acp_session_info_to_backend_session(session, kind).ok_or_else(|| {
+                format!(
+                    "Invalid ACP session identity on page {}, row {}",
+                    seen.len() + 1,
+                    index + 1
+                )
+            })?;
+            sessions.push(entry);
+        }
+
+        match response.get("nextCursor") {
+            None | Some(Value::Null) => return Ok(sessions),
+            Some(Value::String(next)) if !next.is_empty() && seen.insert(next.clone()) => {
+                cursor = Some(next.clone());
+            }
+            _ => return Err("ACP session listing returned an invalid or repeated cursor".into()),
+        }
+    }
+}
+
 /// Maps one ACP `SessionInfo` onto Tyde's `BackendSession`.
 ///
-/// `sessionId` is the only required field, so an entry without one is dropped
-/// rather than surfaced as an unresumable row. `updatedAt` is ISO 8601 in the
+/// `sessionId` is the only required field. `updatedAt` is ISO 8601 in the
 /// spec; the spec carries no created-at or token count, so those stay unset
 /// instead of being invented from the timestamp we do have.
 ///
@@ -9064,6 +9136,11 @@ impl Backend for KiroBackend {
                 "launch profile {id} targets the ACP backend but has no agent command configured"
             ));
         };
+        if spec.adapter == protocol::AcpAdapterId::Bob {
+            return Err(format!(
+                "launch profile {id} must use the IBM Bob backend, not a custom ACP profile"
+            ));
+        }
         if spec.adapter == protocol::AcpAdapterId::Stock && spec.command.trim().is_empty() {
             return Err(format!(
                 "launch profile {id} must specify the ACP agent command to run"
@@ -9217,6 +9294,7 @@ impl Backend for KiroBackend {
             let (session, mut raw_events) = match KiroSession::spawn_for_agent(
                 &workspace_roots,
                 config.acp_agent.as_ref(),
+                None,
                 None,
                 &config.startup_mcp_servers,
                 &config.resolved_spawn_config,
@@ -9412,6 +9490,7 @@ impl Backend for KiroBackend {
             let (session, mut raw_events) = match KiroSession::spawn_for_agent(
                 &workspace_roots,
                 config.acp_agent.as_ref(),
+                Some(&session_id.0),
                 None,
                 &config.startup_mcp_servers,
                 &config.resolved_spawn_config,

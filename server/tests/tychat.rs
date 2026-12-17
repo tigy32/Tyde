@@ -167,6 +167,7 @@ async fn singleton_settings_resume_reset_and_secret_boundary() {
             BackendKind::Antigravity,
             BackendKind::Hermes,
             BackendKind::Grok,
+            BackendKind::Bob,
             BackendKind::Muse,
         ]
     );

@@ -290,6 +290,11 @@ macro_rules! conformance2_scenario {
                 Profile::new(&[], &[])
             );
             provider!(
+                bob,
+                server::backend::bob::BobBackend,
+                Profile::new(&[], &[("mode", "agent")])
+            );
+            provider!(
                 grok,
                 server::backend::grok::GrokBackend,
                 Profile::new(
@@ -10965,6 +10970,93 @@ conformance2_scenario!(
 );
 conformance2_scenario!(real_skills, []);
 
+conformance2_scenario!(
+    real_session_meter,
+    [
+        BackendCapability::SessionMeter,
+        BackendCapability::SessionSettings,
+        BackendCapability::ResumeSession
+    ]
+);
+
+async fn real_session_meter<B: Backend>(host: &mut Harness<B>) {
+    install_host_steering(host, "Keep responses concise.").await;
+    let schema = await_session_schema(host).await;
+    let agent = spawn_agent(host, &launch_prompt()).await;
+    let turn = collect_turn(host, &agent, &launch_prompt()).await;
+    assert_ready_handshake(&turn);
+    let meter = turn
+        .events()
+        .iter()
+        .find_map(|event| match event {
+            ChatEvent::StreamEnd(end) => end.message.token_usage.as_ref()?.session_meter.as_deref(),
+            _ => None,
+        })
+        .expect("completed turn must report session cost and context")
+        .clone();
+    let protocol::types::SessionMeter::Reported {
+        context,
+        cumulative_cost,
+        unit,
+    } = &meter
+    else {
+        panic!("session meter was unavailable");
+    };
+    let (used, window) = context.known().expect("known context occupancy");
+    assert!(used > 0 && used <= window);
+    assert!(!unit.is_empty());
+    assert!(
+        cumulative_cost
+            .parse::<f64>()
+            .is_ok_and(|cost| cost.is_finite() && cost >= 0.0)
+    );
+    assert_universal_contract(&[turn]);
+    let mode = schema
+        .fields
+        .iter()
+        .find(|field| field.key == "mode")
+        .expect("mode selector");
+    let protocol::SessionSettingFieldType::Select {
+        nullable: false,
+        options,
+        ..
+    } = &mode.field_type
+    else {
+        panic!("mode selection must require an explicit value");
+    };
+    let choice = options.last().expect("mode options");
+    let applied = set_session_setting(host, &agent, &mode.key, &choice.value).await;
+    assert_eq!(
+        applied.0.get(&mode.key),
+        Some(&protocol::SessionSettingValue::String(choice.value.clone()))
+    );
+    assert_session_setting_reset_rejected(host, &mode.key).await;
+    assert_clean_close(host, &agent).await;
+    let stored = stored_session(host).await;
+    let resumed = resume_agent(host, &stored.id).await;
+    let restored = resumed
+        .replayed_history
+        .iter()
+        .find_map(|event| match event {
+            ChatEvent::MessageMetadataUpdated(update) => {
+                update.token_usage.as_ref()?.session_meter.as_deref()
+            }
+            ChatEvent::MessageAdded(message) => {
+                message.token_usage.as_ref()?.session_meter.as_deref()
+            }
+            _ => None,
+        });
+    assert_eq!(restored, Some(&meter));
+    assert!(
+        resumed.replayed_history.iter().any(|event| matches!(event,
+            ChatEvent::MessageAdded(message) if matches!(message.sender, MessageSender::User)
+                && message.content == launch_prompt()
+        )),
+        "resume must preserve the original visible prompt without steering"
+    );
+    assert_clean_close(host, &resumed).await;
+}
+
 async fn real_subscription_capacity<B: Backend>(host: &mut Harness<B>) {
     let agent = spawn_agent(host, &launch_prompt()).await;
     let launched = collect_turn(host, &agent, &launch_prompt()).await;
@@ -15255,6 +15347,7 @@ pub fn spawn_tool_backend_name(backend_kind: BackendKind) -> &'static str {
         BackendKind::Kiro => "kiro",
         BackendKind::Hermes => "hermes",
         BackendKind::Antigravity => "antigravity",
+        BackendKind::Bob => "bob",
         BackendKind::Grok => "grok",
         BackendKind::Opencode => "opencode",
     }
@@ -15752,7 +15845,7 @@ fn nested_native_subagent_prompt(backend: BackendKind, workspace: &Path, payload
             workspace.display()
         ),
         BackendKind::Muse => "Use Muse's native subagent_spawn exactly once, then subagent_wait and subagent_read_result. Do not use workflow or any MCP tool.".to_owned(),
-        BackendKind::Tycode | BackendKind::Kiro | BackendKind::Grok => {
+        BackendKind::Tycode | BackendKind::Kiro | BackendKind::Grok | BackendKind::Bob => {
             "Use the backend's native spawn-agent and wait collaboration tools.".to_owned()
         }
     };

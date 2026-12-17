@@ -2142,6 +2142,7 @@ fn claude_message_token_usage(usage: ClaudeMessageUsage) -> Option<MessageTokenU
     };
     let unavailable = |reason| TokenUsageScope::Unavailable { reason };
     Some(MessageTokenUsage {
+        session_meter: None,
         request: request
             .map(known)
             .unwrap_or_else(|| unavailable(TokenUsageUnavailableReason::BackendDidNotReport)),

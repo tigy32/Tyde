@@ -1968,6 +1968,16 @@ impl AgentActivityStatsTracker {
         if self.token_usage_tracking_mode == TokenUsageTrackingMode::ModelRequests {
             return token_usage;
         }
+        if let Some(meter) = &token_usage.session_meter {
+            self.stats.current_context_usage = Some(match meter.as_ref() {
+                protocol::types::SessionMeter::Reported { context, .. } => context.clone(),
+                protocol::types::SessionMeter::Unavailable => {
+                    protocol::CurrentContextUsage::Unknown
+                }
+            });
+            self.stats.estimated_context_breakdown = None;
+            self.stats.source_through_seq = Some(source_seq);
+        }
         let (generation, position) = *self
             .message_generations
             .entry(source.clone())

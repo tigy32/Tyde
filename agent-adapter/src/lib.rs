@@ -223,6 +223,7 @@ exhaustive_capabilities! {
     GenericViewImage,
     GenericSleep,
     GenericOtherTool,
+    SessionMeter,
     CapacityTelemetry,
     // The backend can report account capacity without a conversation: a
     // short-lived provider process or connection answers a read-only status

@@ -729,6 +729,7 @@ pub(crate) enum BackendKindInput {
     Antigravity,
     Hermes,
     Grok,
+    Bob,
     Opencode,
     Muse,
 }
@@ -742,6 +743,7 @@ impl From<BackendKindInput> for BackendKind {
             BackendKindInput::Antigravity => Self::Antigravity,
             BackendKindInput::Hermes => Self::Hermes,
             BackendKindInput::Grok => Self::Grok,
+            BackendKindInput::Bob => Self::Bob,
             BackendKindInput::Opencode => Self::Opencode,
             BackendKindInput::Muse => Self::Muse,
         }

@@ -6,6 +6,7 @@ pub use acp::backend as kiro;
 pub mod agent_control_progress;
 pub mod antigravity;
 pub mod antigravity_stream;
+pub mod bob;
 pub mod claude;
 pub mod claude_skills;
 pub mod codex;
@@ -1386,13 +1387,14 @@ pub struct NativeSettingsWriteOutcome {
     pub refresh_required: bool,
 }
 
-pub const SUPPORTED_BACKENDS: [BackendKind; 8] = [
+pub const SUPPORTED_BACKENDS: [BackendKind; 9] = [
     BackendKind::Kiro,
     BackendKind::Claude,
     BackendKind::Codex,
     BackendKind::Antigravity,
     BackendKind::Hermes,
     BackendKind::Grok,
+    BackendKind::Bob,
     BackendKind::Opencode,
     BackendKind::Muse,
 ];
@@ -2180,6 +2182,10 @@ macro_rules! with_backend_type {
             }
             protocol::BackendKind::Hermes => {
                 type $B = $crate::backend::hermes::HermesBackend;
+                $body
+            }
+            protocol::BackendKind::Bob => {
+                type $B = $crate::backend::bob::BobBackend;
                 $body
             }
             protocol::BackendKind::Grok => {
@@ -3452,6 +3458,7 @@ pub(crate) fn backend_slug(backend_kind: protocol::BackendKind) -> &'static str 
         protocol::BackendKind::Antigravity => "antigravity",
         protocol::BackendKind::Hermes => "hermes",
         protocol::BackendKind::Grok => "grok",
+        protocol::BackendKind::Bob => "bob",
         protocol::BackendKind::Opencode => "opencode",
         protocol::BackendKind::Muse => "muse",
     }
@@ -3466,6 +3473,7 @@ pub(crate) fn backend_launch_profile_label(backend_kind: protocol::BackendKind) 
         protocol::BackendKind::Antigravity => "Antigravity",
         protocol::BackendKind::Hermes => "Hermes",
         protocol::BackendKind::Grok => "Grok",
+        protocol::BackendKind::Bob => "IBM Bob",
         protocol::BackendKind::Opencode => "OpenCode",
         protocol::BackendKind::Muse => "Muse",
     }

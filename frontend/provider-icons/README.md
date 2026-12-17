@@ -1,6 +1,6 @@
 # Backend identity assets
 
-Retrieved 2026-10-20. `sources.json` records exact URLs, immutable upstream
+Retrieved 2026-10-20 unless noted. `sources.json` records exact URLs, immutable upstream
 revisions, archive members and SHA-256 hashes. Asset files are byte-for-byte
 upstream originals (including Muse, retained at `../muse.svg`). SVG geometry,
 view boxes, clear space and colors are not edited. No icon packs, tracing or
@@ -34,6 +34,9 @@ remain responsible for the applicable terms, approvals and updates below.
   require specific permission and advance approval of materials, supplied
   artwork, no alteration, readable backgrounds and reasonable spacing. This
   integration does not establish that Tyde has those approvals.
+- **IBM Bob:** the [product site](https://bob.ibm.com/) links this
+  [theme-aware SVG](https://bob.ibm.com/icon.svg?v=1). No separate
+  redistribution license or trademark approval is claimed.
 - **Kiro:** the official [homepage](https://kiro.dev/) links `icon.svg`.
   [AWS trademark license terms](https://aws.amazon.com/trademark-guidelines/)
   §§3–4 limit licenses and require written permission outside their scope and

@@ -579,6 +579,7 @@ async fn capacity_refresh_is_offered_only_where_it_can_work() {
                 | BackendKind::Kiro
                 | BackendKind::Antigravity
                 | BackendKind::Grok
+                | BackendKind::Bob
         );
         assert_eq!(
             snapshot.refreshable, expected,

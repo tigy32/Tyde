@@ -3726,6 +3726,16 @@ kbd {
     font-variant-numeric: tabular-nums;
 }
 
+.token-badge.session-meter {
+    flex-wrap: wrap;
+    row-gap: 2px;
+}
+
+.token-badge.session-meter .token-stat {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
 .token-stat {
     display: inline-flex;
     align-items: center;
@@ -7550,6 +7560,7 @@ math merror {
 [data-sidebar-backend="Antigravity"] { --sidebar-backend-color: #34a853; }
 [data-sidebar-backend="Hermes"] { --sidebar-backend-color: #2dd4bf; }
 [data-sidebar-backend="Grok"] { --sidebar-backend-color: #db7fa8; }
+[data-sidebar-backend="IBM Bob"] { --sidebar-backend-color: #579aff; }
 [data-sidebar-backend="OpenCode"] { --sidebar-backend-color: #db8657; }
 
 .session-card[data-sidebar-backend] {

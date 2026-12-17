@@ -8070,7 +8070,7 @@ pub(super) fn send_hermes_disabled_providers(
     }
 }
 
-fn all_backends() -> [BackendKind; 8] {
+fn all_backends() -> [BackendKind; 9] {
     crate::components::agents_panel::BACKENDS_BY_PREFERENCE
 }
 
@@ -8089,6 +8089,7 @@ fn acp_adapter_value(adapter: AcpAdapterId) -> &'static str {
         AcpAdapterId::Stock => "stock",
         AcpAdapterId::Kiro => "kiro",
         AcpAdapterId::Grok => "grok",
+        AcpAdapterId::Bob => "bob",
         AcpAdapterId::Opencode => "opencode",
         AcpAdapterId::Antigravity => "antigravity",
     }
@@ -8099,6 +8100,7 @@ fn parse_acp_adapter(value: &str) -> Option<AcpAdapterId> {
         "stock" => Some(AcpAdapterId::Stock),
         "kiro" => Some(AcpAdapterId::Kiro),
         "grok" => Some(AcpAdapterId::Grok),
+        "bob" => Some(AcpAdapterId::Bob),
         "opencode" => Some(AcpAdapterId::Opencode),
         "antigravity" => Some(AcpAdapterId::Antigravity),
         _ => None,
@@ -8115,6 +8117,7 @@ fn parse_backend_kind(value: &str) -> Option<BackendKind> {
         "antigravity" => Some(BackendKind::Antigravity),
         "hermes" => Some(BackendKind::Hermes),
         "grok" => Some(BackendKind::Grok),
+        "bob" => Some(BackendKind::Bob),
         "opencode" => Some(BackendKind::Opencode),
         "muse" => Some(BackendKind::Muse),
         _ => None,
@@ -8130,6 +8133,7 @@ pub(super) fn backend_value(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "antigravity",
         BackendKind::Hermes => "hermes",
         BackendKind::Grok => "grok",
+        BackendKind::Bob => "bob",
         BackendKind::Opencode => "opencode",
         BackendKind::Muse => "muse",
     }
@@ -8144,6 +8148,7 @@ pub(super) fn backend_label(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "Antigravity",
         BackendKind::Hermes => "Hermes",
         BackendKind::Grok => "Grok",
+        BackendKind::Bob => "IBM Bob",
         BackendKind::Opencode => "OpenCode",
         BackendKind::Muse => "Muse",
     }
@@ -8158,6 +8163,7 @@ fn backend_badge_class(kind: BackendKind) -> &'static str {
         BackendKind::Antigravity => "backend-badge antigravity",
         BackendKind::Hermes => "backend-badge hermes",
         BackendKind::Grok => "backend-badge grok",
+        BackendKind::Bob => "backend-badge bob",
         BackendKind::Opencode => "backend-badge opencode",
         BackendKind::Muse => "backend-badge muse",
     }
@@ -17754,6 +17760,7 @@ mod wasm_tests {
                 "Antigravity".to_owned(),
                 "Kiro".to_owned(),
                 "Grok".to_owned(),
+                "IBM Bob".to_owned(),
                 "OpenCode".to_owned(),
                 "Muse".to_owned(),
             ],

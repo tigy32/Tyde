@@ -928,6 +928,7 @@ pub fn ChatView(
                             BackendKind::Antigravity => ("backend-badge antigravity", "Antigravity"),
                             BackendKind::Hermes => ("backend-badge hermes", "Hermes"),
                             BackendKind::Grok => ("backend-badge grok", "Grok"),
+                            BackendKind::Bob => ("backend-badge bob", "IBM Bob"),
                             BackendKind::Opencode => ("backend-badge opencode", "OpenCode"),
                             BackendKind::Muse => ("backend-badge muse", "Muse"),
                         };

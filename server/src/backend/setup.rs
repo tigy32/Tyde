@@ -19,6 +19,7 @@ use crate::process_env;
 const CLAUDE_CLI_CANDIDATES: &[&str] = &["claude"];
 const CODEX_CLI_CANDIDATES: &[&str] = &["codex"];
 const ANTIGRAVITY_CLI_CANDIDATES: &[&str] = &["agy"];
+const BOB_CLI_CANDIDATES: &[&str] = &["bob"];
 const GROK_CLI_CANDIDATES: &[&str] = &["grok"];
 const OPENCODE_CLI_CANDIDATES: &[&str] = &["opencode"];
 const MUSE_CLI_CANDIDATES: &[&str] = &["muse"];
@@ -87,6 +88,7 @@ pub(crate) async fn collect_backend_setup(
             BackendKind::Antigravity,
             BackendKind::Hermes,
             BackendKind::Grok,
+            BackendKind::Bob,
             BackendKind::Opencode,
             BackendKind::Muse,
         ]
@@ -116,6 +118,7 @@ pub(crate) fn stub_backend_setup() -> BackendSetupPayload {
         BackendKind::Antigravity,
         BackendKind::Hermes,
         BackendKind::Grok,
+        BackendKind::Bob,
         BackendKind::Opencode,
         BackendKind::Muse,
     ]
@@ -251,6 +254,7 @@ async fn probe_backend(
         }
         BackendKind::Hermes => probe_hermes_gateway().await,
         BackendKind::Grok => probe_candidates(&command_candidates(GROK_CLI_CANDIDATES)).await,
+        BackendKind::Bob => probe_candidates(&command_candidates(BOB_CLI_CANDIDATES)).await,
         BackendKind::Opencode => {
             probe_candidates(&command_candidates(OPENCODE_CLI_CANDIDATES)).await
         }
@@ -390,6 +394,7 @@ fn acp_agent_command_candidates(agent: &ConfiguredAcpAgent) -> Vec<String> {
             .iter()
             .map(|candidate| (*candidate).to_owned())
             .collect(),
+        AcpAdapterId::Bob => vec!["bob".to_owned()],
         AcpAdapterId::Grok => GROK_CLI_CANDIDATES
             .iter()
             .map(|candidate| (*candidate).to_owned())
@@ -885,6 +890,9 @@ fn docs_url(kind: BackendKind) -> String {
             "https://github.com/NousResearch/hermes-agent/tree/main/ui-tui".to_string()
         }
         BackendKind::Grok => "https://docs.x.ai/build/overview".to_string(),
+        BackendKind::Bob => {
+            "https://bob.ibm.com/docs/shell/getting-started/install-and-setup".to_string()
+        }
         BackendKind::Opencode => "https://opencode.ai/docs/cli/".to_string(),
         BackendKind::Muse => "https://dev.meta.ai/docs/muse-code".to_owned(),
     }
@@ -933,6 +941,13 @@ fn install_command(kind: BackendKind, platform: HostPlatform) -> Option<BackendS
             title: "Install Hermes".to_string(),
             description: "Install Hermes Agent so the hermes executable is on PATH. Set HERMES_EXECUTABLE only if Tyde cannot resolve it.".to_string(),
             command: "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash".to_string(),
+            display_command: None,
+            runnable: true,
+        }),
+        BackendKind::Bob => Some(BackendSetupCommand {
+            title: "Install CLI".to_string(),
+            description: "Install IBM Bob Shell on this host.".to_string(),
+            command: "npm install -g @ibm/bob".to_string(),
             display_command: None,
             runnable: true,
         }),
@@ -1011,6 +1026,13 @@ fn sign_in_command(
                 runnable: true,
             })
         }
+        BackendKind::Bob => Some(BackendSetupCommand {
+            title: "Sign In".to_string(),
+            description: "Open Bob Shell to sign in and review workspace trust.".to_string(),
+            command: "bob".to_string(),
+            display_command: None,
+            runnable: true,
+        }),
         BackendKind::Grok => Some(BackendSetupCommand {
             title: "Sign In".to_string(),
             description: "Start the Grok login flow for this host.".to_string(),

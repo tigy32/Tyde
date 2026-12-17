@@ -1128,6 +1128,7 @@ fn backend_value(backend: protocol::BackendKind) -> &'static str {
         protocol::BackendKind::Antigravity => "antigravity",
         protocol::BackendKind::Hermes => "hermes",
         protocol::BackendKind::Grok => "grok",
+        protocol::BackendKind::Bob => "bob",
         protocol::BackendKind::Opencode => "opencode",
         protocol::BackendKind::Muse => "muse",
     }
@@ -1142,6 +1143,7 @@ pub(crate) fn backend_label(backend: protocol::BackendKind) -> &'static str {
         protocol::BackendKind::Antigravity => "Antigravity",
         protocol::BackendKind::Hermes => "Hermes",
         protocol::BackendKind::Grok => "Grok",
+        protocol::BackendKind::Bob => "IBM Bob",
         protocol::BackendKind::Opencode => "OpenCode",
         protocol::BackendKind::Muse => "Muse",
     }
@@ -1157,6 +1159,7 @@ fn parse_backend(value: &str) -> Option<protocol::BackendKind> {
         "antigravity" => Some(protocol::BackendKind::Antigravity),
         "hermes" => Some(protocol::BackendKind::Hermes),
         "grok" => Some(protocol::BackendKind::Grok),
+        "bob" => Some(protocol::BackendKind::Bob),
         "opencode" => Some(protocol::BackendKind::Opencode),
         "muse" => Some(protocol::BackendKind::Muse),
         _ => None,

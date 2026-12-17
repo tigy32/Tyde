@@ -179,6 +179,12 @@ pub struct NormalizedUpdate {
     pub params: Value,
 }
 
+pub struct LoadedSession {
+    pub response: Value,
+    pub updates: Vec<NormalizedUpdate>,
+    pub metadata: Option<protocol::MessageMetadataUpdateData>,
+}
+
 pub struct NativeChildTranscript {
     pub session_id: protocol::SessionId,
     pub name: String,
@@ -213,6 +219,43 @@ pub trait AcpAgentAdapter: Send + Sync + 'static {
     /// Build the process invocation. This is where binary discovery lives —
     /// PATH lookup, sibling-binary resolution, wrapper unwrapping.
     fn spawn_spec(&self, roots: &AcpSessionRoots) -> Result<AcpSpawnSpec, String>;
+
+    fn steered_prompt(&self, steering: &str, message: &str) -> String {
+        format!("{steering}\n\n{message}")
+    }
+
+    fn resumes_on_fresh_connection(&self) -> bool {
+        false
+    }
+
+    fn normalize_session_settings(&self, _response: &mut Value) {}
+
+    fn load_session<'a>(
+        &'a self,
+        bridge: &'a super::AcpBridge,
+        params: Value,
+    ) -> BoxFuture<'a, Result<LoadedSession, String>> {
+        Box::pin(async move {
+            let response = bridge.request("session/load", params).await?;
+            Ok(LoadedSession {
+                response,
+                updates: Vec::new(),
+                metadata: None,
+            })
+        })
+    }
+
+    fn session_meter<'a>(
+        &'a self,
+        _bridge: &'a super::AcpBridge,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<protocol::types::SessionMeter>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn account_capacity(&self) -> Option<BoxFuture<'static, protocol::BackendCapacityState>> {
+        None
+    }
 
     /// Build a read-only subscription-capacity probe when this specific agent
     /// exposes one outside ACP. The generic ACP protocol has no usage method.
@@ -534,6 +577,7 @@ pub trait AcpAgentAdapter: Send + Sync + 'static {
 /// Construct the adapter a launch profile asks for.
 pub fn adapter_for_spec(spec: &AcpAgentSpec) -> Arc<dyn AcpAgentAdapter> {
     match spec.adapter {
+        AcpAdapterId::Bob => Arc::new(crate::backend::bob::BobAdapter(spec.clone())),
         AcpAdapterId::Stock => Arc::new(super::adapters::stock::StockAdapter::new(spec.clone())),
         AcpAdapterId::Kiro => Arc::new(super::adapters::kiro::KiroAdapter::new(spec.clone())),
         AcpAdapterId::Grok => Arc::new(super::adapters::grok::GrokAdapter::new(spec.clone())),

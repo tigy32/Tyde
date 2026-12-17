@@ -130,6 +130,7 @@ fn source_label(source: CapacitySource) -> &'static str {
         CapacitySource::CodexAccountRateLimitsUpdated => "Codex",
         CapacitySource::AntigravityUsageCommand => "Antigravity",
         CapacitySource::KiroUsageCommand => "Kiro",
+        CapacitySource::BobProfile => "IBM Bob",
         CapacitySource::GrokBilling => "Grok",
         CapacitySource::MuseUsage => "Muse",
     }
@@ -224,6 +225,7 @@ fn bucket_vendor_id_text(id: &CapacityBucketId) -> &'static str {
         CapacityBucketId::ClaudeModel { .. } => "claude model",
         CapacityBucketId::Antigravity { .. } => "antigravity",
         CapacityBucketId::Kiro { .. } => "kiro",
+        CapacityBucketId::BobMonthly => "bob",
         CapacityBucketId::Grok { .. } => "grok",
         CapacityBucketId::Muse { .. } => "muse",
     }

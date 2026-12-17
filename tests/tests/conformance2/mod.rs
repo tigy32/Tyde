@@ -446,6 +446,7 @@ pub fn backend_selected(name: &str) -> bool {
                 "antigravity",
                 "kiro",
                 "grok",
+                "bob",
                 "opencode",
                 "muse"
             ]

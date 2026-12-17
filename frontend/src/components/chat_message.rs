@@ -629,6 +629,12 @@ pub fn ChatMessageView(
                 let badge = request_token_usage(&e.message)
                     .as_ref()
                     .map(token_badge_data);
+                let session_cost = match usage.as_ref().and_then(|u| u.session_meter.as_deref()) {
+                    Some(protocol::types::SessionMeter::Reported { cumulative_cost, unit, .. }) =>
+                        Some(format!("{cumulative_cost} {unit} total")),
+                    _ => None,
+                };
+                let has_meter = session_cost.is_some();
                 let badge_tooltip = usage
                     .as_ref()
                     .map(message_token_tooltip)
@@ -638,12 +644,16 @@ pub fn ChatMessageView(
 
                 Some(view! {
                     <div class="chat-card-footer">
-                        <span class="token-badge" title=badge_tooltip>
+                        <span class="token-badge" class:session-meter=has_meter title=badge_tooltip>
                             {model_display.map(|m| view! {
                                 <span class="token-stat token-stat-model">{m}</span>
                                 <span class="token-sep">"·"</span>
                             })}
                             <span class="token-stat token-stat-agent">{agent_display}</span>
+                            {session_cost.map(|cost| view! {
+                                <span class="token-sep">"·"</span>
+                                <span class="token-stat">{cost}</span>
+                            })}
                             {badge.map(|(input_text, output_text, _)| view! {
                                 <span class="token-sep">"·"</span>
                                 <span class="token-stat token-stat-input">{input_text}</span>
@@ -2548,6 +2558,42 @@ mod wasm_tests {
             !body.contains("\u{2191}0") && !body.contains("\u{2193}0"),
             "Unavailable turn must not show a fake-zero token badge: {body}"
         );
+    }
+
+    #[wasm_bindgen_test]
+    async fn session_cost_fits_without_inventing_token_counts() {
+        ensure_styles_loaded();
+        let mut usage =
+            MessageTokenUsage::unavailable(TokenUsageUnavailableReason::BackendDidNotReport);
+        usage.session_meter = Some(Box::new(protocol::types::SessionMeter::Reported {
+            context: protocol::CurrentContextUsage::Known {
+                input_tokens: 5299,
+                context_window: 270000,
+            },
+            cumulative_cost: "0.010598".into(),
+            unit: "Bobcoins".into(),
+        }));
+        let mut entry = assistant_msg(Some(usage));
+        entry.message.sender = MessageSender::Assistant {
+            agent: "bob".into(),
+        };
+        entry.message.model_info = Some(protocol::ModelInfo {
+            model: "IBM Bob".into(),
+        });
+        let container = mount_message(entry);
+        for width in ["320px", "820px"] {
+            container.style().set_property("width", width).unwrap();
+            next_tick().await;
+            let badge = container.query_selector(".token-badge").unwrap().unwrap();
+            assert!(
+                badge
+                    .text_content()
+                    .unwrap()
+                    .contains("0.010598 Bobcoins total")
+            );
+            assert!(badge.client_width() > 0 && badge.scroll_width() <= badge.client_width());
+            assert!(input_stat(&container).is_none() && output_stat(&container).is_none());
+        }
     }
 
     /// A live `MessageMetadataUpdated` patch that flips a row's `token_usage`

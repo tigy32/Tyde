@@ -13,7 +13,7 @@ use serde_json::Value;
 /// `protocol::TydeReleaseVersion`.
 pub use host_config::{LOCAL_HOST_ID, TydeReleaseVersion};
 
-pub const PROTOCOL_VERSION: u32 = 106;
+pub const PROTOCOL_VERSION: u32 = 107;
 
 // Exported verbatim to TydeMobileService by tools/export-mobile-rtc.py.
 pub mod mobile_rtc {
@@ -587,6 +587,7 @@ pub enum BackendKind {
     Antigravity,
     Hermes,
     Grok,
+    Bob,
     Opencode,
     Muse,
 }
@@ -608,6 +609,7 @@ impl BackendKind {
             | Self::Antigravity
             | Self::Hermes
             | Self::Grok
+            | Self::Bob
             | Self::Opencode
             | Self::Muse => true,
             Self::Tycode => false,
@@ -646,6 +648,7 @@ pub enum AcpAdapterId {
     Stock,
     Kiro,
     Grok,
+    Bob,
     Opencode,
     Antigravity,
 }
@@ -3024,6 +3027,7 @@ pub enum CapacitySource {
     KiroUsageCommand,
     /// Grok's authenticated `_x.ai/billing` ACP extension.
     GrokBilling,
+    BobProfile,
     MuseUsage,
 }
 
@@ -3034,6 +3038,7 @@ impl CapacitySource {
             Self::ClaudeRateLimitEvent | Self::ClaudeControlUsage => BackendKind::Claude,
             Self::AntigravityUsageCommand => BackendKind::Antigravity,
             Self::KiroUsageCommand => BackendKind::Kiro,
+            Self::BobProfile => BackendKind::Bob,
             Self::GrokBilling => BackendKind::Grok,
             Self::MuseUsage => BackendKind::Muse,
         }
@@ -3086,6 +3091,7 @@ pub enum CapacityBucketId {
     Kiro {
         bucket: String,
     },
+    BobMonthly,
     Grok {
         bucket: String,
     },
@@ -9798,7 +9804,20 @@ impl CurrentContextUsage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SessionMeter {
+    Reported {
+        context: CurrentContextUsage,
+        cumulative_cost: String,
+        unit: String,
+    },
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageTokenUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_meter: Option<Box<SessionMeter>>,
     pub request: TokenUsageScope,
     pub turn: TokenUsageScope,
     pub cumulative: TokenUsageScope,
@@ -9807,6 +9826,7 @@ pub struct MessageTokenUsage {
 impl MessageTokenUsage {
     pub fn unavailable(reason: TokenUsageUnavailableReason) -> Self {
         Self {
+            session_meter: None,
             request: TokenUsageScope::Unavailable { reason },
             turn: TokenUsageScope::Unavailable { reason },
             cumulative: TokenUsageScope::Unavailable { reason },
@@ -9815,6 +9835,7 @@ impl MessageTokenUsage {
 
     pub fn request_known(usage: TokenUsage) -> Self {
         Self {
+            session_meter: None,
             request: TokenUsageScope::Known {
                 usage: Box::new(usage),
             },
@@ -9829,6 +9850,7 @@ impl MessageTokenUsage {
 
     pub fn request_and_turn_known(request: TokenUsage, turn: TokenUsage) -> Self {
         Self {
+            session_meter: None,
             request: TokenUsageScope::Known {
                 usage: Box::new(request),
             },

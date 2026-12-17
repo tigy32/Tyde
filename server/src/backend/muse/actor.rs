@@ -1306,6 +1306,7 @@ impl Actor {
                     model: model.clone(),
                 });
                 response.usage = Some(MessageTokenUsage {
+                    session_meter: None,
                     request: TokenUsageScope::Known {
                         usage: Box::new(request.clone()),
                     },

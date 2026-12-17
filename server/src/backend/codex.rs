@@ -19668,6 +19668,7 @@ fn codex_message_usage(
     };
     if let Some(usage) = model_token_usage {
         return Some(MessageTokenUsage {
+            session_meter: None,
             // The ledger may already contain later completed requests when
             // this notification is dequeued. Its latest row is not this footer.
             request: token_usage
@@ -19685,6 +19686,7 @@ fn codex_message_usage(
     }
     let usage = token_usage.as_ref().and_then(codex_token_usage)?;
     Some(MessageTokenUsage {
+        session_meter: None,
         request: known(usage.clone()),
         turn: known(usage),
         cumulative: unavailable(),

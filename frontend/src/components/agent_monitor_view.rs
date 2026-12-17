@@ -609,13 +609,14 @@ fn status_filter_label(filter: AgentStatusFilter) -> &'static str {
     }
 }
 
-const BACKENDS: [BackendKind; 7] = [
+const BACKENDS: [BackendKind; 8] = [
     BackendKind::Claude,
     BackendKind::Codex,
     BackendKind::Kiro,
     BackendKind::Antigravity,
     BackendKind::Hermes,
     BackendKind::Grok,
+    BackendKind::Bob,
     BackendKind::Muse,
 ];
 

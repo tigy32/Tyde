@@ -10,12 +10,13 @@ use wasm_bindgen_futures::spawn_local;
 use super::chat_input::backend_label;
 use crate::state::{AppState, ConnectionStatus, LocalHostId, SettingsWrite};
 
-pub(super) const BACKENDS: [BackendKind; 8] = [
+pub(super) const BACKENDS: [BackendKind; 9] = [
     BackendKind::Codex,
     BackendKind::Claude,
     BackendKind::Antigravity,
     BackendKind::Hermes,
     BackendKind::Grok,
+    BackendKind::Bob,
     BackendKind::Opencode,
     BackendKind::Kiro,
     BackendKind::Muse,

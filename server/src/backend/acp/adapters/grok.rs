@@ -463,6 +463,7 @@ impl AcpAgentAdapter for GrokAdapter {
                 Some(MessageTokenUsage::request_known(usage))
             }
             Some("turn_completed") => Some(MessageTokenUsage {
+                session_meter: None,
                 request: TokenUsageScope::Unavailable {
                     reason: TokenUsageUnavailableReason::BackendDidNotReport,
                 },
