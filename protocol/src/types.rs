@@ -13,7 +13,7 @@ use serde_json::Value;
 /// `protocol::TydeReleaseVersion`.
 pub use host_config::{LOCAL_HOST_ID, TydeReleaseVersion};
 
-pub const PROTOCOL_VERSION: u32 = 105;
+pub const PROTOCOL_VERSION: u32 = 106;
 
 // Exported verbatim to TydeMobileService by tools/export-mobile-rtc.py.
 pub mod mobile_rtc {
@@ -3795,6 +3795,10 @@ pub enum MessageOrigin {
     System,
     Review {
         review_id: ReviewId,
+        /// Frozen at submission. Inline guidance, older messages and manually
+        /// rewritten queue entries carry only the review identity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<Box<ReviewFeedback>>,
     },
     /// Sent by the hidden agent supervisor to kick a stalled agent back to
     /// work after it went idle without finishing its task.
@@ -3804,6 +3808,22 @@ pub enum MessageOrigin {
     /// Server-owned wake for an agent that went idle in a keep-working board
     /// lane; never accepted from clients.
     LaneKeepWorking,
+}
+
+impl MessageOrigin {
+    pub fn review_id(&self) -> Option<&ReviewId> {
+        match self {
+            Self::Review { review_id, .. } => Some(review_id),
+            _ => None,
+        }
+    }
+
+    pub fn review_feedback(&self) -> Option<&ReviewFeedback> {
+        match self {
+            Self::Review { feedback, .. } => feedback.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3848,6 +3868,8 @@ pub struct QueuedMessagesPayload {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditQueuedMessagePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub id: QueuedMessageId,
     pub message: String,
     pub images: Vec<ImageData>,
@@ -7874,6 +7896,21 @@ impl ReviewAnchor {
 pub enum ReviewDiffSide {
     Old,
     New,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFeedback {
+    pub project_id: ProjectId,
+    pub backend_kind: BackendKind,
+    pub instructions: Option<String>,
+    pub comments: Vec<ReviewFeedbackComment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFeedbackComment {
+    pub location: ReviewLocation,
+    pub body: String,
+    pub excerpt: Vec<ProjectGitDiffLine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

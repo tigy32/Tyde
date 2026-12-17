@@ -3866,6 +3866,7 @@ pub struct WorkflowPanelError {
 pub struct ComposerHandle {
     pub error: ArcRwSignal<Option<String>>,
     pub text: ArcRwSignal<String>,
+    pub(crate) images: ArcRwSignal<Vec<PendingImage>>,
     pub backend_override: ArcRwSignal<Option<BackendKind>>,
     pub custom_agent_id: ArcRwSignal<Option<CustomAgentId>>,
     pub launch_profile_id: ArcRwSignal<Option<LaunchProfileId>>,
@@ -3887,6 +3888,7 @@ impl Default for ComposerHandle {
         Self {
             error: ArcRwSignal::new(None),
             text: ArcRwSignal::new(String::new()),
+            images: ArcRwSignal::new(Vec::new()),
             backend_override: ArcRwSignal::new(None),
             custom_agent_id: ArcRwSignal::new(None),
             launch_profile_id: ArcRwSignal::new(None),
@@ -3921,14 +3923,53 @@ impl ComposerHandle {
 type UserQuestionDraftKey = (Option<AgentId>, String);
 type UserQuestionDraftMap = HashMap<UserQuestionDraftKey, UserQuestionDraftState>;
 
-pub struct ComposerRedirect {
-    pub agent: ActiveAgentRef,
-    /// Puts the submitted draft back into its composer. False when its
-    /// attachments could not be restored because the composer has unmounted.
-    pub restore: Box<dyn FnOnce() -> bool>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingImage {
+    pub(crate) name: String,
+    pub(crate) media_type: String,
+    pub(crate) data: String,
 }
 
-type ComposerRedirectMap = HashMap<(String, protocol::HumanInputId), ComposerRedirect>;
+pub(crate) struct ComposerSubmission {
+    pub agent: ActiveAgentRef,
+    pub draft: String,
+    pub images: Vec<PendingImage>,
+}
+
+impl ComposerSubmission {
+    fn restore(self, composer: &ComposerHandle) {
+        // A server refusal can arrive after the user has started typing again.
+        if !self.draft.is_empty() {
+            composer.text.update(|text| {
+                if !text.is_empty() {
+                    text.insert_str(0, "\n\n");
+                }
+                text.insert_str(0, &self.draft);
+            });
+        }
+        if !self.images.is_empty() {
+            composer.images.update(|images| {
+                images.splice(..0, self.images);
+            });
+        }
+    }
+}
+
+enum ComposerTransport {
+    Sending,
+    AwaitingVerdict,
+    DisconnectedWhileSending,
+}
+
+type ComposerSubmissionMap =
+    HashMap<(String, protocol::HumanInputId), (ComposerSubmission, ComposerTransport)>;
+
+fn report_unconfirmed_submission(agent: &ActiveAgentRef) {
+    crate::notices::report_agent_error(
+        agent,
+        "The connection closed before the server confirmed delivery.",
+    );
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -4152,9 +4193,10 @@ pub struct AppState {
     /// gets no sign the first one was heard. Cleared by `OperationCancelled`, by
     /// any typing transition, and by agent teardown.
     pub interrupt_pending: RwSignal<HashSet<AgentId>>,
-    /// Composer Cancel + send submissions awaiting the server's verdict, keyed
+    /// Composer submissions awaiting the server's verdict, keyed
     /// by host and human-input id. A refusal restores the draft it carried.
-    composer_redirects: StoredValue<ComposerRedirectMap, LocalStorage>,
+    composer_submissions: StoredValue<ComposerSubmissionMap, LocalStorage>,
+    refused_submissions: RwSignal<HashMap<ActiveAgentRef, Vec<ComposerSubmission>>>,
     /// Current server-owned cancellation outcome, separate from its notice.
     /// Cleared by typed working, replaced by bootstrap, removed on teardown.
     pub last_turn_cancelled: RwSignal<HashSet<AgentId>>,
@@ -4190,6 +4232,7 @@ pub struct AppState {
     /// When set, exactly one file occurrence should scroll so the given
     /// 1-based line is visible. Consumed by the matching TabId.
     pub pending_goto_line: RwSignal<Option<(TabId, u32)>>,
+    pub pending_diff_line: RwSignal<Option<(TabId, protocol::ReviewDiffSide, u32)>>,
     /// Like `pending_goto_line` but addressed by an absolute file **byte
     /// offset** (from a go-to-definition target, whose range is byte-based). The
     /// file view converts it to a line via its `FileLines` and consumes it. Kept
@@ -4696,7 +4739,8 @@ impl AppState {
             terminals: RwSignal::new(Vec::new()),
             active_terminal: RwSignal::new(None),
             interrupt_pending: RwSignal::new(HashSet::new()),
-            composer_redirects: StoredValue::new_local(HashMap::new()),
+            composer_submissions: StoredValue::new_local(HashMap::new()),
+            refused_submissions: RwSignal::new(HashMap::new()),
             last_turn_cancelled: RwSignal::new(HashSet::new()),
             browse_dialog: RwSignal::new(None),
             project_view_memory: RwSignal::new(HashMap::new()),
@@ -4714,6 +4758,7 @@ impl AppState {
             references_state: RwSignal::new(ProjectReferencesUiState::default()),
             search_focus_seq: RwSignal::new(0),
             pending_goto_line: RwSignal::new(None),
+            pending_diff_line: RwSignal::new(None),
             pending_goto_offset: RwSignal::new(None),
             code_intel_request_seq: RwSignal::new(0),
             code_intel_navigate_ctx: RwSignal::new(None),
@@ -6527,6 +6572,7 @@ impl AppState {
         );
         self.flush_composer_drafts();
         composer.text.set(String::new());
+        composer.images.set(Vec::new());
         composer.draft_owner.set(next.clone());
         self.restore_composer_draft(&composer, next.as_ref());
     }
@@ -7255,7 +7301,7 @@ impl AppState {
     }
 
     pub fn clear_host_runtime(&self, host_id: &str) {
-        self.unconfirm_composer_redirects(host_id);
+        self.unconfirm_composer_submissions(host_id);
         self.agents_with_background_work.update(|agents| {
             agents.retain(|agent| agent.host_id != host_id);
         });
@@ -7799,47 +7845,102 @@ impl AppState {
         matched
     }
 
-    pub fn begin_composer_redirect(&self, id: protocol::HumanInputId, redirect: ComposerRedirect) {
-        let key = (redirect.agent.host_id.clone(), id);
-        self.composer_redirects.update_value(|redirects| {
-            redirects.insert(key, redirect);
+    pub(crate) fn begin_composer_submission(
+        &self,
+        id: protocol::HumanInputId,
+        submission: ComposerSubmission,
+    ) {
+        let key = (submission.agent.host_id.clone(), id);
+        self.composer_submissions.update_value(|submissions| {
+            submissions.insert(key, (submission, ComposerTransport::Sending));
         });
     }
 
-    /// The connection closed before the server judged these submissions, so
-    /// whether they reached the agent is unknown; their drafts stay cleared.
-    pub fn unconfirm_composer_redirects(&self, host_id: &str) {
-        let unsettled = self
-            .composer_redirects
-            .try_update_value(|redirects| {
-                let keys: Vec<_> = redirects
-                    .keys()
-                    .filter(|(host, _)| host == host_id)
-                    .cloned()
-                    .collect();
-                keys.into_iter()
-                    .filter_map(|key| redirects.remove(&key))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for redirect in unsettled {
-            crate::notices::report_agent_error(
-                &redirect.agent,
-                "The connection closed before the server confirmed Cancel + send.",
-            );
-        }
-    }
-
-    /// Removes the composer submission that `id` identifies, if any.
-    pub fn take_composer_redirect(
+    pub(crate) fn finish_composer_transport(
         &self,
         host_id: &str,
         id: &protocol::HumanInputId,
-    ) -> Option<ComposerRedirect> {
+        sent: bool,
+    ) {
         let key = (host_id.to_owned(), id.clone());
-        self.composer_redirects
-            .try_update_value(|redirects| redirects.remove(&key))
+        let Some(submission) = self
+            .composer_submissions
+            .try_update_value(|submissions| {
+                let (_, transport) = submissions.get_mut(&key)?;
+                if sent && !matches!(transport, ComposerTransport::DisconnectedWhileSending) {
+                    *transport = ComposerTransport::AwaitingVerdict;
+                    return None;
+                }
+                submissions.remove(&key).map(|(submission, _)| submission)
+            })
             .flatten()
+        else {
+            return;
+        };
+        if sent {
+            report_unconfirmed_submission(&submission.agent);
+        } else {
+            self.refuse_composer_submission(submission);
+        }
+    }
+
+    pub fn unconfirm_composer_submissions(&self, host_id: &str) {
+        let mut unconfirmed = Vec::new();
+        self.composer_submissions.update_value(|submissions| {
+            submissions.retain(|(host, _), (submission, transport)| {
+                if host != host_id {
+                    return true;
+                }
+                if matches!(transport, ComposerTransport::AwaitingVerdict) {
+                    unconfirmed.push(submission.agent.clone());
+                    return false;
+                }
+                // The stream gate can still reject an unsent frame after disconnect.
+                *transport = ComposerTransport::DisconnectedWhileSending;
+                true
+            });
+        });
+        for agent in unconfirmed {
+            report_unconfirmed_submission(&agent);
+        }
+    }
+
+    pub(crate) fn take_composer_submission(
+        &self,
+        host_id: &str,
+        id: &protocol::HumanInputId,
+    ) -> Option<ComposerSubmission> {
+        let key = (host_id.to_owned(), id.clone());
+        self.composer_submissions
+            .try_update_value(|submissions| submissions.remove(&key))
+            .flatten()
+            .map(|(submission, _)| submission)
+    }
+
+    // With tabs disabled even a trip to the reviewed diff replaces the composer.
+    pub(crate) fn refuse_composer_submission(&self, submission: ComposerSubmission) {
+        self.refused_submissions.update(|drafts| {
+            drafts
+                .entry(submission.agent.clone())
+                .or_default()
+                .push(submission);
+        });
+    }
+
+    pub(crate) fn recover_composer_submissions(
+        &self,
+        agent: &ActiveAgentRef,
+        composer: &ComposerHandle,
+    ) {
+        self.refused_submissions.track();
+        if let Some(drafts) = self
+            .refused_submissions
+            .update_untracked(|drafts| drafts.remove(agent))
+        {
+            for draft in drafts.into_iter().rev() {
+                draft.restore(composer);
+            }
+        }
     }
 
     pub fn complete_question_draft(&self, agent_id: &AgentId, tool_call_id: &str) {
@@ -8204,6 +8305,13 @@ impl AppState {
     }
 
     pub fn forget_tab_scroll_state(&self, id: TabId) {
+        if self
+            .pending_diff_line
+            .get_untracked()
+            .is_some_and(|(tab, ..)| tab == id)
+        {
+            self.pending_diff_line.set(None);
+        }
         self.tab_scroll_state.update(|scroll| {
             scroll.remove(&id);
         });
@@ -8215,6 +8323,13 @@ impl AppState {
     pub(crate) fn forget_removed_tab_occurrence_state(&self, doomed: &HashSet<TabId>) {
         if doomed.is_empty() {
             return;
+        }
+        if self
+            .pending_diff_line
+            .get_untracked()
+            .is_some_and(|(tab, ..)| doomed.contains(&tab))
+        {
+            self.pending_diff_line.set(None);
         }
         self.tab_lru.update(|lru| {
             lru.retain(|id| !doomed.contains(id));

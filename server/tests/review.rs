@@ -797,7 +797,7 @@ fn committed_line_location(
         .hunks
         .iter()
         .flat_map(|hunk| hunk.lines.iter())
-        .find(|line| line.kind == ProjectGitDiffLineKind::Added)
+        .find(|line| line.kind == ProjectGitDiffLineKind::Added && !line.text.is_empty())
         .expect("added committed line");
     let line = added_line.new_line_number.expect("new line number");
     ReviewLocation {
@@ -1734,7 +1734,7 @@ async fn advisory_review_does_not_depend_on_full_context_transport() {
 #[tokio::test]
 async fn create_review_add_update_delete_and_submit_live() {
     let fixture = Fixture::new().await;
-    let mut client = fixture.client;
+    let mut client = fixture.connect().await;
     let root = tempfile::tempdir().expect("temp root");
     let repo = root.path().join("review-root");
     fs::create_dir_all(&repo).expect("create repo");
@@ -1783,6 +1783,23 @@ async fn create_review_add_update_delete_and_submit_live() {
     }
     assert_no_trailing_review_snapshot(&mut client, "DeleteComment delta").await;
 
+    let setting = client
+        .replace_setting("/usage_limits/enabled", true, false)
+        .await
+        .unwrap();
+    fixture::expect_settings_write_applied(&mut client, &setting, "enable usage limits").await;
+    let quota_changed = |env: &Envelope, paused| {
+        env.stream == agent.instance_stream
+            && env.kind == FrameKind::AgentActivityStats
+            && env
+                .parse_payload::<protocol::AgentActivityStatsPayload>()
+                .is_ok_and(|stats| stats.stats.usage_limit_pause.is_some() == paused)
+    };
+    fixture::record_claude_quota(&fixture, 95).await;
+    next_frame_matching_on(&mut client, "idle recipient paused", |env| {
+        quota_changed(env, true)
+    })
+    .await;
     let _comment_id = add_comment(&mut client, &review, "Final review comment.").await;
     client
         .review_action(&review.id, submit_to(&agent))
@@ -1798,6 +1815,34 @@ async fn create_review_add_update_delete_and_submit_live() {
         }
         other => panic!("expected cleared review after submit, got {other:?}"),
     }
+    let mut observer = fixture.connect().await;
+    let queue = fixture::expect_agent_queued_messages_on(&mut observer, &agent.agent_id, 1).await;
+    client
+        .cancel_queued_message(
+            &agent.instance_stream,
+            protocol::CancelQueuedMessagePayload {
+                id: queue.messages[0].id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    fixture::expect_agent_queued_messages_on(&mut observer, &agent.agent_id, 0).await;
+    fixture::record_claude_quota(&fixture, 1).await;
+    next_frame_matching_on(&mut client, "recipient quota released", |env| {
+        quota_changed(env, false)
+    })
+    .await;
+    let (_, host) = fixture.connect_with_bootstrap().await;
+    let recipient = host
+        .agents
+        .iter()
+        .find(|a| a.agent_id == agent.agent_id)
+        .unwrap();
+    assert_eq!(
+        recipient.activity,
+        protocol::AgentActivity::Idle,
+        "cancelling a review held by quota must not leave an idle recipient thinking"
+    );
 }
 
 #[tokio::test]
@@ -1916,10 +1961,7 @@ async fn workspace_review_counts_submit_and_clean_reset_across_roots() {
                     .messages
                     .iter()
                     .filter(|entry| {
-                        entry.origin
-                            == Some(MessageOrigin::Review {
-                                review_id: review.id.clone(),
-                            })
+                        entry.origin.as_ref().and_then(MessageOrigin::review_id) == Some(&review.id)
                     })
                     .collect::<Vec<_>>();
                 if !review_messages.is_empty() {
@@ -2079,6 +2121,13 @@ async fn committed_comments_share_the_workspace_review() {
     git(&repo, &["commit", "-m", "Unrelated range boundary"]);
     let unrelated_oid = git_stdout(&repo, &["rev-parse", "HEAD"]);
     git(&repo, &["checkout", &main_branch]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "fn value() -> i32 {\n    1\n}\n\nfn renamed() -> i32 {\n    2\n}\n",
+    )
+    .expect("modify the same committed line again");
+    git(&repo, &["commit", "-am", "Rename extra"]);
+    let renamed_oid = git_stdout(&repo, &["rev-parse", "HEAD"]);
     fs::write(
         repo.join("src/lib.rs"),
         "fn value() -> i32 {\n    3\n}\n\nfn working() -> i32 {\n    4\n}\n",
@@ -2350,6 +2399,25 @@ async fn committed_comments_share_the_workspace_review() {
     }
     close_agent_and_wait(&mut client, &reviewer.instance_stream).await;
 
+    let renamed_diff =
+        read_committed_diff(&mut client, &project, &repo, &tip_oid, &renamed_oid).await;
+    let renamed_location = committed_line_location(&renamed_diff, &tip_oid, &renamed_oid);
+    assert_eq!(renamed_location.anchor, committed_location.anchor);
+    client
+        .review_action(
+            &review_id,
+            ReviewActionPayload::AddComment {
+                location: renamed_location.clone(),
+                body: "Review the rename.".to_owned(),
+            },
+        )
+        .await
+        .expect("add another range to the same draft");
+    assert!(matches!(
+        expect_review_delta(&mut client, "second range").await,
+        ReviewEventPayload::CommentUpsert { comment } if comment.location == renamed_location
+    ));
+
     let submit_gate = MockGateHandle::new();
     let _submit_reservation = fixture
         .reserve_next_mock_launch(
@@ -2384,11 +2452,24 @@ async fn committed_comments_share_the_workspace_review() {
                 let payload: QueuedMessagesPayload =
                     env.parse_payload().expect("queued messages payload");
                 bundled = payload.messages.into_iter().find_map(|entry| {
-                    (entry.origin
-                        == Some(MessageOrigin::Review {
-                            review_id: review_id.clone(),
-                        }))
-                    .then_some(entry.message)
+                    let origin = entry.origin.as_ref()?;
+                    if origin.review_id() != Some(&review_id) {
+                        return None;
+                    }
+                    let feedback = origin.review_feedback().expect("submitted review");
+                    for (location, needle) in [
+                        (&committed_location, "fn extra()"),
+                        (&renamed_location, "fn renamed()"),
+                    ] {
+                        let comment = feedback
+                            .comments
+                            .iter()
+                            .find(|comment| &comment.location == location)
+                            .expect("both committed ranges must be linked");
+                        assert!(comment.excerpt[0].text.contains(needle));
+                        assert_eq!(entry.message.matches(needle).count(), 1);
+                    }
+                    Some(entry.message)
                 });
             }
             _ => {}
@@ -2405,8 +2486,8 @@ async fn committed_comments_share_the_workspace_review() {
     assert!(bundle.contains("immutable"));
     assert_eq!(
         bundle.matches("fix-forward").count(),
-        1,
-        "only the committed comment is flagged fix-forward: {bundle}"
+        2,
+        "only the two committed comments are flagged fix-forward"
     );
 
     subscribe_review(&mut client, &review_id).await;
@@ -4371,24 +4452,45 @@ async fn queued_review_bundle_clears_after_successful_enqueue() {
     // Origin agent busy window scripted with a test gate (see the workspace
     // counts test): the submitted bundle must queue on a provably busy agent.
     let origin_gate = MockGateHandle::new();
+    let interrupt_gate = MockGateHandle::new();
     let _reservation = fixture
         .reserve_next_mock_launch(
             "Review Origin",
-            MockScript::one(MockTurn::gated_text(
-                "mock backend response to: start review origin",
-                &origin_gate,
-            )),
+            MockScript::one(
+                MockTurn::held_text("r".repeat(protocol::framing::MAX_LOGICAL_HEADER * 3 / 4))
+                    .starting_with_goal(protocol::NativeGoal {
+                        objective: "Finish review".to_owned(),
+                        status: protocol::GoalStatus::Active,
+                        token_budget: None,
+                        tokens_used: None,
+                        time_used_seconds: None,
+                    })
+                    .starting_with_tasks(protocol::TaskList {
+                        title: "Review tasks".to_owned(),
+                        tasks: vec![protocol::Task {
+                            id: 1,
+                            description: "t".repeat(protocol::framing::MAX_LOGICAL_HEADER / 4),
+                            status: protocol::TaskStatus::InProgress,
+                        }],
+                    })
+                    .with_gate_before_stream_end(&origin_gate),
+            )
+            .then(MockTurn::held_text("replacement delivered"))
+            .with_interrupt_gate(&interrupt_gate)
+            .with_user_bubbles(),
         )
         .await;
-    let mut client = fixture.client;
+    let mut client = fixture.connect().await;
     let root = tempfile::tempdir().expect("temp root");
     let repo = root.path().join("review-root");
     fs::create_dir_all(&repo).expect("create repo");
     seed_repo(&repo);
 
     let project = create_project(&mut client, &repo).await;
+    let initial = "p".repeat(protocol::framing::MAX_LOGICAL_HEADER * 3 / 4);
     let (agent, _session_id) =
-        spawn_project_agent_with_prompt(&mut client, &project, "start review origin", false).await;
+        spawn_project_agent_with_prompt(&mut client, &project, &initial, false).await;
+    origin_gate.wait_until_entered().await;
     let review = create_review(&mut client, &project, &agent).await;
     let _comment_id = add_comment(&mut client, &review, "Queued delivery comment.").await;
 
@@ -4398,7 +4500,7 @@ async fn queued_review_bundle_clears_after_successful_enqueue() {
         .expect("submit queued review");
 
     let mut saw_cleared = false;
-    let mut saw_queued_origin = false;
+    let mut queued_id = None;
     next_frame_matching_on(&mut client, "queued review bundle", |env| {
         match env.kind {
             FrameKind::ReviewEvent => match env.parse_payload().expect("review event") {
@@ -4414,17 +4516,455 @@ async fn queued_review_bundle_clears_after_successful_enqueue() {
             FrameKind::QueuedMessages if env.stream == agent.instance_stream => {
                 let payload: QueuedMessagesPayload =
                     env.parse_payload().expect("queued messages payload");
-                saw_queued_origin = payload.messages.iter().any(|entry| {
-                    entry.origin
-                        == Some(MessageOrigin::Review {
-                            review_id: review.id.clone(),
-                        })
-                });
+                for entry in payload.messages {
+                    if let Some(MessageOrigin::Review {
+                        review_id,
+                        feedback,
+                    }) = entry.origin
+                    {
+                        assert_eq!(review_id, review.id);
+                        let snapshot =
+                            feedback.expect("queued review keeps the submitted comments");
+                        assert_eq!(snapshot.comments.len(), 1);
+                        assert!(snapshot.comments[0].body == "Queued delivery comment.");
+                        queued_id = Some(entry.id);
+                    }
+                }
             }
             _ => {}
         }
-        saw_cleared && saw_queued_origin
+        saw_cleared && queued_id.is_some()
     })
+    .await;
+
+    let id = queued_id.expect("queued review");
+    client
+        .edit_queued_message(
+            &agent.instance_stream,
+            protocol::EditQueuedMessagePayload {
+                request_id: None,
+                id: id.clone(),
+                message: "Rewritten feedback".to_owned(),
+                images: Vec::new(),
+            },
+        )
+        .await
+        .expect("rewrite queued review");
+    next_frame_matching_on(&mut client, "edited review loses stale card", |env| {
+        if env.kind != FrameKind::QueuedMessages || env.stream != agent.instance_stream {
+            return false;
+        }
+        let payload: QueuedMessagesPayload = env.parse_payload().expect("queue");
+        payload.messages.iter().any(|entry| {
+            if entry.id != id || entry.message != "Rewritten feedback" {
+                return false;
+            }
+            assert!(matches!(&entry.origin, Some(MessageOrigin::Review { review_id, feedback: None }) if review_id == &review.id));
+            true
+        })
+    })
+    .await;
+
+    let caller = fixture.agent_control_caller(&agent.agent_id).await;
+    let (failed, _) = review_mcp_call(
+        &caller.url,
+        Some(&caller.authorization),
+        "tyde_move_to_project",
+        json!({"project_id": null}),
+    )
+    .await;
+    assert!(failed, "an edited review must still bind its project");
+
+    let too_big = protocol::EditQueuedMessagePayload {
+        request_id: Some("edited-origin".to_owned()),
+        id: id.clone(),
+        message: "e".repeat(protocol::framing::MAX_LOGICAL_HEADER / 2),
+        images: vec![],
+    };
+    client
+        .edit_queued_message(&agent.instance_stream, too_big.clone())
+        .await
+        .unwrap();
+    let rejected: CommandErrorPayload =
+        next_frame_matching_on(&mut client, "edited-origin limit", |env| {
+            assert_ne!(env.kind, FrameKind::QueuedMessages);
+            env.kind == FrameKind::CommandError
+        })
+        .await
+        .parse_payload()
+        .unwrap();
+    assert_eq!(rejected.request_id, too_big.request_id);
+    assert_eq!(rejected.request_kind, FrameKind::EditQueuedMessage);
+    drop(too_big);
+
+    // Either review fits on its own, but both snapshots plus their prompts
+    // cannot share a bootstrap with a full page of chat history.
+    let body = "x".repeat(protocol::framing::MAX_LOGICAL_HEADER / 8);
+    for first in [true, false] {
+        client
+            .review_action(
+                &review.id,
+                ReviewActionPayload::AddComment {
+                    location: new_line_location(&review),
+                    body: body.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            expect_review_delta(&mut client, "large comment").await,
+            ReviewEventPayload::CommentUpsert { .. }
+        ));
+        client
+            .review_action(&review.id, submit_to(&agent))
+            .await
+            .unwrap();
+        let result = expect_review_delta(&mut client, "queue admission").await;
+        if first {
+            assert!(matches!(result, ReviewEventPayload::Cleared { .. }));
+        } else {
+            assert!(matches!(result, ReviewEventPayload::Error { error }
+                if !error.fatal && error.message.contains("Message queue with review feedback")));
+        }
+    }
+    let retained = subscribe_review(&mut client, &review.id).await;
+    assert_eq!(retained.comments.len(), 1);
+    assert!(retained.comments[0].body == body);
+    async fn reconnect(
+        fixture: &Fixture,
+        agent: &NewAgentPayload,
+    ) -> (
+        protocol::AgentBootstrapPayload,
+        QueuedMessagesPayload,
+        protocol::SessionHistoryPayload,
+    ) {
+        let (mut observer, host) = fixture.connect_with_bootstrap().await;
+        let target = host
+            .agents
+            .iter()
+            .find(|a| a.agent_id == agent.agent_id)
+            .unwrap();
+        let bootstrap = next_frame_matching_on(&mut observer, "queue reconnect", |env| {
+            env.kind == FrameKind::AgentBootstrap && env.stream == target.instance_stream
+        })
+        .await
+        .parse_payload::<protocol::AgentBootstrapPayload>()
+        .unwrap();
+        assert!(bootstrap.events.iter().any(|event| matches!(event,
+            AgentBootstrapEvent::ChatEvent(ChatEvent::GoalChanged(Some(goal))) if goal.objective == "Finish review"
+        )));
+        let snapshot: QueuedMessagesPayload =
+            next_frame_matching_on(&mut observer, "ordered queue page", |env| {
+                env.kind == FrameKind::QueuedMessages && env.stream == target.instance_stream
+            })
+            .await
+            .parse_payload()
+            .unwrap();
+        let tasks =
+            next_frame_matching_on(&mut observer, "current tasks after queue replay", |env| {
+                env.stream == target.instance_stream
+                    && env.kind == FrameKind::ChatEvent
+                    && matches!(
+                        env.parse_payload::<ChatEvent>(),
+                        Ok(ChatEvent::TaskUpdate(_))
+                    )
+            })
+            .await;
+        assert!(
+            matches!(tasks.parse_payload::<ChatEvent>().unwrap(), ChatEvent::TaskUpdate(tasks)
+            if tasks.title == "Review tasks" && tasks.tasks.len() == 1
+                && tasks.tasks[0].description.len() == protocol::framing::MAX_LOGICAL_HEADER / 4
+                && matches!(tasks.tasks[0].status, protocol::TaskStatus::InProgress))
+        );
+        let before_seq = bootstrap
+            .events
+            .iter()
+            .find_map(|event| match event {
+                AgentBootstrapEvent::HasPriorHistory { before_seq, .. } => Some(*before_seq),
+                _ => None,
+            })
+            .expect("the newest message must fit on a separate page");
+        observer
+            .fetch_session_history(
+                &target.instance_stream,
+                protocol::FetchSessionHistoryPayload {
+                    agent_id: target.agent_id.clone(),
+                    request_id: protocol::HistoryPageRequestId("large-review".to_owned()),
+                    before_seq: Some(before_seq),
+                    limit: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let page: protocol::SessionHistoryPayload =
+            next_frame_matching_on(&mut observer, "deferred message", |env| {
+                assert_ne!(env.kind, FrameKind::CommandError);
+                env.stream == target.instance_stream && env.kind == FrameKind::SessionHistory
+            })
+            .await
+            .parse_payload()
+            .unwrap();
+        (bootstrap, snapshot, page)
+    }
+
+    let (bootstrap, snapshot, page) = reconnect(&fixture, &agent).await;
+    assert!(bootstrap.events.iter().any(|event| {
+        matches!(event, AgentBootstrapEvent::ChatEvent(ChatEvent::StreamDelta(delta))
+            if delta.text.len() == initial.len())
+    }));
+    let queue = &snapshot.messages;
+    assert_eq!(queue.len(), 2);
+    assert!(queue[0].message == "Rewritten feedback");
+    assert!(
+        queue[1]
+            .origin
+            .as_ref()
+            .and_then(MessageOrigin::review_feedback)
+            .is_some_and(|sent| sent.comments[0].body == body)
+    );
+    assert!(page.events.iter().any(|event| {
+        matches!(event, ChatEvent::MessageAdded(message) if message.content == initial)
+    }));
+    drop(page);
+
+    let used = serde_json::to_vec(&snapshot).unwrap().len();
+    let room = protocol::framing::MAX_LOGICAL_HEADER / 2 - 128 * 1024 - used;
+    let edit = |extra| protocol::EditQueuedMessagePayload {
+        request_id: Some(format!("edit-{extra}")),
+        id: id.clone(),
+        message: format!("{}{}", queue[0].message, "e".repeat(extra)),
+        images: Vec::new(),
+    };
+    let oversized = edit(room + 1);
+    client
+        .edit_queued_message(&agent.instance_stream, oversized.clone())
+        .await
+        .unwrap();
+    let refusal: CommandErrorPayload = next_frame_matching_on(&mut client, "edit refusal", |env| {
+        env.kind == FrameKind::CommandError
+    })
+    .await
+    .parse_payload()
+    .unwrap();
+    assert_eq!(refusal.request_kind, FrameKind::EditQueuedMessage);
+    assert_eq!(refusal.request_id, oversized.request_id);
+    assert!(
+        refusal
+            .message
+            .contains("Message queue with review feedback")
+    );
+    let smaller = edit(room - 32);
+    client
+        .edit_queued_message(&agent.instance_stream, smaller.clone())
+        .await
+        .unwrap();
+    next_frame_matching_on(&mut client, "smaller edit accepted", |env| {
+        assert_ne!(env.kind, FrameKind::CommandError);
+        env.kind == FrameKind::QueuedMessages
+            && env.stream == agent.instance_stream
+            && env
+                .parse_payload::<QueuedMessagesPayload>()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|entry| entry.id == id && entry.message == smaller.message)
+    })
+    .await;
+    client
+        .review_action(
+            &review.id,
+            ReviewActionPayload::StartAiReview {
+                mode: Some(protocol::ReviewMode::Inline),
+                author_agent_id: Some(agent.agent_id.clone()),
+                expected_plan: None,
+                backend_kind: None,
+                cost_hint: None,
+                instructions: None,
+                scope: ReviewAiScope::WorkingTree,
+            },
+        )
+        .await
+        .unwrap();
+    let error = expect_review_error(
+        &mut client,
+        "inline admission",
+        ReviewErrorCode::ReviewerBackendUnsupported,
+    )
+    .await;
+    assert!(matches!(
+        error.context,
+        protocol::ReviewErrorContext::StartAiReview
+    ));
+    assert!(error.message.contains("Message queue with review feedback"));
+
+    let ordinary = protocol::HumanInputPayload {
+        request_status: true,
+        id: protocol::HumanInputId("queue-beside-review".to_owned()),
+        action: protocol::HumanInputAction::Send,
+        input: protocol::SendMessagePayload {
+            message: "Another request".to_owned(),
+            origin: None,
+            images: None,
+            tool_response: None,
+        },
+    };
+    client
+        .human_input(&agent.instance_stream, ordinary.clone())
+        .await
+        .unwrap();
+    let refused: protocol::HumanInputStatusPayload =
+        next_frame_matching_on(&mut client, "correlated ordinary queue refusal", |env| {
+            env.kind == FrameKind::HumanInputStatus
+        })
+        .await
+        .parse_payload()
+        .unwrap();
+    assert_eq!(refused.id, ordinary.id);
+    assert!(
+        matches!(refused.status, protocol::HumanInputStatus::Refused { reason }
+        if reason.contains("Message queue with review feedback"))
+    );
+
+    origin_gate.release_one();
+    next_frame_matching_on(&mut client, "full reply completed", |env| {
+        env.stream == agent.instance_stream
+            && env.kind == FrameKind::ChatEvent
+            && matches!(env.parse_payload::<ChatEvent>().unwrap(), ChatEvent::StreamEnd(end)
+                if end.message.content.len() == initial.len())
+    })
+    .await;
+    let (_, completed_queue, page) = reconnect(&fixture, &agent).await;
+    assert!(completed_queue.messages[1] == queue[1]);
+    assert!(page.has_more_before);
+    assert!(page.events.iter().any(|event| {
+        matches!(event, ChatEvent::StreamEnd(end) if end.message.content == "r".repeat(initial.len()))
+    }));
+
+    // The completed reply is not part of this queue. Make just enough room
+    // to retry the refused send, keeping less space than the replacement.
+    let shrunk = edit(room - 1024);
+    client
+        .edit_queued_message(&agent.instance_stream, shrunk.clone())
+        .await
+        .unwrap();
+    next_frame_matching_on(&mut client, "shrink beside large reply", |env| {
+        assert_ne!(env.kind, FrameKind::CommandError);
+        env.stream == agent.instance_stream
+            && env.kind == FrameKind::QueuedMessages
+            && env
+                .parse_payload::<QueuedMessagesPayload>()
+                .unwrap()
+                .messages[0]
+                .message
+                == shrunk.message
+    })
+    .await;
+    client
+        .human_input(&agent.instance_stream, ordinary.clone())
+        .await
+        .unwrap();
+    let mut retried = false;
+    let mut intact = false;
+    next_frame_matching_on(
+        &mut client,
+        "ordinary retry alongside the retained review",
+        |env| {
+            if env.kind == FrameKind::HumanInputStatus {
+                let status: protocol::HumanInputStatusPayload = env.parse_payload().unwrap();
+                assert_eq!(status.id, ordinary.id);
+                assert!(matches!(
+                    status.status,
+                    protocol::HumanInputStatus::Accepted { .. }
+                ));
+                retried = true;
+            } else if env.kind == FrameKind::QueuedMessages && env.stream == agent.instance_stream {
+                let snapshot: QueuedMessagesPayload = env.parse_payload().unwrap();
+                intact = snapshot.messages.len() == 3
+                    && snapshot.messages[0].message == shrunk.message
+                    && snapshot.messages[1] == queue[1]
+                    && snapshot.messages[2].message == ordinary.input.message;
+            }
+            retried && intact
+        },
+    )
+    .await;
+
+    // A held interrupt replacement does not occupy the editable queue.
+    let replacement = "replace the active turn without consuming queue space".repeat(24);
+    client
+        .human_input(
+            &agent.instance_stream,
+            protocol::HumanInputPayload {
+                request_status: false,
+                id: protocol::HumanInputId("replace-beside-review".to_owned()),
+                action: protocol::HumanInputAction::InterruptAndSend,
+                input: protocol::SendMessagePayload {
+                    message: replacement.to_owned(),
+                    origin: Some(MessageOrigin::User),
+                    images: None,
+                    tool_response: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    interrupt_gate.wait_until_entered().await;
+    interrupt_gate.release_one();
+    let mut delivered = 0;
+    let mut accepted = false;
+    let mut responded = false;
+    next_frame_matching_on(&mut client, "replacement beside queued review", |env| {
+        match env.kind {
+            FrameKind::HumanInputStatus => {
+                let status: protocol::HumanInputStatusPayload = env.parse_payload().unwrap();
+                assert!(matches!(
+                    status.status,
+                    protocol::HumanInputStatus::Accepted { .. }
+                ));
+                accepted = true;
+            }
+            FrameKind::ChatEvent if env.stream == agent.instance_stream => {
+                match env.parse_payload::<ChatEvent>().unwrap() {
+                    ChatEvent::MessageAdded(message) if message.content == replacement => {
+                        delivered += 1
+                    }
+                    ChatEvent::StreamEnd(end) if end.message.content == "replacement delivered" => {
+                        responded = true
+                    }
+                    _ => {}
+                }
+            }
+            FrameKind::QueuedMessages if env.stream == agent.instance_stream => {
+                let snapshot: QueuedMessagesPayload = env.parse_payload().unwrap();
+                assert_eq!(snapshot.messages.len(), 3);
+                assert!(snapshot.messages[1].id == queue[1].id);
+            }
+            _ => {}
+        }
+        accepted && delivered > 0 && responded
+    })
+    .await;
+    assert_eq!(delivered, 1);
+    client
+        .cancel_queued_message(
+            &agent.instance_stream,
+            protocol::CancelQueuedMessagePayload { id },
+        )
+        .await
+        .unwrap();
+    next_frame_matching_on(
+        &mut client,
+        "review and retry survive cancellation",
+        |env| {
+            if env.kind != FrameKind::QueuedMessages || env.stream != agent.instance_stream {
+                return false;
+            }
+            let snapshot: QueuedMessagesPayload = env.parse_payload().unwrap();
+            snapshot.messages.len() == 2
+                && snapshot.messages[0] == queue[1]
+                && snapshot.messages[1].message == ordinary.input.message
+        },
+    )
     .await;
 }
 
@@ -4974,12 +5514,25 @@ async fn mixed_source_comments_keep_identity_and_file_revision() {
             .messages
             .iter()
             .find(|entry| {
-                entry.origin
-                    == Some(MessageOrigin::Review {
-                        review_id: review_id.clone(),
-                    })
+                entry.origin.as_ref().and_then(MessageOrigin::review_id) == Some(&review_id)
             })
-            .map(|entry| entry.message.clone());
+            .map(|entry| {
+                let feedback = entry
+                    .origin
+                    .as_ref()
+                    .and_then(MessageOrigin::review_feedback)
+                    .expect("queued review snapshot");
+                assert_eq!(feedback.comments.len(), accepted.len());
+                for (sent, draft) in feedback.comments.iter().zip(&accepted) {
+                    assert!(sent.location == draft.location && sent.body == draft.body);
+                    assert!(!sent.excerpt.is_empty());
+                }
+                let lines = &feedback.comments[2].excerpt;
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[1].new_line_number, Some(2));
+                assert!(lines[1].text.contains("second 雪 note"));
+                entry.message.clone()
+            });
         queued_message.is_some()
     })
     .await;
@@ -6875,8 +7428,21 @@ async fn review_feedback_rejects_children_and_reaches_top_level_author() {
                         env.stream, author.instance_stream,
                         "review feedback reached an agent other than the selected author"
                     );
-                    if let Some(MessageOrigin::Review { review_id }) = &message.origin {
+                    if let Some(MessageOrigin::Review {
+                        review_id,
+                        feedback,
+                    }) = &message.origin
+                    {
                         assert_eq!(review_id, &review.id);
+                        let card = feedback.as_ref().expect("submitted review snapshot");
+                        assert_eq!(card.backend_kind, author.backend_kind);
+                        assert_eq!(card.project_id, project.id);
+                        assert_eq!(card.comments.len(), 2);
+                        for (sent, draft) in card.comments.iter().zip(&retained.comments) {
+                            assert!(sent.body == draft.body && sent.location == draft.location);
+                            assert_eq!(sent.excerpt.len(), 1);
+                            assert_eq!(sent.excerpt[0].kind, ProjectGitDiffLineKind::Added);
+                        }
                         assert!(
                             matches!(message.sender, MessageSender::System),
                             "review feedback renders as a system input"
@@ -6895,6 +7461,157 @@ async fn review_feedback_rejects_children_and_reaches_top_level_author() {
     assert!(delivered.contains("The user completed a review with 2 comments."));
     assert_eq!(delivered.matches("First review comment.").count(), 1);
     assert_eq!(delivered.matches("Second review comment.").count(), 1);
+
+    client
+        .fetch_session_history(
+            &author.instance_stream,
+            protocol::FetchSessionHistoryPayload {
+                agent_id: author.agent_id.clone(),
+                request_id: protocol::HistoryPageRequestId("sent-review".to_owned()),
+                before_seq: None,
+                limit: 10,
+            },
+        )
+        .await
+        .expect("fetch history after draft clears");
+    let history: protocol::SessionHistoryPayload =
+        next_frame_matching_on(&mut client, "review history", |env| {
+            env.stream == author.instance_stream && env.kind == FrameKind::SessionHistory
+        })
+        .await
+        .parse_payload()
+        .expect("history");
+    assert!(history.events.iter().any(|event| {
+        matches!(event, ChatEvent::MessageAdded(message)
+            if message.origin.as_ref().and_then(MessageOrigin::review_feedback)
+                .is_some_and(|card| card.comments.len() == 2 && card.comments[1].body == "Second review comment."))
+    }), "replay must not consult the cleared draft");
+
+    let pending_move = MockGateHandle::new();
+    let _moving = fixture
+        .reserve_next_mock_launch(
+            "Review Origin",
+            MockScript::one(MockTurn::gated_text("moving", &pending_move)),
+        )
+        .await;
+    let (moving, _) = spawn_project_agent(&mut client, &project).await;
+    pending_move.wait_until_entered().await;
+    let caller = fixture.agent_control_caller(&moving.agent_id).await;
+    let (failed, _) = review_mcp_call(
+        &caller.url,
+        Some(&caller.authorization),
+        "tyde_move_to_project",
+        json!({"project_id": null}),
+    )
+    .await;
+    assert!(!failed);
+    client
+        .review_action(
+            &review.id,
+            ReviewActionPayload::StartAiReview {
+                mode: Some(protocol::ReviewMode::Inline),
+                author_agent_id: Some(moving.agent_id.clone()),
+                expected_plan: None,
+                backend_kind: None,
+                cost_hint: None,
+                instructions: None,
+                scope: ReviewAiScope::WorkingTree,
+            },
+        )
+        .await
+        .unwrap();
+    let rejected = expect_review_error(
+        &mut client,
+        "inline review while leaving",
+        ReviewErrorCode::ReviewerBackendUnsupported,
+    )
+    .await;
+    assert!(matches!(
+        rejected.context,
+        protocol::ReviewErrorContext::StartAiReview
+    ));
+    assert!(rejected.message.contains("leaving"));
+    let comment = add_comment(&mut client, &review, "Keep this in the original project.").await;
+    client
+        .review_action(&review.id, submit_to(&moving))
+        .await
+        .unwrap();
+    let error = expect_review_error(
+        &mut client,
+        "target about to leave",
+        ReviewErrorCode::InvalidSubmitTarget,
+    )
+    .await;
+    assert!(error.message.contains("leaving"));
+    let retained = subscribe_review(&mut client, &review.id).await;
+    assert_eq!(retained.comments.len(), 1);
+    assert_eq!(retained.comments[0].id, comment);
+
+    let _fresh = fixture
+        .reserve_next_mock_launch(
+            "Fresh Review",
+            MockScript::one(MockTurn::text("received")).with_user_bubbles(),
+        )
+        .await;
+    client
+        .review_action(
+            &review.id,
+            ReviewActionPayload::Submit {
+                target: ReviewSubmitTarget::NewAgent {
+                    backend_kind: BackendKind::Claude,
+                    cost_hint: None,
+                    custom_agent_id: None,
+                    name: Some("Fresh Review".to_owned()),
+                    instructions: Some("  Check the caller first.  ".to_owned()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let fresh = expect_new_agent(&mut client, "new feedback target").await;
+    assert_eq!(fresh.name, "Fresh Review");
+    assert_eq!(fresh.project_id.as_ref(), Some(&project.id));
+    next_frame_matching_on(&mut client, "first message in the new chat", |env| {
+        if env.stream != fresh.instance_stream {
+            return false;
+        }
+        let first = match env.kind {
+            FrameKind::ChatEvent => match env.parse_payload().unwrap() {
+                ChatEvent::MessageAdded(message) => Some(message),
+                _ => None,
+            },
+            FrameKind::AgentBootstrap => env
+                .parse_payload::<protocol::AgentBootstrapPayload>()
+                .unwrap()
+                .events
+                .into_iter()
+                .find_map(|event| match event {
+                    AgentBootstrapEvent::ChatEvent(ChatEvent::MessageAdded(message)) => {
+                        Some(message)
+                    }
+                    _ => None,
+                }),
+            _ => None,
+        };
+        let Some(message) = first else { return false };
+        let card = message
+            .origin
+            .as_ref()
+            .and_then(MessageOrigin::review_feedback)
+            .expect("first message includes the submitted feedback");
+        assert_eq!(card.backend_kind, fresh.backend_kind);
+        assert_eq!(card.project_id, project.id);
+        assert!(card.instructions.as_deref() == Some("Check the caller first."));
+        assert_eq!(
+            message.content.matches("Check the caller first.").count(),
+            1
+        );
+        assert!(message.content.contains("\nCheck the caller first.\n"));
+        assert_eq!(card.comments.len(), 1);
+        assert!(card.comments[0].body == retained.comments[0].body);
+        true
+    })
+    .await;
 }
 
 #[tokio::test]

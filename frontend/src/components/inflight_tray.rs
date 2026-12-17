@@ -61,6 +61,7 @@ struct QueuedEditKey {
 
 #[derive(Clone, PartialEq)]
 struct QueuedEditSubmission {
+    request_id: String,
     message: String,
     images: Vec<ImageData>,
     baseline_message: String,
@@ -522,6 +523,22 @@ pub fn InflightTray(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoView 
                     });
                     return;
                 };
+                if let Some(error) = state_for_edit_confirmation.command_errors_by_request.with(|errors| {
+                    errors.get(&submitted.request_id).cloned()
+                }) {
+                    state_for_edit_confirmation.command_errors_by_request.update(|errors| {
+                        errors.remove(&submitted.request_id);
+                    });
+                    queued_edit.update(|current| {
+                        if let Some(current) = current {
+                            current.saving = false;
+                            current.admitted = false;
+                            current.submitted = None;
+                            current.error = Some(error);
+                        }
+                    });
+                    return;
+                }
                 if entry.message == submitted.message && entry.images == submitted.images {
                     if draft.message == submitted.message && draft.images == submitted.images {
                         close_queued_edit(queued_edit, queued_edit_focus_return);
@@ -1735,11 +1752,13 @@ fn save_queued_edit(
         return;
     };
 
+    let request_id = crate::state::next_client_request_id("queue-edit");
     queued_edit.update(|current| {
         if let Some(current) = current {
             current.saving = true;
             current.admitted = false;
             current.submitted = Some(QueuedEditSubmission {
+                request_id: request_id.clone(),
                 message: draft.message.clone(),
                 images: draft.images.clone(),
                 baseline_message: current_entry.message.clone(),
@@ -1750,6 +1769,7 @@ fn save_queued_edit(
     });
     let draft_owner = draft.owner.clone();
     let payload = EditQueuedMessagePayload {
+        request_id: Some(request_id.clone()),
         id: draft.id.clone(),
         message: draft.message,
         images: draft.images,
@@ -1767,6 +1787,10 @@ fn save_queued_edit(
                 if let Some(current) = current
                     && current.owner == draft_owner
                     && current.id == payload.id
+                    && current
+                        .submitted
+                        .as_ref()
+                        .is_some_and(|save| save.request_id == request_id)
                 {
                     current.admitted = true;
                 }
@@ -1775,6 +1799,10 @@ fn save_queued_edit(
                 if let Some(current) = current
                     && current.owner == draft_owner
                     && current.id == payload.id
+                    && current
+                        .submitted
+                        .as_ref()
+                        .is_some_and(|save| save.request_id == request_id)
                 {
                     current.saving = false;
                     current.admitted = false;
@@ -1816,19 +1844,30 @@ fn QueuedMessageRow(
         let Some(active) = agent_ref.get() else {
             return String::new();
         };
-        let queue = state_preview.agent_message_queue.get();
+        let queue = state_preview.agent_message_queue.read();
         let Some(entries) = queue.get(&active.agent_id) else {
             return String::new();
         };
         let Some(entry) = entries.iter().find(|entry| entry.id == id_for_lookup) else {
             return String::new();
         };
-        let chars: Vec<char> = entry.message.chars().collect();
-        if chars.len() > 80 {
-            chars[..80].iter().collect::<String>() + "…"
-        } else {
-            entry.message.clone()
+        if let Some(feedback) = entry
+            .origin
+            .as_ref()
+            .and_then(MessageOrigin::review_feedback)
+        {
+            let count = feedback.comments.len();
+            return format!(
+                "Review · {count} {}",
+                if count == 1 { "comment" } else { "comments" }
+            );
         }
+        let mut chars = entry.message.chars();
+        let mut preview = chars.by_ref().take(80).collect::<String>();
+        if chars.next().is_some() {
+            preview.push('…');
+        }
+        preview
     };
 
     let editable = Signal::derive({
@@ -2429,7 +2468,16 @@ mod wasm_tests {
             (function() {
                 window.__TAURI__ = window.__TAURI__ || {};
                 window.__TAURI__.core = window.__TAURI__.core || {};
-                window.__TAURI__.core.invoke = function() { return Promise.resolve(); };
+                window.__queuedEditRequest = null;
+                window.__TAURI__.core.invoke = function(cmd, args) {
+                    if (cmd === "send_host_line") {
+                        const frame = JSON.parse(args.line);
+                        if (frame.kind === "edit_queued_message") {
+                            window.__queuedEditRequest = frame.payload.request_id;
+                        }
+                    }
+                    return Promise.resolve();
+                };
             })();
             "#,
         )
@@ -2690,6 +2738,21 @@ mod wasm_tests {
                             message: "review follow-up".to_owned(),
                             images: Vec::new(),
                             origin: Some(MessageOrigin::Review {
+                                feedback: Some(Box::new(protocol::ReviewFeedback {
+                                    project_id: protocol::ProjectId("garden".to_owned()),
+                                    backend_kind: BackendKind::Codex,
+                                    instructions: None,
+                                    comments: vec![protocol::ReviewFeedbackComment {
+                                        location: protocol::ReviewLocation {
+                                            root: protocol::ProjectRootPath("/garden".to_owned()),
+                                            relative_path: "main.css".to_owned(),
+                                            target: protocol::ReviewTarget::UnstagedDiff,
+                                            anchor: protocol::ReviewAnchor::File,
+                                        },
+                                        body: "Reuse the style.".to_owned(),
+                                        excerpt: Vec::new(),
+                                    }],
+                                })),
                                 review_id: ReviewId("review-1".to_owned()),
                             }),
                         },
@@ -2723,6 +2786,8 @@ mod wasm_tests {
             is_perceivably_visible(&review_edit),
             "Review-origin entries remain user-editable"
         );
+        let preview = container.text_content().unwrap();
+        assert!(preview.contains("Review · 1 comment") && !preview.contains("review follow-up"));
         user_edit.focus().unwrap();
         assert!(
             web_sys::window()
@@ -3041,14 +3106,45 @@ mod wasm_tests {
             .unwrap()
             .dyn_into()
             .unwrap();
+        let save = || {
+            container
+                .query_selector(".queued-message-save")
+                .unwrap()
+                .unwrap()
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+        };
+        set_editor_value(&editor, "too large");
+        save().click();
+        next_tick().await;
+        let request_id = js_sys::eval("window.__queuedEditRequest")
+            .unwrap()
+            .as_string()
+            .unwrap();
+        let refusal = Envelope::from_payload(
+            StreamPath("/host/queue-edit".to_owned()),
+            FrameKind::CommandError,
+            0,
+            &protocol::CommandErrorPayload {
+                workbench_reason: None,
+                context: None,
+                request_id: Some(request_id),
+                stream: parent_agent().instance_stream,
+                request_kind: FrameKind::EditQueuedMessage,
+                operation: "edit_queued_message".to_owned(),
+                code: protocol::CommandErrorCode::Conflict,
+                message: "Queue size exceeded".to_owned(),
+                fatal: false,
+            },
+        )
+        .unwrap();
+        crate::dispatch::dispatch_envelope(&state, "host-1", refusal);
+        next_tick().await;
+        assert!(text(&container).contains("Queue size exceeded"));
+        assert_eq!(editor.value(), "too large");
+        assert!(!save().has_attribute("disabled"));
         set_editor_value(&editor, "submitted version");
-        container
-            .query_selector(".queued-message-save")
-            .unwrap()
-            .unwrap()
-            .dyn_into::<HtmlElement>()
-            .unwrap()
-            .click();
+        save().click();
         set_editor_value(&editor, "newer typing survives");
         next_tick().await;
 

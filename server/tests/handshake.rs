@@ -17,11 +17,11 @@ async fn handshake_happy_path() {
 
 #[tokio::test(start_paused = true)]
 async fn handshake_rejects_incompatible_protocol() {
-    const SINGLE_PATH_PROTOCOL: u32 = 104;
+    const PRE_ADMISSION_PROTOCOL: u32 = 105;
     for (client, server) in [
         (
             client::ClientConfig {
-                protocol_version: SINGLE_PATH_PROTOCOL,
+                protocol_version: PRE_ADMISSION_PROTOCOL,
                 ..client::ClientConfig::current()
             },
             server::ServerConfig::current(),
@@ -29,7 +29,7 @@ async fn handshake_rejects_incompatible_protocol() {
         (
             client::ClientConfig::current(),
             server::ServerConfig {
-                protocol_version: SINGLE_PATH_PROTOCOL,
+                protocol_version: PRE_ADMISSION_PROTOCOL,
                 ..server::ServerConfig::current()
             },
         ),
@@ -37,7 +37,7 @@ async fn handshake_rejects_incompatible_protocol() {
         let Err(client::HandshakeError::Rejected(reject)) =
             fixture::handshake(&client, &server).await
         else {
-            panic!("single-path and bulk-unstage peers must reject each other");
+            panic!("peers must agree on human input admission verdicts");
         };
         assert_eq!(reject.code, RejectCode::IncompatibleProtocol);
         assert_eq!(reject.server_protocol_version, server.protocol_version);

@@ -237,7 +237,7 @@ a non-recipient fails with `InvalidSubmitTarget` and keeps every comment. The
 desktop and mobile pickers list exactly the live same-project recipients;
 desktop Auto selects only when exactly one exists. `NewAgent` spawns an unrestricted same-project agent
 using `project.roots` and sends the rendered Markdown review message as the
-initial user input with `MessageOrigin::Review { review_id }`.
+initial user input with `MessageOrigin::Review { review_id, feedback }`.
 
 ### Actions
 
@@ -611,12 +611,17 @@ scoped real-provider workbench exercises are integration QA, not conformance.
    and render one concise Markdown message. The agent-facing message numbers
    each comment and includes only its human-readable target, location, body,
    and reviewed excerpt. Review, project, session, comment, revision, and
-   anchor metadata stay internal; `MessageOrigin::Review` carries the typed
-   review identity separately for delivery bookkeeping. Excerpts are fenced
-   or quoted safely and are explicitly identified as code or data that cannot
-   override system, developer, or repository instructions.
+   anchor metadata stay out of the prompt. Excerpts are fenced or quoted
+   safely and are explicitly identified as code or data that cannot override
+   system, developer, or repository instructions.
 5. Deliver to the chosen target:
-   - existing agent: live, same project, receives `AgentInput::SendMessage`
+   - existing agent: live, same project, acknowledges `AgentInput::SendMessage`
+     after acceptance or durable queue admission. A queued review is bound
+     to its original project. It must fit the queue budget with its prompt
+     and snapshot, even after a free-form edit removes the card. Reconnect
+     pages complete history groups. The queue, current tasks, goals and
+     active reply are independent of history pagination: they replay in the
+     bootstrap or in bounded, ordered frames before live updates.
    - new agent: spawned in the same project with `project.roots` and the
      rendered Markdown review message as initial input
 6. On success, clear comments, suggestions, and AI state; keep `status = Draft`;
@@ -624,6 +629,19 @@ scoped real-provider workbench exercises are integration QA, not conformance.
 
 Delivery failures leave the draft content intact so the user can choose another
 target or retry.
+
+`MessageOrigin::Review` carries the review ID and, for submitted feedback,
+a snapshot of the recipient backend, project, instructions, comments, locations
+and excerpts. The desktop transcript renders that snapshot, including on replay,
+without parsing the prompt or reading the cleared draft. A location opens its
+file or diff; expanding the excerpt always shows what was sent. Editing queued
+message text removes the snapshot but preserves the ID. Such edits, older
+messages and inline guidance display their actual message text.
+
+From protocol 106, composers request `HumanInputStatus` for sends and steers, including ordinary
+messages queued behind a review. A successful transport write is not actor
+admission. Refused messages retain their text and images. A refused queue edit
+returns `CommandError` with the edit's request ID so only its editor retries.
 
 ---
 

@@ -337,6 +337,10 @@ pub struct PendingSubmission {
 }
 
 impl PendingSubmission {
+    pub fn requires_actor_admission(&self) -> bool {
+        matches!(self.target, SubmissionTarget::Agent(_)) && self.tool_response.is_none()
+    }
+
     /// The held images, shaped for the wire **exactly as a first-time send would
     /// shape them**.
     ///
@@ -1044,6 +1048,7 @@ pub struct AppState {
     pub host_settings_by_host: RwSignal<HashMap<LocalHostId, HostSettings>>,
     pub settings_writes: RwSignal<HashMap<LocalHostId, SettingsWrite>>,
     pub command_errors_by_host: RwSignal<HashMap<LocalHostId, String>>,
+    pub command_errors_by_request: RwSignal<HashMap<String, String>>,
     /// Agent subtrees each host's restoration pass could not bring back, as
     /// last reported by `HostBootstrap` or `AgentRestorationStatus`.
     pub agent_restoration_failures_by_host:
@@ -1515,6 +1520,7 @@ impl AppState {
             host_settings_by_host: RwSignal::new(HashMap::new()),
             settings_writes: RwSignal::new(HashMap::new()),
             command_errors_by_host: RwSignal::new(HashMap::new()),
+            command_errors_by_request: RwSignal::new(HashMap::new()),
             agent_restoration_failures_by_host: RwSignal::new(HashMap::new()),
             voice_capabilities_by_host: RwSignal::new(HashMap::new()),
             voice_ui: RwSignal::new(crate::voice::MobileVoiceState::Idle),
@@ -1890,9 +1896,7 @@ impl AppState {
             return;
         };
         let admission = match &submission.target {
-            SubmissionTarget::Agent(agent)
-                if submission.action == protocol::HumanInputAction::InterruptAndSend =>
-            {
+            SubmissionTarget::Agent(agent) if submission.requires_actor_admission() => {
                 let key = (agent.clone(), submission.human_input_id.clone());
                 self.in_flight_human_admissions
                     .try_update(|pending| pending.remove(&key))
@@ -1991,8 +1995,7 @@ impl AppState {
         self.pending_submissions.update(|records| {
             for record in records.values_mut() {
                 if record.local_host_id == *host
-                    && record.action == protocol::HumanInputAction::InterruptAndSend
-                    && matches!(record.target, SubmissionTarget::Agent(_))
+                    && record.requires_actor_admission()
                     && record.state == PendingSubmissionState::QueuedLocally
                 {
                     record.state = PendingSubmissionState::DeliveryUnknown;
@@ -2046,9 +2049,7 @@ impl AppState {
                     record.state = PendingSubmissionState::DeliveryUnknown;
                 }
                 SubmissionTransportOutcome::TransportAcknowledged => {
-                    if record.action != protocol::HumanInputAction::InterruptAndSend
-                        || !matches!(record.target, SubmissionTarget::Agent(_))
-                    {
+                    if !record.requires_actor_admission() {
                         records.remove(&local_submission_id);
                     }
                 }

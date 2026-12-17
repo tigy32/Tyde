@@ -261,13 +261,24 @@ pub fn ChatMessageView(
                 false,
                 false,
             ),
-            MessageSender::System => (
-                "chat-card chat-card-system".to_owned(),
-                "System".to_owned(),
-                false,
-                false,
-                false,
-            ),
+            MessageSender::System => {
+                let (class, sender) = match e
+                    .message
+                    .origin
+                    .as_ref()
+                    .and_then(protocol::MessageOrigin::review_feedback)
+                {
+                    Some(feedback) => (
+                        "chat-card chat-card-review",
+                        format!(
+                            "Review sent to {}",
+                            crate::components::agents_panel::backend_label(feedback.backend_kind)
+                        ),
+                    ),
+                    None => ("chat-card chat-card-system", "System".to_owned()),
+                };
+                (class.to_owned(), sender, false, false, false)
+            }
             MessageSender::Warning => (
                 "chat-card chat-card-warning".to_owned(),
                 "Warning".to_owned(),
@@ -297,6 +308,18 @@ pub fn ChatMessageView(
     let copy_state = RwSignal::new("copy");
     let copy_error = RwSignal::new(None::<String>);
     let entry_slot = StoredValue::new_local(entry);
+    let is_review = move || {
+        entry_slot.with_value(|entry| {
+            entry.with(|e| {
+                matches!(e.message.sender, MessageSender::System)
+                    && e.message
+                        .origin
+                        .as_ref()
+                        .and_then(protocol::MessageOrigin::review_feedback)
+                        .is_some()
+            })
+        })
+    };
     let is_user = move || card_meta.with(|(_, _, is_user, _, _)| *is_user);
     let has_content = move || {
         entry_slot.with_value(|entry| entry.with(|entry| !entry.message.content.is_empty()))
@@ -390,6 +413,12 @@ pub fn ChatMessageView(
         >
             <Show when=move || card_meta.with(|(_, _, _, is_assistant, _)| !*is_assistant)>
                 <div class="chat-card-header">
+                    <Show when=is_review>
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M5 18H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H10l-5 4zM8 10l3 3 5-5"/>
+                        </svg>
+                    </Show>
                     <span class="chat-card-sender">{move || card_meta.with(|(_, s, _, _, _)| s.clone())}</span>
                     {move || model_memo.get().map(|m| view! {
                         <span class="chat-card-model">{m}</span>
@@ -466,9 +495,18 @@ pub fn ChatMessageView(
                 let entry = entry_slot.with_value(|entry_for_tools| entry_for_tools.get());
                 // Third member is `is_user`; the first is the card's CSS class.
                 let is_user = card_meta.with(|(_, _, is_user, _, _)| *is_user);
-                let images = entry.message.images.clone();
+                let images = entry.message.images;
+                let mut rendered: Vec<AnyView> = Vec::new();
+                let content = if matches!(entry.message.sender, MessageSender::System)
+                    && let Some(protocol::MessageOrigin::Review { feedback: Some(feedback), .. }) = entry.message.origin
+                {
+                    rendered.push(crate::components::review_view::sent_review(*feedback, agent_ref).into_any());
+                    ""
+                } else {
+                    &entry.message.content
+                };
                 let segments = interleave_message(
-                    &entry.message.content,
+                    content,
                     &entry.message.tool_calls,
                     entry.tool_requests,
                     images.as_ref().is_some_and(|imgs| !imgs.is_empty()),
@@ -480,7 +518,6 @@ pub fn ChatMessageView(
                 // close on a placed tool, which is the boundary `tool.start`
                 // reported. The trailing legacy tools and the images belong to
                 // no response and stay outside.
-                let mut rendered: Vec<AnyView> = Vec::new();
                 let mut phase: Vec<AnyView> = Vec::new();
                 let mut phase_index = 1usize;
                 let mut body_ref_taken = false;
@@ -1593,6 +1630,153 @@ mod wasm_tests {
             !short_root.is_connected() && !long_root.is_connected(),
             "message fixtures must remove their topmost roots before the next DOM flow"
         );
+    }
+
+    #[wasm_bindgen_test]
+    async fn sent_review_shows_comments_before_independently_expandable_excerpts() {
+        use protocol::{
+            MessageOrigin, ProjectGitDiffLine, ProjectGitDiffLineKind, ReviewAnchor,
+            ReviewDiffSide, ReviewFeedback, ReviewFeedbackComment, ReviewLocation, ReviewTarget,
+        };
+
+        ensure_styles_loaded();
+        let _fixture = ClipboardFixture::install();
+        let comment = |path: &str, body: &str, start_line: u32, text: &str| ReviewFeedbackComment {
+            body: body.to_owned(),
+            location: ReviewLocation {
+                root: protocol::ProjectRootPath("/project".to_owned()),
+                relative_path: path.to_owned(),
+                target: ReviewTarget::StagedDiff,
+                anchor: ReviewAnchor::LineRange {
+                    side: ReviewDiffSide::New,
+                    start_line,
+                    end_line: start_line + 1,
+                },
+            },
+            excerpt: [text, "    finish();"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| ProjectGitDiffLine {
+                    kind: ProjectGitDiffLineKind::Added,
+                    old_line_number: None,
+                    new_line_number: Some(start_line + i as u32),
+                    text: text.to_owned(),
+                })
+                .collect(),
+        };
+        let mut entry = user_msg("Agent-only instructions");
+        let mut unstaged = comment("main.css", "Also fix the working copy.", 77, "worktree");
+        unstaged.location.target = ReviewTarget::UnstagedDiff;
+        let mut other_root = comment("main.css", "Another root.", 77, "other");
+        other_root.location.root = protocol::ProjectRootPath("/other/project".to_owned());
+        let committed = |base: &str, tip: &str, text: &str| {
+            let mut item = comment("style.css", "Check spacing.", 77, text);
+            item.location.target = ReviewTarget::CommittedDiff {
+                base_oid: base.repeat(40),
+                tip_oid: tip.repeat(40),
+            };
+            item
+        };
+        entry.message.sender = MessageSender::System;
+        entry.message.origin = Some(MessageOrigin::Review {
+            review_id: protocol::ReviewId("review".to_owned()),
+            feedback: Some(Box::new(ReviewFeedback {
+                project_id: protocol::ProjectId("garden".to_owned()),
+                backend_kind: protocol::BackendKind::Codex,
+                instructions: Some("Keep the keyboard behavior.".to_owned()),
+                comments: vec![
+                    comment("main.css", "Reuse the style.", 77, "hidden first line"),
+                    unstaged,
+                    other_root,
+                    comment(
+                        "scripts/search.js",
+                        "Focus the <input>.",
+                        999,
+                        "  search.focus();",
+                    ),
+                    committed("a", "b", "first revision"),
+                    committed("b", "c", "next revision"),
+                ],
+            })),
+        });
+        let card = mount_message(entry);
+        card.style().set_property("width", "265px").unwrap();
+        next_tick().await;
+        let text = card.text_content().unwrap();
+        assert!(
+            text.contains("Review sent to Codex") && text.contains("Keep the keyboard behavior.")
+        );
+        assert!(text.contains("Reuse the style.") && text.contains("Focus the <input>."));
+        assert!(text.contains("scripts/search.js") && text.contains("999–1000"));
+        assert!(!text.contains("Agent-only") && !text.contains("search.focus()"));
+        assert!(card.query_selector("input").unwrap().is_none());
+        let button = |selector: &str| {
+            card.query_selector(selector)
+                .unwrap()
+                .unwrap()
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+        };
+        let toggle = button("button[aria-expanded][aria-label*='scripts/search.js']");
+        for source in ["staged", "unstaged"] {
+            let label = format!("/project/main.css · {source}");
+            let link = button(&format!("button[aria-label^='Open {label}']"));
+            assert!(link.inner_text().contains(source));
+            assert!(
+                button(&format!("button[aria-label^='Reviewed diff for {label}']")).is_connected()
+            );
+        }
+        let other = button("button[aria-label^='Open /other/project/main.css']");
+        assert!(other.inner_text().contains("/other/project/main.css"));
+        assert!(
+            !button("button[aria-label^='Open scripts/search.js']")
+                .inner_text()
+                .contains("staged")
+        );
+        for revision in ["aaaaaaaa…bbbbbbbb", "bbbbbbbb…cccccccc"] {
+            let selector = format!("button[aria-label^='Open '][aria-label*='{revision}']");
+            assert!(button(&selector).inner_text().contains(revision));
+        }
+        toggle.click();
+        next_tick().await;
+        assert!(card.text_content().unwrap().contains("+  search.focus();"));
+        assert!(!card.text_content().unwrap().contains("hidden first line"));
+        assert_eq!(card.scroll_width(), card.client_width());
+        let range = web_sys::Range::new().unwrap();
+        range
+            .select_node_contents(&button(
+                "button[aria-label*='scripts/search.js'] .sent-review-range",
+            ))
+            .unwrap();
+        assert_eq!(
+            range.get_client_rects().unwrap().length(),
+            1,
+            "keep the range together"
+        );
+        let rows = card.query_selector_all(".review-snippet-text").unwrap();
+        let left = |i| {
+            rows.item(i)
+                .unwrap()
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+                .get_bounding_client_rect()
+                .left()
+        };
+        assert_eq!(left(0), left(1), "code columns must share a left edge");
+        button("button[aria-label='Copy reviewed diff']").click();
+        next_tick().await;
+        assert!(
+            js_sys::eval("window.__messageClipboardFixture.calls[0].args.text")
+                .unwrap()
+                .as_string()
+                .as_deref()
+                == Some("+  search.focus();\n+    finish();\n")
+        );
+        js_sys::eval("window.__messageClipboardFixture.resolve()").unwrap();
+        next_tick().await;
+        toggle.click();
+        next_tick().await;
+        assert!(!card.text_content().unwrap().contains("search.focus()"));
     }
 
     #[wasm_bindgen_test]

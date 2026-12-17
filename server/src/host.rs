@@ -175,6 +175,7 @@ use crate::project_stream::{
     commit, discard_file, read_diff, root_is_git_repository, search_project,
     spawn_project_subscription, stage_file, stage_hunk, unstage_files,
 };
+use crate::review::bundle::ReviewFeedbackBundle;
 use crate::review::reviewer::{ReviewerToolBridge, build_reviewer_user_prompt};
 use crate::review::state::{ReviewAiSpawnRequest, ReviewDeliveryOutcome, ReviewDeliveryRequest};
 use crate::review::{
@@ -577,7 +578,6 @@ struct ReviewTargetAgentRequest {
     cost_hint: Option<protocol::SpawnCostHint>,
     custom_agent_id: Option<protocol::CustomAgentId>,
     name: Option<String>,
-    instructions: Option<String>,
     payload: SendMessagePayload,
 }
 
@@ -13902,6 +13902,8 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue(state
             has_more_before: window.has_more_before,
             oldest_seq: window.oldest_seq,
         };
+        crate::project_stream::ensure_json_payload_is_transportable(&response, "Session history")
+            .map_err(|error| AppError::invalid("fetch_session_history", error))?;
         let response = serde_json::to_value(response)
             .map_err(|error| AppError::internal("fetch_session_history", error))?;
         host_output_stream
@@ -19131,24 +19133,20 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                         .agent_handle(&author)
                         .await
                         .ok_or("The authoring agent is no longer open")?;
-                    if !handle
-                        .send_input(protocol::AgentInput::SendMessage(
+                    handle
+                        .deliver_review(
+                            &review.project_id,
                             protocol::SendMessagePayload {
                                 message,
                                 images: None,
                                 origin: Some(protocol::MessageOrigin::Review {
                                     review_id: review_id.clone(),
+                                    feedback: None,
                                 }),
                                 tool_response: None,
                             },
-                        ))
-                        .await
-                    {
-                        return Err(
-                            "The authoring agent stopped before receiving Inline guidance"
-                                .to_owned(),
-                        );
-                    }
+                        )
+                        .await?;
                     return Ok(Some(protocol::ReviewEventPayload::InlineGuidance {
                         author_agent_id: author,
                     }));
@@ -19257,52 +19255,14 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
 
     async fn deliver_review_payload(
         &self,
-        review_id: ReviewId,
-        project_id: ProjectId,
         target: ReviewSubmitTarget,
-        payload: SendMessagePayload,
+        bundle: ReviewFeedbackBundle,
     ) -> ReviewDeliveryOutcome {
-        let message_len = payload.message.len();
-        let images_count = payload.images.as_ref().map_or(0, Vec::len);
-        tracing::debug!(
-            review_id = %review_id,
-            project_id = %project_id,
-            target = ?target,
-            message_len,
-            images_count,
-            "resolving review delivery"
-        );
-        let Some(protocol::MessageOrigin::Review {
-            review_id: origin_review_id,
-        }) = payload.origin.as_ref()
-        else {
-            tracing::warn!(
-                review_id = %review_id,
-                project_id = %project_id,
-                reason = "missing_origin",
-                "review delivery failed before target resolution"
-            );
-            return ReviewDeliveryOutcome::Failed(
-                "review delivery payload did not carry review origin".to_owned(),
-            );
-        };
-        if origin_review_id != &review_id {
-            tracing::warn!(
-                review_id = %review_id,
-                origin_review_id = %origin_review_id,
-                project_id = %project_id,
-                reason = "origin_mismatch",
-                "review delivery failed before target resolution"
-            );
-            return ReviewDeliveryOutcome::Failed(format!(
-                "review delivery payload origin {} did not match {}",
-                origin_review_id, review_id
-            ));
-        }
-
+        let review_id = bundle.review_id.clone();
+        let project_id = bundle.project_id.clone();
         match target {
             ReviewSubmitTarget::ExistingAgent { agent_id } => {
-                let target_agent = {
+                let (target_agent, backend_kind) = {
                     {
                         let review_id = review_id.clone();
                         let project_id = project_id.clone();
@@ -19354,7 +19314,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                                     );
                                 }
 
-                                std::ops::ControlFlow::Continue(handle)
+                                std::ops::ControlFlow::Continue((handle, start.backend_kind))
                             })
                             .await
                         {
@@ -19363,30 +19323,23 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                         }
                     }
                 };
-                if target_agent
-                    .send_input(protocol::AgentInput::SendMessage(payload))
-                    .await
-                {
-                    tracing::info!(
-                        review_id = %review_id,
-                        project_id = %project_id,
-                        target_agent_id = %agent_id,
-                        message_len,
-                        images_count,
-                        "delivered review feedback bundle to live agent"
-                    );
-                    ReviewDeliveryOutcome::Delivered {
-                        target_agent_id: agent_id,
-                    }
-                } else {
-                    tracing::warn!(
-                        review_id = %review_id,
-                        project_id = %project_id,
-                        target_agent_id = %agent_id,
-                        outcome = "offline",
-                        "review delivery target went offline"
-                    );
-                    ReviewDeliveryOutcome::Offline
+                let payload = match bundle.into_payload(backend_kind, None) {
+                    Ok(payload) => payload,
+                    Err(message) => return ReviewDeliveryOutcome::Failed(message),
+                };
+                let message_len = payload.message.len();
+                if let Err(message) = target_agent.deliver_review(&project_id, payload).await {
+                    return ReviewDeliveryOutcome::Failed(message);
+                }
+                tracing::info!(
+                    review_id = %review_id,
+                    project_id = %project_id,
+                    target_agent_id = %agent_id,
+                    message_len,
+                    "delivered review feedback bundle to live agent"
+                );
+                ReviewDeliveryOutcome::Delivered {
+                    target_agent_id: agent_id,
                 }
             }
             ReviewSubmitTarget::NewAgent {
@@ -19403,8 +19356,10 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                     cost_hint,
                     custom_agent_id,
                     name,
-                    instructions,
-                    payload,
+                    payload: match bundle.into_payload(backend_kind, instructions) {
+                        Ok(payload) => payload,
+                        Err(message) => return ReviewDeliveryOutcome::Failed(message),
+                    },
                 })
                 .await
             {
@@ -19427,8 +19382,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
             cost_hint,
             custom_agent_id,
             name,
-            instructions,
-            mut payload,
+            payload,
         } = request;
         let (
             project,
@@ -19536,15 +19490,6 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
         } else {
             session_settings_schema
         };
-        if let Some(instructions) = instructions
-            && !instructions.trim().is_empty()
-        {
-            payload.message = format!(
-                "Instructions for this new review target agent:\n{}\n\n{}",
-                instructions.trim(),
-                payload.message
-            );
-        }
         let name = name
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| "Review Feedback".to_owned());
@@ -23794,24 +23739,16 @@ fn spawn_host_review_delivery_task(
             if let Some(gate) = &gate {
                 wait_for_spawn_operation_test_gate_inner(gate).await;
             }
-            let review_id = request.review_id.clone();
-            let project_id = request.project_id.clone();
-            let message_len = request.payload.message.len();
-            let images_count = request.payload.images.as_ref().map_or(0, Vec::len);
+            let review_id = request.bundle.review_id.clone();
+            let project_id = request.bundle.project_id.clone();
             tracing::debug!(
                 review_id = %review_id,
                 project_id = %project_id,
-                message_len,
-                images_count,
+                comment_count = request.bundle.comments.len(),
                 "review delivery worker received request"
             );
             let outcome = host
-                .deliver_review_payload(
-                    request.review_id,
-                    request.project_id,
-                    request.target,
-                    request.payload,
-                )
+                .deliver_review_payload(request.target, request.bundle)
                 .await;
             tracing::debug!(
                 review_id = %review_id,

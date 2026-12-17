@@ -100,6 +100,7 @@ async fn human(
         .human_input(
             &agent.stream,
             HumanInputPayload {
+                request_status: false,
                 id: HumanInputId(id.into()),
                 action,
                 input: SendMessagePayload {

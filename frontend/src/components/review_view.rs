@@ -1317,16 +1317,238 @@ struct CommentSurfaceEntry {
 #[derive(Clone, Debug, PartialEq)]
 struct SnippetLine {
     marker: char,
-    /// New-side line number when present, else old-side — for display only.
     number: Option<u32>,
     text: String,
+}
+
+fn snippet_marker(kind: ProjectGitDiffLineKind) -> char {
+    match kind {
+        ProjectGitDiffLineKind::Added => '+',
+        ProjectGitDiffLineKind::Removed => '-',
+        ProjectGitDiffLineKind::Context => ' ',
+    }
+}
+
+fn snippet_line(line: &protocol::ProjectGitDiffLine, anchor: &ReviewAnchor) -> SnippetLine {
+    let number = match (&line.kind, anchor) {
+        (ProjectGitDiffLineKind::Removed, _)
+        | (
+            ProjectGitDiffLineKind::Context,
+            ReviewAnchor::LineRange {
+                side: ReviewDiffSide::Old,
+                ..
+            },
+        ) => line.old_line_number,
+        _ => line.new_line_number,
+    };
+    SnippetLine {
+        marker: snippet_marker(line.kind),
+        number,
+        text: line.text.clone(),
+    }
+}
+
+fn render_snippet_line(line: SnippetLine) -> impl IntoView {
+    let class = match line.marker {
+        '+' => "review-snippet-line added",
+        '-' => "review-snippet-line removed",
+        _ => "review-snippet-line context",
+    };
+    view! {
+        <div class=class>
+            <span class="review-snippet-num">{line.number}</span>
+            <span class="review-snippet-marker">{line.marker.to_string()}</span>
+            <span class="review-snippet-text">{line.text}</span>
+        </div>
+    }
+}
+
+pub(crate) fn sent_review(
+    feedback: protocol::ReviewFeedback,
+    agent_ref: Signal<Option<ActiveAgentRef>>,
+) -> impl IntoView {
+    let state = expect_context::<AppState>();
+    let open = Callback::new(move |location: ReviewLocation| {
+        let Some(owner) = agent_ref.get_untracked() else {
+            crate::components::header::report_user_error(
+                "This chat has no host for the reviewed file.",
+            );
+            return;
+        };
+        open_review_location(&state, &owner.host_id, &feedback.project_id, &location);
+    });
+    use std::collections::{HashMap, HashSet};
+    let mut paths = HashMap::<String, HashMap<_, HashSet<_>>>::new();
+    for comment in &feedback.comments {
+        let location = &comment.location;
+        paths
+            .entry(location.relative_path.clone())
+            .or_default()
+            .entry(location.root.clone())
+            .or_default()
+            .insert(location.target.label());
+    }
+    let comments = feedback
+        .comments
+        .into_iter()
+        .map(|comment| {
+            let location = &comment.location;
+            let roots = &paths[&location.relative_path];
+            let mixed = roots[&location.root].len() > 1;
+            let mut path = protocol::visible_file_path(&location.relative_path);
+            if roots.len() > 1 {
+                let mut name = root_display_name(&location.root);
+                if roots
+                    .keys()
+                    .any(|other| other != &location.root && root_display_name(other) == name)
+                {
+                    name = location.root.0.clone();
+                }
+                path = format!("{}/{path}", protocol::visible_file_path(&name));
+            }
+            sent_comment(comment, path, mixed, open)
+        })
+        .collect_view();
+    view! {
+        <div class="sent-review">
+            {feedback.instructions.map(|text| view! { <div class="sent-review-note" dir="auto">{text}</div> })}
+            {comments}
+        </div>
+    }
+}
+
+fn sent_comment(
+    comment: protocol::ReviewFeedbackComment,
+    path: String,
+    mixed: bool,
+    open: Callback<ReviewLocation>,
+) -> impl IntoView {
+    let protocol::ReviewFeedbackComment {
+        location,
+        body,
+        excerpt,
+    } = comment;
+    let range = match &location.anchor {
+        ReviewAnchor::File => None,
+        ReviewAnchor::Hunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            ..
+        } => Some(format!("-{old_start},{old_count} +{new_start},{new_count}")),
+        ReviewAnchor::LineRange {
+            side,
+            start_line,
+            end_line,
+        } => {
+            let prefix = if *side == ReviewDiffSide::Old {
+                "old "
+            } else {
+                ""
+            };
+            Some(if start_line == end_line {
+                format!("{prefix}{start_line}")
+            } else {
+                format!("{prefix}{start_line}–{end_line}")
+            })
+        }
+    };
+    let is_file = matches!(location.target, protocol::ReviewTarget::RegularFile { .. });
+    let source = if is_file { "file" } else { "diff" };
+    let mut label = anchor_label_for_path(&location, &path);
+    let revision = match &location.target {
+        protocol::ReviewTarget::CommittedDiff { base_oid, tip_oid } => {
+            use crate::components::git_panel::short_oid;
+            let range = format!("{}…{}", short_oid(base_oid), short_oid(tip_oid));
+            label.push_str(&format!(" · {range}"));
+            Some(range)
+        }
+        _ if mixed => Some(location.target.label().to_owned()),
+        _ => None,
+    };
+    let title = format!(
+        "Open {label} · {}",
+        protocol::visible_file_path(&location.root.0)
+    );
+    let toggle_label = format!("Reviewed {source} for {label}");
+    let anchor = location.anchor.clone();
+    let expanded = RwSignal::new(false);
+    let has_excerpt = !excerpt.is_empty();
+    let lines = StoredValue::new(excerpt);
+    let copied = RwSignal::new(false);
+    let copy = move |_| {
+        copied.set(false);
+        let text = lines.with_value(|lines| {
+            let mut text = String::new();
+            for line in lines {
+                if !is_file {
+                    text.push(snippet_marker(line.kind));
+                }
+                text.push_str(&line.text);
+                text.push('\n');
+            }
+            text
+        });
+        spawn_local(async move {
+            match crate::bridge::write_clipboard_text(&text).await {
+                Ok(()) => {
+                    copied.try_set(true);
+                }
+                Err(error) => crate::components::header::report_user_error(error),
+            }
+        });
+    };
+    view! {
+        <div class="sent-comment">
+            <div class="sent-review-note" dir="auto">{body}</div>
+            <div class="sent-review-actions">
+                {has_excerpt.then(|| view! {
+                    <button type="button" class="sent-review-toggle"
+                        aria-label=toggle_label aria-expanded=move || expanded.get().to_string()
+                        title=move || if expanded.get() { "Hide excerpt" } else { "Show excerpt" }
+                        on:click=move |_| { copied.set(false); expanded.update(|value| *value = !*value); }>
+                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>
+                    </button>
+                })}
+                <button type="button" class="sent-review-location" title=title aria-label=format!("Open {label}")
+                    on:click=move |_| open.run(location.clone())>
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.5h6l4 4v9H3zM9 1.5v4h4"/></svg>
+                    <span class="sent-review-ref">
+                        <span>{path}</span>
+                        {range.map(|range| view! { <span class="sent-review-range">{range}</span> })}
+                        {revision.map(|revision| view! { <span>{revision}</span> })}
+                    </span>
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 12.5l9-9M4 3.5h8.5V12"/></svg>
+                </button>
+                {move || expanded.get().then(|| view! {
+                    <button class="sent-review-copy" type="button" aria-label=format!("Copy reviewed {source}") on:click=copy>
+                        {move || if copied.get() { "Copied" } else { "Copy" }}
+                    </button>
+                })}
+            </div>
+            {move || expanded.get().then(|| view! {
+                <div class="sent-review-excerpt" tabindex="0" role="region" aria-label=format!("Reviewed {source}")>
+                    <div class="sent-review-lines">
+                        {lines.with_value(|lines| lines.iter().map(|line| render_snippet_line(snippet_line(line, &anchor))).collect_view())}
+                    </div>
+                </div>
+            })}
+        </div>
+    }
 }
 
 const SNIPPET_CONTEXT: u32 = 2;
 const SNIPPET_MAX_LINES: usize = 14;
 
 fn anchor_label(location: &ReviewLocation) -> String {
-    let relative_path = protocol::visible_file_path(&location.relative_path);
+    anchor_label_for_path(
+        location,
+        &protocol::visible_file_path(&location.relative_path),
+    )
+}
+
+fn anchor_label_for_path(location: &ReviewLocation, relative_path: &str) -> String {
     let source = location.target.label();
     match &location.anchor {
         ReviewAnchor::File => format!("{relative_path} \u{00b7} {source}"),
@@ -1365,15 +1587,7 @@ fn snippet_for_anchor(
         return Vec::new();
     };
 
-    let to_snippet = |line: &protocol::ProjectGitDiffLine| SnippetLine {
-        marker: match line.kind {
-            ProjectGitDiffLineKind::Added => '+',
-            ProjectGitDiffLineKind::Removed => '-',
-            ProjectGitDiffLineKind::Context => ' ',
-        },
-        number: line.new_line_number.or(line.old_line_number),
-        text: line.text.clone(),
-    };
+    let to_snippet = |line: &protocol::ProjectGitDiffLine| snippet_line(line, anchor);
 
     match anchor {
         ReviewAnchor::File => Vec::new(),
@@ -1483,8 +1697,20 @@ fn open_review_location(
     project_id: &ProjectId,
     location: &ReviewLocation,
 ) {
-    if matches!(location.target, protocol::ReviewTarget::RegularFile { .. }) {
-        crate::actions::open_project_path_for(
+    let line = match &location.anchor {
+        ReviewAnchor::File => None,
+        ReviewAnchor::LineRange {
+            side, start_line, ..
+        } => Some((*side, *start_line)),
+        ReviewAnchor::Hunk {
+            old_start,
+            new_count: 0,
+            ..
+        } => Some((ReviewDiffSide::Old, *old_start)),
+        ReviewAnchor::Hunk { new_start, .. } => Some((ReviewDiffSide::New, *new_start)),
+    };
+    let Some((scope, revision)) = diff_surface_for_target(&location.target) else {
+        crate::actions::open_project_path_for_navigation(
             state,
             host_id.to_owned(),
             project_id.clone(),
@@ -1492,26 +1718,12 @@ fn open_review_location(
                 root: location.root.clone(),
                 relative_path: location.relative_path.clone(),
             },
+            line.map(|(_, number)| crate::state::PendingFileNavigation::Line(number)),
         );
         return;
-    }
-    let scope = match location.target {
-        protocol::ReviewTarget::UnstagedDiff => ProjectDiffScope::Unstaged,
-        protocol::ReviewTarget::StagedDiff => ProjectDiffScope::Staged,
-        protocol::ReviewTarget::CommittedDiff { .. } => ProjectDiffScope::Uncommitted,
-        protocol::ReviewTarget::RegularFile { .. } => unreachable!(),
-    };
-    let revision = match &location.target {
-        protocol::ReviewTarget::CommittedDiff { base_oid, tip_oid } => {
-            protocol::ProjectDiffRevision::CommittedRange {
-                base_oid: base_oid.clone(),
-                tip_oid: tip_oid.clone(),
-            }
-        }
-        _ => protocol::ProjectDiffRevision::WorkingTree,
     };
     let path = location.relative_path.clone();
-    state.open_tab(
+    let tab = state.open_tab(
         TabContent::Diff {
             host_id: host_id.to_owned(),
             project_id: project_id.clone(),
@@ -1520,51 +1732,31 @@ fn open_review_location(
             revision: revision.clone(),
             path: path.clone(),
         },
-        format!(
-            "{} ({})",
-            protocol::visible_file_path(&path),
-            location.target.label()
-        ),
+        match &revision {
+            protocol::ProjectDiffRevision::CommittedRange { .. } => {
+                crate::components::git_panel::diff_label(&location.root, &path, &revision)
+            }
+            protocol::ProjectDiffRevision::WorkingTree => format!(
+                "{} ({})",
+                protocol::visible_file_path(&path),
+                location.target.label()
+            ),
+        },
         true,
     );
-    let context_mode = state.diff_context_mode.get_untracked();
     let key = DiffKey::with_revision(
         host_id,
         project_id.clone(),
         location.root.clone(),
         scope,
-        revision.clone(),
-        path.clone(),
-    );
-    state.diff_contents.update(|diffs| {
-        let previous = diffs.get(&key);
-        diffs.insert(
-            key,
-            DiffViewState::for_request(
-                previous,
-                location.root.clone(),
-                scope,
-                Some(path.clone()),
-                context_mode,
-            ),
-        );
-    });
-    let host = host_id.to_owned();
-    let stream = StreamPath(format!("/project/{}", project_id.0));
-    let payload = ProjectReadDiffPayload {
-        request_id: None,
-        root: location.root.clone(),
-        scope,
         revision,
-        path: Some(path),
-        context_mode,
-        out_of_band: false,
-    };
-    spawn_local(async move {
-        if let Err(error) = send_frame(&host, stream, FrameKind::ProjectReadDiff, &payload).await {
-            log::error!("failed to open review location: {error}");
-        }
-    });
+        path,
+    );
+    crate::components::git_panel::request_diff(state, key);
+    state.pending_diff_line.set(
+        tab.zip(line)
+            .map(|(tab, (side, number))| (tab, side, number)),
+    );
 }
 
 /// Numeric sort key for a comment-surface entry: group by file, then by
@@ -2147,23 +2339,7 @@ fn review_comment_entry_row(
                 let lines = snippet();
                 (!lines.is_empty()).then(|| view! {
                     <pre class="review-comments-snippet">
-                        {lines.into_iter().map(|line| {
-                            let cls = match line.marker {
-                                '+' => "review-snippet-line added",
-                                '-' => "review-snippet-line removed",
-                                _ => "review-snippet-line context",
-                            };
-                            let num = line.number.map(|n| n.to_string()).unwrap_or_default();
-                            view! {
-                                <div class=cls>
-                                    <span class="review-snippet-num">{num}</span>
-                                    <span class="review-snippet-marker">
-                                        {line.marker.to_string()}
-                                    </span>
-                                    <span class="review-snippet-text">{line.text}</span>
-                                </div>
-                            }
-                        }).collect::<Vec<_>>()}
+                        {lines.into_iter().map(render_snippet_line).collect_view()}
                     </pre>
                 })
             }}

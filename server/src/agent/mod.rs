@@ -96,6 +96,7 @@ const IMAGE_ONLY_AGENT_NAME: &str = "Image Review Task";
 /// leaves an agent the user cannot cancel, close, or message.
 const CLOSE_TURN_GRACE: Duration = Duration::from_secs(10);
 const INITIAL_HISTORY_TAIL_LIMIT: usize = 15;
+pub(crate) const HISTORY_PAGE_BYTES: usize = protocol::framing::MAX_LOGICAL_HEADER / 2;
 
 // These offsets index the canonical log, not a second transcript. Opening a
 // chat must not deserialize old message bodies just to discard them.
@@ -558,6 +559,7 @@ enum AgentCommand {
     /// accepting this command is deliberately *not* the commit point.
     DeliverMessage {
         input: AgentInput,
+        review_project: Option<protocol::ProjectId>,
         redirect: RunningTurnRedirect,
         human: Option<HumanDelivery>,
         reply: oneshot::Sender<Result<(), AgentDeliveryFailure>>,
@@ -886,6 +888,7 @@ struct AgentReplayState {
     /// from failing to write more of it.
     journal_history_loss_reported: bool,
     active_stream: Option<ReplayActiveStream>,
+    task_list: Option<protocol::TaskList>,
     typing: bool,
     operation_cancelled: bool,
     resume_history_settled_idle: bool,
@@ -2197,7 +2200,11 @@ fn last_non_empty_logical_line(text: &str) -> Option<String> {
         .rev()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .map(str::to_owned)
+        // The activity preview shares a bootstrap with the full live reply.
+        .map(|line| match line.char_indices().nth(512) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line.to_owned(),
+        })
 }
 
 fn known_turn_usage(token_usage: &Option<MessageTokenUsage>) -> Option<&TokenUsage> {
@@ -2326,6 +2333,7 @@ impl AgentHandle {
                 action: protocol::HumanInputAction::InterruptAndSend,
                 config,
             }),
+            None,
         )
     }
 
@@ -2336,6 +2344,7 @@ impl AgentHandle {
         self.enqueue_delivery(
             AgentInput::SteerMessage(payload),
             RunningTurnRedirect::SwarmWake,
+            None,
             None,
         )
     }
@@ -2348,7 +2357,19 @@ impl AgentHandle {
             AgentInput::SendMessage(payload),
             RunningTurnRedirect::SteerElseInterrupt,
             None,
+            None,
         )
+    }
+
+    pub(crate) async fn edit_queued_message(
+        &self,
+        edit: protocol::EditQueuedMessagePayload,
+    ) -> Result<(), String> {
+        self.deliver_input(
+            AgentInput::EditQueuedMessage(edit),
+            RunningTurnRedirect::SteerElseInterrupt,
+        )
+        .await
     }
 
     /// Delivers an agent-control follow-up and waits for the actor's own
@@ -2373,6 +2394,23 @@ impl AgentHandle {
             RunningTurnRedirect::SteerElseInterrupt,
         )
         .await
+    }
+
+    pub(crate) async fn deliver_review(
+        &self,
+        project: &protocol::ProjectId,
+        payload: SendMessagePayload,
+    ) -> Result<(), String> {
+        self.enqueue_delivery(
+            AgentInput::SendMessage(payload),
+            RunningTurnRedirect::SteerElseInterrupt,
+            None,
+            Some(project.clone()),
+        )
+        .map_err(|error| error.to_string())?
+        .wait()
+        .await
+        .map_err(|error| error.to_string())
     }
 
     /// [`Self::deliver_message`] that steers into a running turn when the
@@ -2407,7 +2445,7 @@ impl AgentHandle {
         redirect: RunningTurnRedirect,
     ) -> Result<(), String> {
         let receipt = self
-            .enqueue_delivery(input, redirect, None)
+            .enqueue_delivery(input, redirect, None, None)
             .map_err(|error| error.to_string())?;
         receipt.wait().await.map_err(|error| error.to_string())
     }
@@ -2423,6 +2461,7 @@ impl AgentHandle {
         self.tx
             .send(AgentCommand::DeliverMessage {
                 input,
+                review_project: None,
                 redirect: match action {
                     protocol::HumanInputAction::InterruptAndSend => RunningTurnRedirect::Interrupt,
                     protocol::HumanInputAction::Send | protocol::HumanInputAction::Steer => {
@@ -2498,6 +2537,7 @@ impl AgentHandle {
         input: AgentInput,
         redirect: RunningTurnRedirect,
         human: Option<HumanDelivery>,
+        review_project: Option<protocol::ProjectId>,
     ) -> Result<AgentDeliveryReceipt, AgentDeliveryFailure> {
         if self.is_closing() {
             return Err(AgentDeliveryFailure::Rejected(
@@ -2508,6 +2548,7 @@ impl AgentHandle {
         self.tx
             .send(AgentCommand::DeliverMessage {
                 input,
+                review_project,
                 redirect,
                 human,
                 reply,
@@ -5098,9 +5139,12 @@ pub(crate) fn spawn_agent_actor(
                             {
                                 Ok(Some(input)) => pending_inputs.push_back(input),
                                 Ok(None) => {}
-                                Err(_) => startup_input_rejections.push(
-                                    unrecorded_input_rejected_payload(&current_start.agent_id),
-                                ),
+                                Err(message) => startup_input_rejections.push(AgentErrorPayload {
+                                    agent_id: current_start.agent_id.clone(),
+                                    code: AgentErrorCode::Internal,
+                                    message,
+                                    fatal: false,
+                                }),
                             }
                         }
                         AgentCommand::TychatDeliver { reply, .. } => {
@@ -5118,10 +5162,19 @@ pub(crate) fn spawn_agent_actor(
                         }
                         AgentCommand::DeliverMessage {
                             input,
+                            review_project,
                             redirect,
                             human,
                             reply,
                         } => {
+                            if review_project.is_some()
+                                && review_project != current_start.project_id
+                            {
+                                let _ = reply.send(Err(AgentDeliveryFailure::Rejected(
+                                    "The recipient has left the reviewed project.".to_owned(),
+                                )));
+                                continue;
+                            }
                             if matches!(
                                 redirect,
                                 RunningTurnRedirect::IdleOnly | RunningTurnRedirect::SwarmWake
@@ -5129,7 +5182,9 @@ pub(crate) fn spawn_agent_actor(
                                 let _ = reply.send(Err(AgentDeliveryFailure::Busy));
                                 continue;
                             }
-                            if is_agent_control_redirect(&input, redirect, &human) {
+                            if is_agent_control_redirect(&input, redirect, &human)
+                                || matches!(input, AgentInput::EditQueuedMessage(_))
+                            {
                                 let _ = reply.send(Err(AgentDeliveryFailure::Rejected(
                                     DELIVERY_REJECTED_STARTING.to_owned(),
                                 )));
@@ -5167,10 +5222,8 @@ pub(crate) fn spawn_agent_actor(
                                     }
                                     let _ = reply.send(Ok(()));
                                 }
-                                Err(_) => {
-                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(
-                                        DELIVERY_REJECTED_UNRECORDED.to_owned(),
-                                    )));
+                                Err(error) => {
+                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(error)));
                                 }
                             }
                         }
@@ -7593,16 +7646,20 @@ pub(crate) fn spawn_agent_actor(
                             };
                             if result.is_ok()
                                 && let Some(task_list) = persisted_resume_task_list.take()
-                                && !replay_log_latest_task_snapshot_is(&event_log, &task_list)
                             {
-                                let mut event = ChatEvent::TaskUpdate(task_list);
-                                ingest_gated_replay_event(
-                                    &mut event,
-                                    &canonical_stream,
-                                    &mut event_log,
-                                    &mut replay_state,
-                                    &mut active_stream_text,
-                                );
+                                if replay_log_latest_task_snapshot_is(&event_log, &task_list) {
+                                    // Journal seeding fills the log without reducing live state.
+                                    replay_state.task_list = Some(task_list);
+                                } else {
+                                    let mut event = ChatEvent::TaskUpdate(task_list);
+                                    ingest_gated_replay_event(
+                                        &mut event,
+                                        &canonical_stream,
+                                        &mut event_log,
+                                        &mut replay_state,
+                                        &mut active_stream_text,
+                                    );
+                                }
                             }
                             if resume_replay_boundary.is_none()
                                 && result.is_ok()
@@ -8832,10 +8889,7 @@ pub(crate) fn spawn_agent_actor(
                             .pop_front()
                             .expect("queue reported non-empty but pop_front returned None");
 
-                        let review_origin = match queued.origin.as_ref() {
-                            Some(MessageOrigin::Review { review_id }) => Some(review_id.clone()),
-                            Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
-                        };
+                        let review_origin = queued.origin.as_ref().and_then(MessageOrigin::review_id).cloned();
                         if let Some(review_id) = review_origin.as_ref() {
                             tracing::info!(
                                 review_id = %review_id,
@@ -8997,6 +9051,7 @@ pub(crate) fn spawn_agent_actor(
                             release = ?held.release, in_turn, "actor releasing held agent-control delivery");
                         Some(AgentCommand::DeliverMessage {
                             input: AgentInput::SteerMessage(held.payload),
+                            review_project: None,
                             redirect: held.redirect,
                             human: held.human,
                             reply: held.reply,
@@ -9040,11 +9095,21 @@ pub(crate) fn spawn_agent_actor(
                     let command = match command {
                         AgentCommand::DeliverMessage {
                             input,
+                            review_project,
                             redirect: delivery_redirect,
                             human,
                             reply,
                         } => {
 
+                            if let Some(project) = review_project.as_ref()
+                                && (current_start.project_id.as_ref() != Some(project)
+                                    || project_moves.scheduled.as_ref().is_some_and(|movement| movement.project_id.as_ref() != Some(project)))
+                            {
+                                let _ = reply.send(Err(AgentDeliveryFailure::Rejected(
+                                    "The recipient is leaving or has left the reviewed project.".to_owned(),
+                                )));
+                                continue;
+                            }
                             control_redirect = is_agent_control_redirect(&input, delivery_redirect, &human);
                             if delivery_redirect == RunningTurnRedirect::Interrupt
                                 && let Some(human) = human.as_ref()
@@ -9399,9 +9464,10 @@ pub(crate) fn spawn_agent_actor(
                             let _ = reply.send(Err(AgentDeliveryFailure::Rejected(DELIVERY_NOT_ACKNOWLEDGED.to_owned())));
                         }
                         AgentCommand::SendInput(input) => {
-
                             if resume_replay_gate_pending {
-                                if control_redirect || redirect == RunningTurnRedirect::Interrupt {
+                                if control_redirect || redirect == RunningTurnRedirect::Interrupt
+                                    || matches!(input, AgentInput::EditQueuedMessage(_))
+                                {
                                     if let Some(reply) = delivery_ack.take() {
                                         let _ = reply.send(Err(AgentDeliveryFailure::Rejected(
                                             DELIVERY_REJECTED_REPLAY.to_owned(),
@@ -9426,14 +9492,14 @@ pub(crate) fn spawn_agent_actor(
                                 .await
                                 {
                                     Ok(held) => held,
-                                    Err(_) => {
-                                        if !reject_agent_delivery(
-                                            delivery_ack.take(),
-                                            DELIVERY_REJECTED_UNRECORDED,
-                                        ) {
-                                            let payload = unrecorded_input_rejected_payload(
-                                                &current_start.agent_id,
-                                            );
+                                    Err(error) => {
+                                        if !reject_agent_delivery(delivery_ack.take(), &error) {
+                                            let payload = AgentErrorPayload {
+                                                agent_id: current_start.agent_id.clone(),
+                                                code: AgentErrorCode::Internal,
+                                                message: error,
+                                                fatal: false,
+                                            };
                                             append_event(
                                                 &canonical_stream,
                                                 &mut event_log,
@@ -9542,18 +9608,9 @@ pub(crate) fn spawn_agent_actor(
                                     let admitted_message = msg.message.clone();
                                     let required_continuation = matches!(msg.origin, Some(MessageOrigin::System | MessageOrigin::HostRestart));
                                     let admitted_images = msg.images.clone();
-                                    let review_origin = match msg.origin.as_ref() {
-                                        Some(MessageOrigin::Review { review_id }) => {
-                                            Some(review_id.clone())
-                                        }
-                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
-                                    };
+                                    let review_origin = msg.origin.as_ref().and_then(MessageOrigin::review_id).cloned();
                                     let message_len = msg.message.len();
                                     let images_count = msg.images.as_ref().map_or(0, Vec::len);
-                                    let review_origin_for_queue = match msg.origin.clone() {
-                                        Some(MessageOrigin::Review { review_id }) => Some(review_id),
-                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
-                                    };
                                     let stale_tool_response = matches!(
                                         msg.tool_response.as_ref(),
                                         Some(
@@ -9827,7 +9884,7 @@ pub(crate) fn spawn_agent_actor(
                                                 origin: msg.origin,
                                             },
                                         });
-                                        if let Some(review_id) = review_origin_for_queue {
+                                        if let Some(review_id) = review_origin.as_ref() {
                                             tracing::info!(
                                                 review_id = %review_id,
                                                 agent_id = %current_start.agent_id,
@@ -9842,25 +9899,14 @@ pub(crate) fn spawn_agent_actor(
                                                 "queued review-origin bundle"
                                             );
                                         }
-                                        if redirect == RunningTurnRedirect::Interrupt && !control_redirect {
-                                            if let Err(error) = admit_human_queued_message(
-                                                &canonical_stream, &mut event_log, &mut subscribers,
-                                                &mut queue, &queued_message_id, &status_handle,
-                                            ).await {
-                                                if let Some(reply) = delivery_ack.take() {
-                                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
-                                                        "The new prompt was not queued: {error}"
-                                                    ))));
-                                                }
-                                                continue;
-                                            }
-                                        } else {
-                                            update_queued_messages_snapshot(
-                                                &canonical_stream,
-                                                &mut event_log,
-                                                &mut subscribers,
-                                                &queue,
-                                                &status_handle,).await;
+                                        if !(QueueAdmission {
+                                            stream: &canonical_stream,
+                                            log: &mut event_log,
+                                            subscribers: &mut subscribers,
+                                            queue: &mut queue,
+                                            status: &status_handle,
+                                        }).accept(&queued_message_id, &mut delivery_ack).await {
+                                            continue;
                                         }
                                         if let Some(reply) = delivery_ack.take() {
                                             // Queued behind the open turn counts
@@ -9871,7 +9917,7 @@ pub(crate) fn spawn_agent_actor(
                                             // still true, so acknowledging
                                             // without this would leave the agent
                                             // Idle with a message it never ran.
-                                            if reply.is_control() { mark_agent_work_pending(&status_handle).await; }
+                                            if reply.is_control() && in_turn { mark_agent_work_pending(&status_handle).await; }
                                             let _ = reply.send(Ok(()));
                                         }
                                         if supersedes_blocking_question {
@@ -10015,19 +10061,18 @@ pub(crate) fn spawn_agent_actor(
                                                     let sequence = next_queue_sequence;
                                                     next_queue_sequence =
                                                         next_queue_sequence.saturating_add(1);
-                                                    queue.push_front(SequencedQueuedMessage {
-                                                        sequence,
-                                                        entry: queued_entry_from_send_payload(
-                                                            payload,
-                                                        ),
-                                                    });
-                                                    update_queued_messages_snapshot(
-                                                        &canonical_stream,
-                                                        &mut event_log,
-                                                        &mut subscribers,
-                                                        &queue,
-                                                        &status_handle,)
-                                                    .await;
+                                                    let entry = queued_entry_from_send_payload(payload);
+                                                    let id = entry.id.clone();
+                                                    queue.push_front(SequencedQueuedMessage { sequence, entry });
+                                                    if !(QueueAdmission {
+                                                        stream: &canonical_stream,
+                                                        log: &mut event_log,
+                                                        subscribers: &mut subscribers,
+                                                        queue: &mut queue,
+                                                        status: &status_handle,
+                                                    }).accept(&id, &mut delivery_ack).await {
+                                                        continue;
+                                                    }
                                                     if let Some(reply) = delivery_ack.take() {
                                                         // A Busy hand-back is a
                                                         // requeue, not a refusal:
@@ -10263,12 +10308,7 @@ pub(crate) fn spawn_agent_actor(
                                     }
                                 }
                                 AgentInput::SteerMessage(msg) => {
-                                    let review_origin = match msg.origin.as_ref() {
-                                        Some(MessageOrigin::Review { review_id }) => {
-                                            Some(review_id.clone())
-                                        }
-                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
-                                    };
+                                    let review_origin = msg.origin.as_ref().and_then(MessageOrigin::review_id).cloned();
                                     status_handle
                                         .update(|status| {
                                             status.activity_counter =
@@ -10299,17 +10339,18 @@ pub(crate) fn spawn_agent_actor(
                                         }
                                         let sequence = next_queue_sequence;
                                         next_queue_sequence = next_queue_sequence.saturating_add(1);
-                                        queue.push_back(SequencedQueuedMessage {
-                                            sequence,
-                                            entry: queued_entry_from_send_payload(msg),
-                                        });
-                                        update_queued_messages_snapshot(
-                                            &canonical_stream,
-                                            &mut event_log,
-                                            &mut subscribers,
-                                            &queue,
-                                            &status_handle,)
-                                        .await;
+                                        let entry = queued_entry_from_send_payload(msg);
+                                        let id = entry.id.clone();
+                                        queue.push_back(SequencedQueuedMessage { sequence, entry });
+                                        if !(QueueAdmission {
+                                            stream: &canonical_stream,
+                                            log: &mut event_log,
+                                            subscribers: &mut subscribers,
+                                            queue: &mut queue,
+                                            status: &status_handle,
+                                        }).accept(&id, &mut delivery_ack).await {
+                                            continue;
+                                        }
                                         if let Some(reply) = delivery_ack.take() {
                                             if reply.is_control() && in_turn { mark_agent_work_pending(&status_handle).await; }
                                             let _ = reply.send(Ok(()));
@@ -10470,14 +10511,17 @@ pub(crate) fn spawn_agent_actor(
                                             sequence,
                                             entry: queued_entry_from_send_payload(payload),
                                         };
+                                        let id = queued.id.clone();
                                         queue.push_front(queued);
-                                        update_queued_messages_snapshot(
-                                            &canonical_stream,
-                                            &mut event_log,
-                                            &mut subscribers,
-                                            &queue,
-                                            &status_handle,
-                                        ).await;
+                                        if !(QueueAdmission {
+                                            stream: &canonical_stream,
+                                            log: &mut event_log,
+                                            subscribers: &mut subscribers,
+                                            queue: &mut queue,
+                                            status: &status_handle,
+                                        }).accept(&id, &mut delivery_ack).await {
+                                            continue;
+                                        }
                                         if let Some(reply) = delivery_ack.take() {
                                             if reply.is_control() && in_turn { mark_agent_turn_active(&status_handle).await; }
                                             let _ = reply.send(Ok(()));
@@ -10513,6 +10557,7 @@ pub(crate) fn spawn_agent_actor(
                                     let Some(index) =
                                         queue.iter().position(|entry| entry.id == payload.id)
                                     else {
+                                        reject_agent_delivery(delivery_ack.take(), "The queued message is no longer available.");
                                         emit_unknown_queued_message_error(
                                             &canonical_stream,
                                             &mut event_log,
@@ -10527,6 +10572,7 @@ pub(crate) fn spawn_agent_actor(
                                         queue[index].origin.as_ref(),
                                         Some(MessageOrigin::Supervisor | MessageOrigin::LaneKeepWorking)
                                     ) {
+                                        reject_agent_delivery(delivery_ack.take(), "This system message cannot be edited.");
                                         emit_uneditable_queued_message_error(
                                             &canonical_stream,
                                             &mut event_log,
@@ -10537,16 +10583,32 @@ pub(crate) fn spawn_agent_actor(
                                         .await;
                                         continue;
                                     }
+                                    let original = queue[index].entry.clone();
                                     let entry = &mut queue[index];
+                                    if entry.message != payload.message
+                                        && let Some(MessageOrigin::Review { feedback, .. }) = &mut entry.origin
+                                    {
+                                        // A free-form edit is no longer the submitted snapshot.
+                                        *feedback = None;
+                                    }
                                     entry.message = payload.message;
                                     entry.images = payload.images;
-                                    update_queued_messages_snapshot(
+                                    if let Err(error) = persist_admitted_queue(&queue, &status_handle).await {
+                                        queue[index].entry = original;
+                                        reject_agent_delivery(delivery_ack.take(), &error);
+                                        continue;
+                                    }
+                                    publish_queued_messages_snapshot(
                                         &canonical_stream,
                                         &mut event_log,
                                         &mut subscribers,
                                         &queue,
-                                        &status_handle,)
+                                        &status_handle,
+                                    )
                                     .await;
+                                    if let Some(reply) = delivery_ack.take() {
+                                        let _ = reply.send(Ok(()));
+                                    }
                                 }
                                 AgentInput::CancelQueuedMessage(payload) => {
                                     let Some(index) =
@@ -10594,8 +10656,7 @@ pub(crate) fn spawn_agent_actor(
                                     let queued = queue
                                         .remove(index)
                                         .expect("queue remove failed after position()");
-                                    if let Some(MessageOrigin::Review { review_id }) =
-                                        queued.origin.as_ref()
+                                    if let Some(review_id) = queued.origin.as_ref().and_then(MessageOrigin::review_id)
                                     {
                                         tracing::info!(
                                             review_id = %review_id,
@@ -10672,12 +10733,7 @@ pub(crate) fn spawn_agent_actor(
                                     let queued = queue
                                         .pop_front()
                                         .expect("queue front must exist after push_front");
-                                    let review_origin = match queued.origin.as_ref() {
-                                        Some(MessageOrigin::Review { review_id }) => {
-                                            Some(review_id.clone())
-                                        }
-                                        Some(MessageOrigin::Tychat { .. }) | Some(MessageOrigin::User) | Some(MessageOrigin::AgentControl) | Some(MessageOrigin::Agent { .. }) | Some(MessageOrigin::System) | Some(MessageOrigin::Supervisor) | Some(MessageOrigin::LaneKeepWorking) | Some(MessageOrigin::HostRestart) | None => None,
-                                    };
+                                    let review_origin = queued.origin.as_ref().and_then(MessageOrigin::review_id).cloned();
                                     if let Some(review_id) = review_origin.as_ref() {
                                         tracing::info!(
                                             review_id = %review_id,
@@ -12030,6 +12086,12 @@ pub(crate) fn spawn_agent_actor(
                             } else if status_handle.snapshot().await.has_background_work {
                                 let _ = reply.send(Err(BACKGROUND_WORK_MOVE_REJECTION.to_owned()));
                             } else {
+                                if movement.project_id != current_start.project_id
+                                    && has_queued_review(&queue)
+                                {
+                                    let _ = reply.send(Err("Send or cancel queued review feedback before leaving this project.".to_owned()));
+                                    continue;
+                                }
                                 tracing::info!(in_turn, "Scheduled agent project entry at the next turn boundary");
                                     project_moves.scheduled = Some(movement);
                                 project_move_waiting_for_backend = false;
@@ -15847,10 +15909,20 @@ async fn hold_gated_input(
     if let Some(input) = queue_gated_input(input, queue, next_queue_sequence) {
         return Ok(Some(input));
     }
-    let messages = queue.iter().map(|queued| queued.entry.clone()).collect();
-    if let Err(error) = status_handle.persist_queued_messages(messages).await {
+    let messages = match admitted_queue_messages(queue) {
+        Ok(messages) => messages,
+        Err(error) => {
+            queue.pop_back();
+            return Err(error);
+        }
+    };
+    if status_handle
+        .persist_queued_messages(messages)
+        .await
+        .is_err()
+    {
         queue.pop_back();
-        return Err(error);
+        return Err(DELIVERY_REJECTED_UNRECORDED.to_owned());
     }
     Ok(None)
 }
@@ -17427,6 +17499,25 @@ async fn send_initial_follow_up_or_park(
     Box::pin(send_initial_follow_up_or_park_unboxed(input, context)).await
 }
 
+async fn queue_initial_follow_up(context: InitialFollowUpContext<'_>, input: SendMessagePayload) {
+    let sequence = *context.next_queue_sequence;
+    *context.next_queue_sequence = sequence.saturating_add(1);
+    let entry = queued_entry_from_send_payload(input);
+    let id = entry.id.clone();
+    context
+        .queue
+        .push_front(SequencedQueuedMessage { sequence, entry });
+    QueueAdmission {
+        stream: context.canonical_stream,
+        log: context.event_log,
+        subscribers: context.subscribers,
+        queue: context.queue,
+        status: context.status_handle,
+    }
+    .accept(&id, &mut None)
+    .await;
+}
+
 async fn send_initial_follow_up_or_park_unboxed(
     input: SendMessagePayload,
     context: InitialFollowUpContext<'_>,
@@ -17489,20 +17580,7 @@ async fn send_initial_follow_up_or_park_unboxed(
         if host_restart {
             return InitialFollowUpDispatch::Retained(input);
         }
-        let sequence = *context.next_queue_sequence;
-        *context.next_queue_sequence = (*context.next_queue_sequence).saturating_add(1);
-        context.queue.push_front(SequencedQueuedMessage {
-            sequence,
-            entry: queued_entry_from_send_payload(input),
-        });
-        update_queued_messages_snapshot(
-            context.canonical_stream,
-            context.event_log,
-            context.subscribers,
-            context.queue,
-            context.status_handle,
-        )
-        .await;
+        queue_initial_follow_up(context, input).await;
         return InitialFollowUpDispatch::Sent;
     }
     let restart_template = host_restart.then(|| input.clone());
@@ -17577,20 +17655,7 @@ async fn send_initial_follow_up_or_park_unboxed(
                     agent_id = %context.current_start.agent_id,
                     "backend busy with a self-started turn; initial follow-up queued at front"
                 );
-                let sequence = *context.next_queue_sequence;
-                *context.next_queue_sequence = (*context.next_queue_sequence).saturating_add(1);
-                context.queue.push_front(SequencedQueuedMessage {
-                    sequence,
-                    entry: queued_entry_from_send_payload(payload),
-                });
-                update_queued_messages_snapshot(
-                    context.canonical_stream,
-                    context.event_log,
-                    context.subscribers,
-                    context.queue,
-                    context.status_handle,
-                )
-                .await;
+                queue_initial_follow_up(context, payload).await;
             } else {
                 tracing::error!(
                     agent_id = %context.current_start.agent_id,
@@ -18109,13 +18174,16 @@ fn record_chat_event_for_replay(
         // Session state, not transcript: the actor holds the latest set for
         // bootstrap, and a logged copy would resurface in history pages.
         ChatEvent::SlashCommandsChanged(_) => {}
+        ChatEvent::TaskUpdate(tasks) => {
+            replay_state.task_list = Some(tasks.clone());
+            push_chat_event_to_replay_log(canonical_stream, event_log, event);
+        }
         ChatEvent::AgentHandoff(_)
         | ChatEvent::RestartRecovery { .. }
         | ChatEvent::MessageAdded(_)
         | ChatEvent::GoalCapabilities(_)
         | ChatEvent::GoalChanged(_)
         | ChatEvent::GoalCompleted(_)
-        | ChatEvent::TaskUpdate(_)
         | ChatEvent::RetrySequenceUpdated(_)
         | ChatEvent::RetryAttempt(_)
         | ChatEvent::Orchestration(_)
@@ -18560,29 +18628,86 @@ fn cap_activity_text(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
-async fn admit_human_queued_message(
-    canonical_stream: &str,
-    event_log: &mut AgentEventLog,
-    subscribers: &mut Vec<Stream>,
-    queue: &mut VecDeque<SequencedQueuedMessage>,
-    inserted_id: &QueuedMessageId,
+fn has_queued_review(queue: &VecDeque<SequencedQueuedMessage>) -> bool {
+    queue.iter().any(|entry| {
+        entry
+            .origin
+            .as_ref()
+            .and_then(MessageOrigin::review_id)
+            .is_some()
+    })
+}
+
+fn admitted_queue_messages(
+    queue: &VecDeque<SequencedQueuedMessage>,
+) -> Result<Vec<QueuedMessageEntry>, String> {
+    let snapshot = QueuedMessagesPayload {
+        messages: queue.iter().map(|entry| entry.entry.clone()).collect(),
+    };
+    // Admission covers the actual snapshot, not an unrelated latest answer
+    // or held replacement. Editing review text doesn't lift its queue budget.
+    let (label, reserve) = if has_queued_review(queue) {
+        ("Message queue with review feedback", HISTORY_PAGE_BYTES)
+    } else {
+        ("Message queue", 0)
+    };
+    crate::project_stream::ensure_json_payload_with_reserve(&snapshot, label, reserve)?;
+    Ok(snapshot.messages)
+}
+
+async fn persist_admitted_queue(
+    queue: &VecDeque<SequencedQueuedMessage>,
     status_handle: &registry::AgentStatusHandle,
 ) -> Result<(), String> {
-    let messages = queue.iter().map(|queued| queued.entry.clone()).collect();
-    if let Err(error) = status_handle.persist_queued_messages(messages).await {
-        queue.retain(|queued| queued.entry.id != *inserted_id);
-        tracing::warn!("Human input queue admission refused before durable custody");
-        return Err(error);
+    status_handle
+        .persist_queued_messages(admitted_queue_messages(queue)?)
+        .await
+}
+
+struct QueueAdmission<'a> {
+    stream: &'a str,
+    log: &'a mut AgentEventLog,
+    subscribers: &'a mut Vec<Stream>,
+    queue: &'a mut VecDeque<SequencedQueuedMessage>,
+    status: &'a registry::AgentStatusHandle,
+}
+
+impl QueueAdmission<'_> {
+    async fn accept(
+        self,
+        inserted_id: &QueuedMessageId,
+        acknowledgement: &mut Option<DeliveryAcknowledgement<'_>>,
+    ) -> bool {
+        let Self {
+            stream,
+            log,
+            subscribers,
+            queue,
+            status,
+        } = self;
+        if let Err(error) = persist_admitted_queue(queue, status).await {
+            queue.retain(|queued| queued.entry.id != *inserted_id);
+            tracing::warn!(
+                error_len = error.len(),
+                "Queue admission refused before durable custody"
+            );
+            let message = format!("The new prompt was not queued: {error}");
+            if let Some(reply) = acknowledgement.take() {
+                let _ = reply.send(Err(AgentDeliveryFailure::Rejected(message)));
+            } else {
+                let payload = AgentErrorPayload {
+                    agent_id: status.agent_id().clone(),
+                    code: AgentErrorCode::Internal,
+                    message,
+                    fatal: false,
+                };
+                append_event(stream, log, subscribers, FrameKind::AgentError, &payload).await;
+            }
+            return false;
+        }
+        publish_queued_messages_snapshot(stream, log, subscribers, queue, status).await;
+        true
     }
-    publish_queued_messages_snapshot(
-        canonical_stream,
-        event_log,
-        subscribers,
-        queue,
-        status_handle,
-    )
-    .await;
-    Ok(())
 }
 
 async fn update_queued_messages_snapshot(
@@ -18943,10 +19068,11 @@ async fn dispatch_queued_message(
     let Some(queued) = context.queue.pop_front() else {
         return QueuedMessageDispatchOutcome::Empty;
     };
-    let review_id = match queued.origin.as_ref() {
-        Some(MessageOrigin::Review { review_id }) => Some(review_id.clone()),
-        _ => None,
-    };
+    let review_id = queued
+        .origin
+        .as_ref()
+        .and_then(MessageOrigin::review_id)
+        .cloned();
     update_queued_messages_snapshot(
         context.canonical_stream,
         context.event_log,
@@ -19554,6 +19680,103 @@ fn broadcast_event(subscribers: &mut Vec<Stream>, event: &Envelope) {
     }
 }
 
+// The queue and current snapshots can grow independently of the active
+// reply. Keep each in the bootstrap when possible, otherwise deliver it on
+// the same ordered stream before any live updates. Reserve the history marker.
+fn allocate_agent_replay(
+    bootstrap: &mut AgentBootstrapPayload,
+    history_slot: &mut usize,
+) -> (usize, Vec<AgentBootstrapEvent>) {
+    let (mut used, limit) =
+        crate::project_stream::json_payload_budget(bootstrap, "Agent bootstrap", 256)
+            .expect("typed agent bootstrap must be serializable");
+    let mut pages = Vec::new();
+    let mut index = 0;
+    while used > limit && index < *history_slot {
+        if !matches!(
+            bootstrap.events[index],
+            AgentBootstrapEvent::QueuedMessages(_) | AgentBootstrapEvent::ChatEvent(_)
+        ) {
+            index += 1;
+            continue;
+        }
+        let event = bootstrap.events.remove(index);
+        *history_slot -= 1;
+        used -= crate::project_stream::json_payload_budget(&event, "Replay snapshot", 0)
+            .expect("typed replay snapshot must be serializable")
+            .0;
+        pages.push(event);
+    }
+    if used > limit {
+        // The previous complete output and the new stream may each fit
+        // separately. Keep the active stream's start, deltas and tools together.
+        pages.extend(bootstrap.events.drain(*history_slot..));
+    }
+    (limit.saturating_sub(used), pages)
+}
+
+fn send_agent_replay(
+    stream: &mut Stream,
+    bootstrap: AgentBootstrapPayload,
+    pages: Vec<AgentBootstrapEvent>,
+) -> Result<(), String> {
+    use crate::project_stream::ensure_json_payload_is_transportable;
+
+    let payload = serde_json::to_value(bootstrap).expect("typed agent bootstrap");
+    ensure_json_payload_is_transportable(&payload, "Agent bootstrap")?;
+    let mut frames = Vec::new();
+    for page in pages {
+        let kind = page.frame_kind();
+        let value = match page {
+            AgentBootstrapEvent::QueuedMessages(queue) => serde_json::to_value(queue),
+            AgentBootstrapEvent::ChatEvent(event) => {
+                // Replay coalesces a stream of individually valid deltas.
+                // Even a byte escaped as \u0000 must fit in each new frame.
+                if let ChatEvent::StreamDelta(delta) | ChatEvent::StreamReasoningDelta(delta) =
+                    &event
+                {
+                    let mut text = delta.text.as_str();
+                    while !text.is_empty() {
+                        let end = text.floor_char_boundary(
+                            text.len().min(protocol::framing::MAX_LOGICAL_HEADER / 8),
+                        );
+                        let chunk = StreamTextDeltaData {
+                            text: text[..end].to_owned(),
+                        };
+                        let part = if matches!(event, ChatEvent::StreamDelta(_)) {
+                            ChatEvent::StreamDelta(chunk)
+                        } else {
+                            ChatEvent::StreamReasoningDelta(chunk)
+                        };
+                        frames.push((
+                            kind,
+                            serde_json::to_value(part).expect("typed stream delta"),
+                        ));
+                        text = &text[end..];
+                    }
+                    continue;
+                }
+                serde_json::to_value(event)
+            }
+            _ => unreachable!("only the queue and chat events can be paged"),
+        }
+        .expect("typed replay snapshot");
+        frames.push((kind, value));
+    }
+    for (_, value) in &frames {
+        ensure_json_payload_is_transportable(value, "Agent replay snapshot")?;
+    }
+    stream
+        .send_bootstrap(payload)
+        .map_err(|_| "Bootstrap stream closed")?;
+    for (kind, value) in frames {
+        stream
+            .send_value(kind, value)
+            .map_err(|_| "Replay stream closed")?;
+    }
+    Ok(())
+}
+
 fn attach_subscriber_with_latest_output(
     event_log: &AgentEventLog,
     replay_state: &AgentReplayState,
@@ -19612,25 +19835,22 @@ fn attach_subscriber_with_latest_output(
             ChatEvent::SlashCommandsChanged(catalog.clone()),
         ));
     }
-    let history_entries = filtered_session_history_entries_from_log(
-        event_log.initial_history_log(),
-        Some(replay_state),
-    );
-    let history_tail = initial_history_tail_entries(&history_entries);
-    if let Some((oldest_tail_seq, _)) = history_tail.first() {
-        let prior_history_count = event_log.prior_message_count(*oldest_tail_seq);
-        if prior_history_count > 0 {
-            events.push(AgentBootstrapEvent::HasPriorHistory {
-                message_count: prior_history_count,
-                before_seq: *oldest_tail_seq,
-            });
-        }
+    if let Some(tasks) = &replay_state.task_list {
+        events.push(AgentBootstrapEvent::ChatEvent(ChatEvent::TaskUpdate(
+            tasks.clone(),
+        )));
     }
-    events.extend(
-        history_tail
-            .into_iter()
-            .map(|(_, event)| AgentBootstrapEvent::ChatEvent(event)),
-    );
+    if let Some(capabilities) = &status.goal_capabilities {
+        events.push(AgentBootstrapEvent::ChatEvent(ChatEvent::GoalCapabilities(
+            capabilities.clone(),
+        )));
+    }
+    if let Some(goal) = &status.goal {
+        events.push(AgentBootstrapEvent::ChatEvent(ChatEvent::GoalChanged(
+            Some(goal.clone()),
+        )));
+    }
+    let mut history_slot = events.len();
     if !status.terminated {
         events.extend(
             replay_state
@@ -19670,8 +19890,7 @@ fn attach_subscriber_with_latest_output(
     } else {
         replay_state.pending_user_questions.clone()
     };
-    let bootstrap_event_count = events.len();
-    let payload = serde_json::to_value(AgentBootstrapPayload {
+    let mut bootstrap = AgentBootstrapPayload {
         events,
         latest_output: latest_output.clone(),
         activity: status.activity(),
@@ -19687,9 +19906,51 @@ fn attach_subscriber_with_latest_output(
                 .as_ref()
                 .map(|pending| pending.request.clone())
         },
-    })
-    .expect("failed to serialize AgentBootstrap payload");
-    if stream.send_bootstrap(payload).is_err() {
+    };
+    let (history_budget, pages) = allocate_agent_replay(&mut bootstrap, &mut history_slot);
+    let mut history = filtered_session_history_entries_from_log(
+        event_log.initial_history_log(),
+        Some(replay_state),
+    );
+    let (start, _) = history_start_for_message_limit(
+        &history,
+        history.len(),
+        INITIAL_HISTORY_TAIL_LIMIT,
+        Some(history_budget),
+    );
+    let mut insert = history_slot;
+    if let Some(before_seq) = history
+        .get(start)
+        .map(|(seq, _)| *seq)
+        .or_else(|| history.last().map(|(seq, _)| seq.saturating_add(1)))
+    {
+        let message_count = event_log.prior_message_count(before_seq);
+        if message_count > 0 {
+            bootstrap.events.insert(
+                insert,
+                AgentBootstrapEvent::HasPriorHistory {
+                    message_count,
+                    before_seq,
+                },
+            );
+            insert += 1;
+        }
+    }
+    bootstrap.events.retain(|event| {
+        !matches!(event, AgentBootstrapEvent::ChatEvent(ChatEvent::ToolProgress(active))
+        if history[start..].iter().any(|(_, event)| matches!(
+            event, ChatEvent::ToolProgress(included) if included.tool_call_id == active.tool_call_id
+        )))
+    });
+    bootstrap.events.splice(
+        insert..insert,
+        history
+            .drain(start..)
+            .map(|(_, event)| AgentBootstrapEvent::ChatEvent(event)),
+    );
+    let bootstrap_event_count = bootstrap.events.len();
+    if let Err(error) = send_agent_replay(&mut stream, bootstrap, pages) {
+        tracing::warn!(%error, "could not attach agent replay");
         let _ = reply.send(false);
         if let Some(admitted) = admitted {
             let _ = admitted.send(());
@@ -19715,11 +19976,6 @@ fn filtered_session_history_entries_from_log(
     _replay_state: Option<&AgentReplayState>,
 ) -> Vec<(u64, ChatEvent)> {
     session_history_entries_from_log(event_log)
-}
-
-fn initial_history_tail_entries(entries: &[(u64, ChatEvent)]) -> Vec<(u64, ChatEvent)> {
-    let start = history_start_for_message_limit(entries, entries.len(), INITIAL_HISTORY_TAIL_LIMIT);
-    entries[start..].to_vec()
 }
 
 fn agent_bootstrap_events_from_log(event_log: &[Envelope]) -> Vec<AgentBootstrapEvent> {
@@ -19755,19 +20011,64 @@ fn session_history_window(
     limit: usize,
     replay_state: Option<&AgentReplayState>,
 ) -> SessionHistoryWindow {
-    let entries = filtered_session_history_entries_from_log(event_log, replay_state);
-    let eligible_end = entries
-        .iter()
-        .position(|(seq, _)| before_seq.is_some_and(|before_seq| *seq >= before_seq))
-        .unwrap_or(entries.len());
-    let limit = limit.max(1);
-    let start = history_start_for_message_limit(&entries, eligible_end, limit);
-    let selected = &entries[start..eligible_end];
-    SessionHistoryWindow {
-        events: selected.iter().map(|(_, event)| event.clone()).collect(),
-        has_more_before: start > 0,
-        oldest_seq: selected.first().map(|(seq, _)| *seq),
+    let mut entries = filtered_session_history_entries_from_log(event_log, replay_state);
+    if let Some(before) = before_seq {
+        entries.truncate(entries.partition_point(|(seq, _)| *seq < before));
     }
+    history_page(entries, limit)
+}
+
+fn history_page(entries: Vec<(u64, ChatEvent)>, limit: usize) -> SessionHistoryWindow {
+    let (start, bytes) =
+        history_start_for_message_limit(&entries, entries.len(), limit.max(1), None);
+    let oldest_seq = entries.get(start).map(|(seq, _)| *seq);
+    let mut events = entries
+        .into_iter()
+        .skip(start)
+        .map(|(_, event)| event)
+        .collect::<Vec<_>>();
+    if bytes > HISTORY_PAGE_BYTES {
+        compact_large_history_response(&mut events);
+    }
+    SessionHistoryWindow {
+        events,
+        has_more_before: start > 0,
+        oldest_seq,
+    }
+}
+
+// A single response may exceed the page target. Keep its complete StreamEnd,
+// tools and metadata; omit only deltas present verbatim in the final message.
+fn compact_large_history_response(events: &mut Vec<ChatEvent>) {
+    let Some((end, message)) = events
+        .iter()
+        .enumerate()
+        .find_map(|(index, event)| match event {
+            ChatEvent::StreamEnd(end) => Some((index, &end.message)),
+            _ => None,
+        })
+    else {
+        return;
+    };
+    let mut text = Some(message.content.as_str());
+    let mut reasoning = message.reasoning.as_ref().map(|data| data.text.as_str());
+    for event in &events[..end] {
+        match event {
+            ChatEvent::StreamDelta(delta) => text = text.and_then(|s| s.strip_prefix(&delta.text)),
+            ChatEvent::StreamReasoningDelta(delta) => {
+                reasoning = reasoning.and_then(|s| s.strip_prefix(&delta.text));
+            }
+            _ => {}
+        }
+    }
+    let (omit_text, omit_reasoning) = (text == Some(""), reasoning == Some(""));
+    events
+        .extract_if(..end, |event| match event {
+            ChatEvent::StreamDelta(_) => omit_text,
+            ChatEvent::StreamReasoningDelta(_) => omit_reasoning,
+            _ => false,
+        })
+        .for_each(drop);
 }
 
 async fn authoritative_session_history_window(
@@ -19800,16 +20101,10 @@ async fn authoritative_session_history_window(
             })
             .map(|record| (record.sequence, record.event))
             .collect::<Vec<_>>();
-        let entries = project_session_history_entries(entries);
-        let end = entries.len();
-        let start = history_start_for_message_limit(&entries, end, limit.max(1));
-        let selected = &entries[start..end];
-        let oldest_seq = selected.first().map(|(sequence, _)| *sequence);
-        Some(SessionHistoryWindow {
-            events: selected.iter().map(|(_, event)| event.clone()).collect(),
-            has_more_before: start > 0,
-            oldest_seq,
-        })
+        Some(history_page(
+            project_session_history_entries(entries),
+            limit,
+        ))
     })
     .await
     .ok()
@@ -19820,7 +20115,8 @@ fn history_start_for_message_limit(
     entries: &[(u64, ChatEvent)],
     end: usize,
     limit: usize,
-) -> usize {
+    bootstrap_budget: Option<usize>,
+) -> (usize, usize) {
     let message_start = history_start_for_message_count(entries, end, limit);
     let mut cursor = end;
     let mut bytes = 0usize;
@@ -19842,19 +20138,22 @@ fn history_start_for_message_limit(
             .sum::<usize>();
         // Keep complete messages and leave room for bootstrap metadata and
         // latest_output within the transport's 16 MiB envelope limit.
-        if cursor < end && bytes.saturating_add(group_bytes) > 8 * 1024 * 1024 {
+        let next_bytes = bytes.saturating_add(group_bytes);
+        if (cursor < end && next_bytes > HISTORY_PAGE_BYTES)
+            || bootstrap_budget.is_some_and(|budget| next_bytes > budget)
+        {
             tracing::info!(
                 history_bytes = bytes,
                 retained_events = end - cursor,
                 deferred_events = cursor - message_start,
                 "paging large reconnect history"
             );
-            return cursor;
+            return (cursor, bytes);
         }
-        bytes = bytes.saturating_add(group_bytes);
+        bytes = next_bytes;
         cursor = start;
     }
-    message_start
+    (message_start, bytes)
 }
 
 fn history_start_for_message_count(
@@ -20076,7 +20375,12 @@ fn project_session_history_entries(
                     );
                 }
             }
-            ChatEvent::TypingStatusChanged(_) => {}
+            // Live snapshots travel outside the pageable transcript, even
+            // when the latest complete message cannot fit in the bootstrap.
+            ChatEvent::TaskUpdate(_)
+            | ChatEvent::GoalChanged(_)
+            | ChatEvent::GoalCapabilities(_)
+            | ChatEvent::TypingStatusChanged(_) => {}
             event => events.push((sequence, event)),
         }
     }

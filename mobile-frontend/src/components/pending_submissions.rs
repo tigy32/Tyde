@@ -186,20 +186,31 @@ async fn resend(state: &AppState, record: &PendingSubmission) {
                 // resend an empty chat message and leave the agent still waiting.
                 tool_response: record.tool_response.clone(),
             };
-            if record.action == protocol::HumanInputAction::InterruptAndSend {
+            let custody = crate::recovery::InputCustody::retry(record);
+            if record.requires_actor_admission() {
                 state.begin_human_admission(agent_ref, &record.human_input_id);
+                crate::send::send_composer_owned(
+                    &agent_ref.local_host_id,
+                    stream,
+                    &protocol::HumanInputPayload {
+                        id: record.human_input_id.clone(),
+                        request_status: true,
+                        action: record.action,
+                        input: payload,
+                    },
+                    custody,
+                )
+                .await
+            } else {
+                crate::send::send_frame_with_custody(
+                    &agent_ref.local_host_id,
+                    stream,
+                    protocol::FrameKind::SendMessage,
+                    &payload,
+                    Some(custody),
+                )
+                .await
             }
-            crate::send::send_composer_owned(
-                &agent_ref.local_host_id,
-                stream,
-                &protocol::HumanInputPayload {
-                    id: record.human_input_id.clone(),
-                    action: record.action,
-                    input: payload,
-                },
-                crate::recovery::InputCustody::retry(record),
-            )
-            .await
         }
     };
 
@@ -1662,21 +1673,15 @@ mod wasm_tests {
             let lines = crate::bridge::test_sent_lines();
             assert_eq!(lines.len(), 1, "exactly one frame must go out");
             let frame: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
-            let payload = match action {
-                protocol::HumanInputAction::InterruptAndSend => {
-                    assert_eq!(frame["kind"], "human_input");
-                    let human: protocol::HumanInputPayload =
-                        serde_json::from_value(frame["payload"].clone()).unwrap();
-                    assert_eq!(human.action, action);
-                    assert_eq!(human.id.0, "recover-original-operation");
-                    serde_json::to_value(human.input).unwrap()
-                }
-                protocol::HumanInputAction::Send => {
-                    assert_eq!(frame["kind"], "send_message");
-                    frame["payload"].clone()
-                }
-                protocol::HumanInputAction::Steer => unreachable!(),
-            };
+            // Both retries now carry their original identity through actor
+            // admission. A queued send must remain distinct from a replacement.
+            assert_eq!(frame["kind"], "human_input");
+            let human: protocol::HumanInputPayload =
+                serde_json::from_value(frame["payload"].clone()).unwrap();
+            assert_eq!(human.action, action);
+            assert!(human.request_status);
+            assert_eq!(human.id.0, "recover-original-operation");
+            let payload = serde_json::to_value(human.input).unwrap();
             let images = payload
                 .pointer("/images")
                 .expect("the held images must be serialized — they were being dropped entirely");
@@ -1721,9 +1726,11 @@ mod wasm_tests {
                 let lines = crate::bridge::test_sent_lines();
                 assert_eq!(lines.len(), 2);
                 let retried: protocol::Envelope = serde_json::from_str(&lines[1]).unwrap();
-                assert_eq!(retried.kind, protocol::FrameKind::SendMessage);
-                let retried: protocol::SendMessagePayload = retried.parse_payload().unwrap();
-                assert_eq!(retried.images.as_ref(), Some(&held_images));
+                assert_eq!(retried.kind, protocol::FrameKind::HumanInput);
+                let retried: protocol::HumanInputPayload = retried.parse_payload().unwrap();
+                assert_eq!(retried.id, human.id);
+                assert_eq!(retried.action, protocol::HumanInputAction::Send);
+                assert_eq!(retried.input.images.as_ref(), Some(&held_images));
             } else {
                 let composer: web_sys::HtmlTextAreaElement =
                     find(&container, "chat-input").unwrap().dyn_into().unwrap();

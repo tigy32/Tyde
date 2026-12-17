@@ -1405,6 +1405,55 @@ impl Fixture {
     }
 }
 
+// Each sim binary compiles its own copy of the shared fixture.
+#[allow(dead_code)]
+pub async fn record_claude_quota(fixture: &Fixture, used: u8) {
+    use protocol::{
+        BackendCapacityState, CapacityBucket, CapacityBucketId, CapacityCoverage, CapacityMeasure,
+        CapacityReport, CapacityReset, CapacityScope, CapacitySource, CapacityWindow,
+        ClaudeLimitType, ValueProvenance,
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("wall clock")
+        .as_millis() as u64;
+    fixture
+        .host_for_test()
+        .record_backend_capacity_for_test(
+            BackendKind::Claude,
+            BackendCapacityState::Known {
+                report: CapacityReport {
+                    source: CapacitySource::ClaudeControlUsage,
+                    observed_at_ms: None,
+                    plan: None,
+                    buckets: vec![CapacityBucket {
+                        id: CapacityBucketId::Claude {
+                            limit: ClaudeLimitType::FiveHour,
+                        },
+                        label: "Five hour".to_owned(),
+                        measure: CapacityMeasure::UsedPercent {
+                            used_percent: used,
+                            remaining_percent: 100 - used,
+                            provenance: ValueProvenance {
+                                vendor_reported: true,
+                            },
+                        },
+                        scope: CapacityScope::Account,
+                        window: CapacityWindow::Rolling {
+                            duration_minutes: 5 * 60,
+                        },
+                        reset: CapacityReset::At {
+                            at_ms: now_ms + 5 * 60 * 60 * 1000,
+                        },
+                        status: None,
+                    }],
+                    coverage: CapacityCoverage::AllVendorBuckets,
+                },
+            },
+        )
+        .await;
+}
+
 pub struct TestAgent {
     pub stream: StreamPath,
     #[allow(dead_code)]

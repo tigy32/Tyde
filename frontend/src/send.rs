@@ -397,6 +397,7 @@ pub(crate) fn new_human_input(
         .map_err(|_| "Cannot create human input identity")?;
     Ok(protocol::HumanInputPayload {
         id: protocol::HumanInputId(bytes.iter().map(|byte| format!("{byte:02x}")).collect()),
+        request_status: false,
         action,
         input,
     })

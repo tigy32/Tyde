@@ -1203,7 +1203,7 @@ pub(crate) async fn install_host_listeners(
                     },
                 );
             });
-            state.unconfirm_composer_redirects(&host_id);
+            state.unconfirm_composer_submissions(&host_id);
             let epoch = state.cancel_host_connect(&host_id);
             spawn_local(async move {
                 if wait_for_host_retry(&state, &host_id, epoch).await {
@@ -1222,11 +1222,19 @@ pub(crate) async fn install_host_listeners(
             }
             log::error!("host {} error: {}", event.host_id, event.message);
             let label = configured_host_label(&error_state, &event.host_id);
-            log::warn!(
-                "{}",
-                reported_host_error_message(label.as_deref(), &event.message)
-            );
-            error_state.unconfirm_composer_redirects(&event.host_id);
+            if error_state.connection_statuses.with_untracked(|statuses| {
+                matches!(
+                    statuses.get(&event.host_id),
+                    Some(ConnectionStatus::Connected)
+                )
+            }) {
+                // Host errors include failed voice operations on a still-live stream.
+                crate::components::header::report_user_error(reported_host_error_message(
+                    label.as_deref(),
+                    &event.message,
+                ));
+                return;
+            }
             error_state.connection_statuses.update(|statuses| {
                 statuses.insert(event.host_id, ConnectionStatus::Error(event.message));
             });
@@ -1476,6 +1484,7 @@ async fn connect_host_attempt(state: AppState, host_id: String, epoch: u64) {
         return;
     }
 
+    state.unconfirm_composer_submissions(&host_id);
     state.prepare_host_refresh(&host_id);
 
     // The native router replaces any existing connection for this host

@@ -5771,6 +5771,7 @@ async fn immediate_entry_waits_for_native_registration_publication() {
         .human_input(
             &input_stream,
             protocol::HumanInputPayload {
+                request_status: false,
                 id: protocol::HumanInputId("entry-held-delivery".into()),
                 action: protocol::HumanInputAction::InterruptAndSend,
                 input: protocol::SendMessagePayload {

@@ -4,15 +4,15 @@ use std::path::{Component, Path};
 use std::time::Instant;
 
 use protocol::{
-    AgentId, DiffContextMode, FrameKind, MessageOrigin, Project, ProjectDiffScope,
-    ProjectGitDiffFile, ProjectGitDiffLine, ProjectGitDiffLineKind, ProjectGitDiffPayload,
-    ProjectPath, ProjectReadDiffPayload, ProjectRootPath, Review, ReviewActionPayload,
-    ReviewAiReviewerState, ReviewAiReviewerStatus, ReviewAnchor, ReviewAnchorStatus,
-    ReviewBootstrapPayload, ReviewComment, ReviewCommentId, ReviewCommentSource,
-    ReviewDiffSelection, ReviewDiffSide, ReviewErrorCode, ReviewErrorContext, ReviewErrorPayload,
-    ReviewEventPayload, ReviewFileCommentCount, ReviewFileSnapshot, ReviewId, ReviewLocation,
-    ReviewStatus, ReviewSubmitTarget, ReviewSuggestedComment, ReviewSuggestionId,
-    ReviewSuggestionState, ReviewSummaryScope, ReviewTarget, SendMessagePayload, StreamPath,
+    AgentId, DiffContextMode, FrameKind, Project, ProjectDiffScope, ProjectGitDiffFile,
+    ProjectGitDiffLine, ProjectGitDiffLineKind, ProjectGitDiffPayload, ProjectPath,
+    ProjectReadDiffPayload, ProjectRootPath, Review, ReviewActionPayload, ReviewAiReviewerState,
+    ReviewAiReviewerStatus, ReviewAnchor, ReviewAnchorStatus, ReviewBootstrapPayload,
+    ReviewComment, ReviewCommentId, ReviewCommentSource, ReviewDiffSelection, ReviewDiffSide,
+    ReviewErrorCode, ReviewErrorContext, ReviewErrorPayload, ReviewEventPayload,
+    ReviewFileCommentCount, ReviewFileSnapshot, ReviewId, ReviewLocation, ReviewStatus,
+    ReviewSubmitTarget, ReviewSuggestedComment, ReviewSuggestionId, ReviewSuggestionState,
+    ReviewSummaryScope, ReviewTarget, StreamPath,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -48,10 +48,8 @@ impl ReviewDeliveryOutcome {
 }
 
 pub(crate) struct ReviewDeliveryRequest {
-    pub review_id: ReviewId,
-    pub project_id: protocol::ProjectId,
     pub target: ReviewSubmitTarget,
-    pub payload: SendMessagePayload,
+    pub bundle: ReviewFeedbackBundle,
     pub reply: oneshot::Sender<ReviewDeliveryOutcome>,
 }
 
@@ -1241,7 +1239,7 @@ impl ReviewState {
             comment_count = self.review.comments.len(),
             suggestion_count = self.review.suggestions.len(),
             ai_reviewer_status = self.review.ai_reviewer.status.status_label(),
-            target = ?target,
+            new_agent = matches!(target, ReviewSubmitTarget::NewAgent { .. }),
             "submit review requested"
         );
         if !self.ensure_draft(&conn, context.clone()).await {
@@ -1320,16 +1318,8 @@ impl ReviewState {
             .await;
             return;
         }
-        let payload = match self.submit_payload() {
-            Ok(payload) => {
-                tracing::debug!(
-                    review_id = %self.review.id,
-                    message_len = payload.message.len(),
-                    images_count = payload.images.as_ref().map_or(0, Vec::len),
-                    "built submitted review delivery payload"
-                );
-                payload
-            }
+        let bundle = match ReviewFeedbackBundle::from_review(&self.review) {
+            Ok(bundle) => bundle,
             Err(message) => {
                 tracing::warn!(
                     review_id = %self.review.id,
@@ -1351,10 +1341,8 @@ impl ReviewState {
         let (reply, response) = oneshot::channel();
         let operation = Uuid::new_v4();
         let request = ReviewDeliveryRequest {
-            review_id: self.review.id.clone(),
-            project_id: self.review.project_id.clone(),
             target,
-            payload,
+            bundle,
             reply,
         };
         self.pending_delivery = Some((operation, conn));
@@ -1954,19 +1942,6 @@ impl ReviewState {
             "marked review bundle consumed"
         );
         self.notify_project_changed();
-    }
-
-    fn submit_payload(&self) -> Result<SendMessagePayload, String> {
-        let bundle = ReviewFeedbackBundle::from_review(&self.review)?;
-        let message = bundle.render_markdown();
-        Ok(SendMessagePayload {
-            message,
-            images: None,
-            origin: Some(MessageOrigin::Review {
-                review_id: self.review.id.clone(),
-            }),
-            tool_response: None,
-        })
     }
 
     async fn reset_for_clean_working_tree(&mut self, conn: Option<&ConnectionId>) {
@@ -3199,7 +3174,10 @@ fn validate_selection_target(review: &Review, location: &ReviewLocation) -> Resu
     }
 }
 
-fn find_file<'a>(review: &'a Review, location: &ReviewLocation) -> Option<&'a ProjectGitDiffFile> {
+pub(super) fn find_file<'a>(
+    review: &'a Review,
+    location: &ReviewLocation,
+) -> Option<&'a ProjectGitDiffFile> {
     let expected_scope = match location.target {
         ReviewTarget::UnstagedDiff => ProjectDiffScope::Unstaged,
         ReviewTarget::StagedDiff => ProjectDiffScope::Staged,

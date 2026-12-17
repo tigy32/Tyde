@@ -725,38 +725,30 @@ pub fn open_project_path_for(
     project_id: ProjectId,
     path: ProjectPath,
 ) -> Option<TabId> {
+    open_project_path_for_navigation(state, host_id, project_id, path, None)
+}
+
+pub(crate) fn open_project_path_for_navigation(
+    state: &AppState,
+    host_id: String,
+    project_id: ProjectId,
+    path: ProjectPath,
+    navigation: Option<PendingFileNavigation>,
+) -> Option<TabId> {
     let destination = state
         .center_zone
         .with_untracked(|center_zone| center_zone.resolve(OpenTarget::Focused));
-    let key = FileResourceKey {
-        host_id: host_id.clone(),
-        project_id: project_id.clone(),
-        path: path.clone(),
-    };
-    if let Some((_, tab)) = state.resolve_file_occurrence(&key, destination) {
-        state.activate_tab(tab);
-        return Some(tab);
-    }
-    if state
-        .open_files
-        .with_untracked(|files| files.contains_key(&key))
-    {
-        let label = file_label(state, &key);
-        return state.open_tab_in(destination, TabContent::File { key }, label, true);
-    }
-    if state.host_stream_untracked(&host_id).is_none() {
-        log::error!("open_project_path_for: host stream missing");
-        return None;
-    }
-    state.record_pending_file_open(
-        key,
-        PendingFileOpen::Open {
-            destination: PendingOpenDestination::new(destination),
-            navigation: None,
+    open_file_resource_in(
+        state,
+        FileResourceKey {
+            host_id,
+            project_id,
+            path,
         },
-    );
-    send_read_and_subscribe(host_id, project_id.0, path);
-    None
+        destination,
+        navigation,
+        false,
+    )
 }
 
 pub fn open_project_path_at(state: &AppState, path: ProjectPath, target: OpenTarget) {
@@ -811,11 +803,26 @@ fn open_project_path_in_mode(
         return None;
     };
 
-    let key = FileResourceKey {
-        host_id: active_project.host_id.clone(),
-        project_id: active_project.project_id.clone(),
-        path: path.clone(),
-    };
+    open_file_resource_in(
+        state,
+        FileResourceKey {
+            host_id: active_project.host_id,
+            project_id: active_project.project_id,
+            path,
+        },
+        destination,
+        navigation,
+        duplicate_loaded,
+    )
+}
+
+fn open_file_resource_in(
+    state: &AppState,
+    key: FileResourceKey,
+    destination: PaneId,
+    navigation: Option<PendingFileNavigation>,
+    duplicate_loaded: bool,
+) -> Option<TabId> {
     if let Some(tab) = state.file_occurrence_in(destination, &key) {
         state.activate_tab(tab);
         if let Some(navigation) = navigation {
@@ -857,28 +864,24 @@ fn open_project_path_in_mode(
         return tab;
     }
 
-    let Some(_host_stream) = state.host_stream_untracked(&active_project.host_id) else {
-        log::error!("open_project_path: host stream missing");
+    if state.host_stream_untracked(&key.host_id).is_none() {
+        crate::components::header::report_user_error("Cannot open file: host is disconnected.");
         return None;
-    };
+    }
 
     state.record_pending_file_open(
-        key,
+        key.clone(),
         PendingFileOpen::Open {
             destination: PendingOpenDestination::new(destination),
             navigation,
         },
     );
 
-    let perf_key = format!("file:{}", path.relative_path);
+    let perf_key = format!("file:{}", key.path.relative_path);
     crate::perf::mark_start(&perf_key);
     crate::perf::log_phase("file_open", "click", &perf_key, "");
 
-    send_read_and_subscribe(
-        active_project.host_id.clone(),
-        active_project.project_id.0.clone(),
-        path,
-    );
+    send_read_and_subscribe(key.host_id, key.project_id.0, key.path);
     None
 }
 

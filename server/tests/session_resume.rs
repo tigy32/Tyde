@@ -3519,8 +3519,17 @@ async fn resume_replay_waits_for_boundary_without_local_deadline() {
         let source = fixture
             .spawn_scripted(
                 "delayed replay",
-                MockScript::one(MockTurn::text("completed history"))
-                    .with_controlled_resume_replay(&replay),
+                MockScript::one(MockTurn::text("completed history").starting_with_tasks(
+                    protocol::TaskList {
+                        title: "Saved tasks".to_owned(),
+                        tasks: vec![protocol::Task {
+                            id: 1,
+                            description: "Review the changes".to_owned(),
+                            status: protocol::TaskStatus::Completed,
+                        }],
+                    },
+                ))
+                .with_controlled_resume_replay(&replay),
             )
             .await;
         fixture.finish_turn(&source).await;
@@ -3569,6 +3578,14 @@ async fn resume_replay_waits_for_boundary_without_local_deadline() {
                 .iter()
                 .any(|event| matches!(event, AgentBootstrapEvent::AgentError(_))),
             "elapsed local replay time must not produce a backend failure"
+        );
+        assert!(
+            bootstrap.events.iter().any(|event| matches!(event,
+                AgentBootstrapEvent::ChatEvent(ChatEvent::TaskUpdate(tasks))
+                    if tasks.title == "Saved tasks" && tasks.tasks.len() == 1
+                        && matches!(tasks.tasks[0].status, protocol::TaskStatus::Completed)
+            )),
+            "resume must restore the task list even when the journal contains the same update"
         );
         assert_bootstrap_has_no_prior_history_indicator(&bootstrap);
         let messages = bootstrap_message_contents(&bootstrap);
@@ -7283,53 +7300,6 @@ async fn restart_during_turn_admission_continues_the_admitted_turn() {
     assert_eq!(inputs[0].origin, Some(MessageOrigin::HostRestart));
 }
 
-async fn record_claude_quota(fixture: &Fixture, used: u8) {
-    use protocol::{
-        BackendCapacityState, CapacityBucket, CapacityBucketId, CapacityCoverage, CapacityMeasure,
-        CapacityReport, CapacityReset, CapacityScope, CapacitySource, CapacityWindow,
-        ClaudeLimitType, ValueProvenance,
-    };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("wall clock")
-        .as_millis() as u64;
-    fixture
-        .host_for_test()
-        .record_backend_capacity_for_test(
-            BackendKind::Claude,
-            BackendCapacityState::Known {
-                report: CapacityReport {
-                    source: CapacitySource::ClaudeControlUsage,
-                    observed_at_ms: None,
-                    plan: None,
-                    buckets: vec![CapacityBucket {
-                        id: CapacityBucketId::Claude {
-                            limit: ClaudeLimitType::FiveHour,
-                        },
-                        label: "Five hour".to_owned(),
-                        measure: CapacityMeasure::UsedPercent {
-                            used_percent: used,
-                            remaining_percent: 100 - used,
-                            provenance: ValueProvenance {
-                                vendor_reported: true,
-                            },
-                        },
-                        scope: CapacityScope::Account,
-                        window: CapacityWindow::Rolling {
-                            duration_minutes: 5 * 60,
-                        },
-                        reset: CapacityReset::At {
-                            at_ms: now_ms + 5 * 60 * 60 * 1000,
-                        },
-                        status: None,
-                    }],
-                    coverage: CapacityCoverage::AllVendorBuckets,
-                },
-            },
-        )
-        .await;
-}
-
 /// A restored turn held by a usage pause is continued when the pause lifts,
 /// before the messages the user had queued behind it.
 #[tokio::test]
@@ -7370,7 +7340,7 @@ async fn usage_hold_releases_the_restart_continuation_before_the_queue() {
     let restored = restored_descriptor(&mut fixture, &bootstrap, &session).await;
     let stream = restored.instance_stream.clone();
     replay.wait_until_started().await;
-    record_claude_quota(&fixture, 95).await;
+    fixture::record_claude_quota(&fixture, 95).await;
     // The mailbox round trip makes the actor take one more turn of its loop,
     // which is where it adopts the quota reading and pauses.
     fixture.mock_by_id(&restored.agent_id).await;
@@ -7394,7 +7364,7 @@ async fn usage_hold_releases_the_restart_continuation_before_the_queue() {
         "the usage pause holds the continuation and the queue"
     );
 
-    record_claude_quota(&fixture, 2).await;
+    fixture::record_claude_quota(&fixture, 2).await;
     let observation =
         Observation::observe_until(&mut fixture, std::slice::from_ref(&stream), |observation| {
             observation.stream(&stream).settled_after("queued second")
@@ -9290,7 +9260,7 @@ async fn quota_queued_message_on_idle_agent_is_not_continued_after_restart() {
     .await;
     fixture.finish_turn(&agent).await;
     let agent_id = agent.new_agent.agent_id.clone();
-    record_claude_quota(&fixture, 95).await;
+    fixture::record_claude_quota(&fixture, 95).await;
     fixture.mock_by_id(&agent_id).await;
     let refused = agent_control_delivery(
         &fixture,

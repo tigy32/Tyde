@@ -502,6 +502,17 @@ pub fn DiffView(
     let historical = !matches!(revision, ProjectDiffRevision::WorkingTree);
     let content_host_id = (!historical).then(|| host_id.clone()).flatten();
     let content_project_id = (!historical).then(|| project_id.clone()).flatten();
+    if let (Some(tab), Some(key)) = (tab_id, diff_key.clone()) {
+        let pending = state.pending_diff_line;
+        let errors = state.diff_request_errors;
+        Effect::new(move |_| {
+            if pending.get().is_some_and(|(target, ..)| target == tab)
+                && errors.with(|errors| errors.contains_key(&key))
+            {
+                pending.set(None);
+            }
+        });
+    }
     let error_state = state.clone();
     let error_key = diff_key.clone();
     let diff_error = move || {
@@ -1623,7 +1634,12 @@ fn DiffContent(
     let windowed = Memo::new(move |_| layout.get().windowed);
     let restored_initial_scroll = std::rc::Rc::new(std::cell::Cell::new(false));
     let restored_for_find = restored_initial_scroll.clone();
-    let layout_published = RwSignal::new(false);
+    // The Markdown placeholder, hunks, and full source can each publish a
+    // different layout in the same tab. Only scroll against measured rows.
+    let measured_layout = RwSignal::new(None::<Arc<DiffLayout>>);
+    let layout_published = Memo::new(move |_| {
+        measured_layout.with(|measured| measured.as_ref() == Some(&layout.get()))
+    });
     let reveal = move |index: usize| {
         if !layout_published.get() {
             return false;
@@ -1650,6 +1666,84 @@ fn DiffContent(
         }
         revealed
     };
+    if !diff.pending
+        && let (Some(tab), Some(ctx)) = (tab_id, expand.clone())
+    {
+        let state = state.clone();
+        let base_files = base_files.clone();
+        let reveal = reveal.clone();
+        Effect::new(move |_| {
+            let Some((target, side, number)) = state.pending_diff_line.get() else {
+                return;
+            };
+            if tab != target {
+                return;
+            }
+            if markdown_view.get() == MarkdownView::Rendered && base_files.iter().any(markdown_file)
+            {
+                markdown_view.set(MarkdownView::Source);
+                return;
+            }
+            let files = expanded_files.get();
+            if let [entry] = files.as_slice() {
+                match &entry.markdown {
+                    MarkdownDisplay::Loading => return,
+                    MarkdownDisplay::Error(message) => {
+                        state.pending_diff_line.set(None);
+                        crate::components::header::report_user_error(message.clone());
+                        return;
+                    }
+                    MarkdownDisplay::Source | MarkdownDisplay::Document => {}
+                }
+            }
+            if let Some(index) = source_line_index(&files, &ctx.key.path, side, number) {
+                if reveal(index) {
+                    state.pending_diff_line.set(None);
+                }
+                return;
+            }
+            // Reviews can anchor context that the current hunk view omits.
+            if context_mode == DiffContextMode::Hunks
+                && let [entry] = files.as_slice()
+                && entry.ui.expandable
+                && !expansions.with(|regions| regions.contains_key(&entry.file.relative_path))
+            {
+                // A failed read leaves the displayed hunks unchanged. Observe
+                // its status independently of the memo that builds those rows.
+                match expand_status.get() {
+                    DiffExpandStatus::Idle => {
+                        request_expand_source(&state, &ctx);
+                        return;
+                    }
+                    DiffExpandStatus::Pending => return,
+                    DiffExpandStatus::Failed(error) => {
+                        state.pending_diff_line.set(None);
+                        crate::components::header::report_user_error(error);
+                        return;
+                    }
+                    DiffExpandStatus::Ready => {
+                        let target = ExpandTarget::All {
+                            path: entry.file.relative_path.clone(),
+                        };
+                        if expand_source.with_untracked(|source| {
+                            apply_expand_action(
+                                &base_files,
+                                source.as_ref().expect("ready context read"),
+                                expansions,
+                                &target,
+                            )
+                        }) {
+                            return;
+                        }
+                    }
+                }
+            }
+            state.pending_diff_line.set(None);
+            crate::components::header::report_user_error(
+                "The reviewed line is not available in this diff.",
+            );
+        });
+    }
     // A source row can be outside the virtual window at the document's
     // pixel offset. Bring a draft back by source coordinate, as Find does.
     if let Some(review) = &decorations.review
@@ -1676,22 +1770,7 @@ fn DiffContent(
             if !crate::markdown::is_markdown_path(&draft.location.relative_path) {
                 return;
             }
-            let index = files
-                .iter()
-                .flat_map(|entry| {
-                    entry
-                        .source_hunks()
-                        .iter()
-                        .flat_map(|h| &h.lines)
-                        .map(|line| (&entry.file.relative_path, line))
-                })
-                .position(|(path, line)| {
-                    *path == draft.location.relative_path
-                        && match side {
-                            ReviewDiffSide::Old => line.old_line_number == Some(end_line),
-                            ReviewDiffSide::New => line.new_line_number == Some(end_line),
-                        }
-                });
+            let index = source_line_index(&files, &draft.location.relative_path, side, end_line);
             let Some(index) = index else { return };
             let reveal = reveal.clone();
             leptos::task::spawn_local_scoped_with_cancellation(async move {
@@ -1931,7 +2010,7 @@ fn DiffContent(
     // The first layout uses estimated spacer heights. Publish their measured
     // replacements without depending on a later ResizeObserver paint.
     Effect::new(move |_| {
-        layout.track();
+        let measured = layout.get();
         line_height.track();
         viewport_height.track();
         window_body_ref.track();
@@ -1941,8 +2020,8 @@ fn DiffContent(
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             leptos::task::tick().await;
             scroll_ctx.measure_body();
-            if !layout_published.get_untracked() {
-                layout_published.set(true);
+            if measured_layout.with_untracked(|previous| previous.as_ref() != Some(&measured)) {
+                measured_layout.set(Some(measured));
             }
         });
     });
@@ -4335,6 +4414,30 @@ impl ExpandedDiffFile {
     }
 }
 
+fn source_line_index(
+    files: &[ExpandedDiffFile],
+    path: &str,
+    side: ReviewDiffSide,
+    number: u32,
+) -> Option<usize> {
+    files
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .source_hunks()
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .map(|line| (&entry.file.relative_path, line))
+        })
+        .position(|(file, line)| {
+            file == path
+                && match side {
+                    ReviewDiffSide::Old => line.old_line_number == Some(number),
+                    ReviewDiffSide::New => line.new_line_number == Some(number),
+                }
+        })
+}
+
 impl FileExpandUi {
     /// Whether a boundary row belongs below this file's last hunk.
     fn shows_trailing_boundary(&self, context_mode: DiffContextMode) -> bool {
@@ -6468,6 +6571,259 @@ mod wasm_tests {
             .dyn_into::<HtmlElement>()
             .unwrap()
             .click();
+    }
+
+    #[wasm_bindgen_test]
+    async fn sent_review_links_reveal_the_reviewed_source_and_surface_failures() {
+        use crate::components::file_view::FileView;
+        use crate::components::header::{Header, reset_user_notice_for_tests};
+        use crate::components::review_view::sent_review;
+        use crate::state::{ActiveAgentRef, FileResourceKey, OpenFile, TabContent};
+        use protocol::{ReviewFeedbackComment, ReviewTarget};
+
+        ensure_styles_loaded();
+        let _guard = crate::wasm_test_support::TauriBridgeGuard::install();
+        install_send_stub();
+        reset_user_notice_for_tests();
+        crate::dispatch::reset_inbound_state_for_host("h");
+        let container = make_container();
+        let state = AppState::new();
+        let mounted = state.clone();
+        let mut file = expand_full_file_for(1000, &[]);
+        let hunk = &mut file.hunks[0];
+        hunk.new_start = 0;
+        hunk.new_count = 0;
+        for line in &mut hunk.lines {
+            line.kind = ProjectGitDiffLineKind::Removed;
+            line.new_line_number = None;
+        }
+        let mut draft = draft_review_for("draft", "p", "guide.md", 750, "Current thread");
+        draft.comments[0].location.root = expand_root();
+        let markdown = draft.comments[0].location.clone();
+        state.review_summaries.update(|summaries| {
+            summaries.insert(draft.project_id.clone(), vec![summary_for(&draft)]);
+        });
+        state.reviews.update(|reviews| {
+            reviews.insert(draft.id.clone(), draft);
+        });
+        let mut removed = markdown.clone();
+        removed.relative_path = EXPAND_PATH.to_owned();
+        removed.anchor = protocol::ReviewAnchor::LineRange {
+            side: ReviewDiffSide::Old,
+            start_line: 750,
+            end_line: 750,
+        };
+        let mut regular = markdown.clone();
+        regular.relative_path = "notes.txt".to_owned();
+        regular.target = ReviewTarget::RegularFile {
+            revision: "submitted".to_owned(),
+        };
+        let path = protocol::ProjectPath {
+            root: expand_root(),
+            relative_path: regular.relative_path.clone(),
+        };
+        state.open_files.update(|files| {
+            files.insert(
+                FileResourceKey {
+                    host_id: "h".to_owned(),
+                    project_id: ProjectId("p".to_owned()),
+                    path: path.clone(),
+                },
+                OpenFile {
+                    path,
+                    version: protocol::ProjectFileVersion(2),
+                    contents: Some("Shortened file".to_owned()),
+                    is_binary: false,
+                    missing: false,
+                },
+            );
+        });
+        let mut full = expand_full_file_for(1000, &[4]);
+        full.relative_path = markdown.relative_path.clone();
+        let excerpt = full.hunks[0]
+            .lines
+            .iter()
+            .find(|line| line.new_line_number == Some(750))
+            .unwrap();
+        let feedback = protocol::ReviewFeedback {
+            project_id: ProjectId("p".to_owned()),
+            backend_kind: protocol::BackendKind::Codex,
+            instructions: None,
+            comments: vec![
+                ReviewFeedbackComment {
+                    body: "Keep this line.".to_owned(),
+                    location: removed,
+                    excerpt: vec![hunk.lines[749].clone()],
+                },
+                ReviewFeedbackComment {
+                    body: "Clarify the guide.".to_owned(),
+                    location: markdown,
+                    excerpt: vec![excerpt.clone()],
+                },
+                ReviewFeedbackComment {
+                    body: "Update these notes.".to_owned(),
+                    location: regular,
+                    excerpt: vec![excerpt.clone()],
+                },
+            ],
+        };
+        let handle = mount_to(container.clone(), move || {
+            let zone = mounted.center_zone;
+            mounted.diff_view_mode.set(DiffViewMode::Unified);
+            mounted.diff_context_mode.set(DiffContextMode::Hunks);
+            provide_context(mounted);
+            let owner = RwSignal::new(Some(ActiveAgentRef {
+                host_id: "h".to_owned(),
+                agent_id: protocol::AgentId("author".to_owned()),
+            }));
+            view! {
+                <Header />
+                {sent_review(feedback, owner.into())}
+                {move || {
+                    let tab = zone.with(|zone| zone.active_tab().cloned())?;
+                    match tab.content {
+                        TabContent::Diff { host_id, project_id, root, scope, revision, path } =>
+                            Some(view! { <ReviewableDiffView tab_id=tab.id host_id=host_id project_id=project_id
+                                root=root scope=scope revision=revision path=path /> }.into_any()),
+                        TabContent::File { key } => Some(view! { <FileView tab_id=tab.id key=key /> }.into_any()),
+                        _ => None,
+                    }
+                }}
+            }
+        });
+        next_tick().await;
+        let open = || {
+            click_in(
+                &container,
+                "button[aria-label^='Open '][aria-label*='old L750']",
+            )
+        };
+        open();
+        next_tick().await;
+        let answer = |seq, request_id, context_mode, file: ProjectGitDiffFile| {
+            let payload = ProjectGitDiffPayload {
+                request_id,
+                root: expand_root(),
+                scope: ProjectDiffScope::Unstaged,
+                revision: ProjectDiffRevision::WorkingTree,
+                path: Some(file.relative_path.clone()),
+                context_mode,
+                files: vec![file],
+            };
+            let envelope = protocol::Envelope::from_payload(
+                StreamPath("/project/p".to_owned()),
+                FrameKind::ProjectGitDiff,
+                seq,
+                &payload,
+            )
+            .unwrap();
+            crate::dispatch::dispatch_envelope(&state, "h", envelope);
+        };
+        let hunks = DiffContextMode::Hunks;
+        answer(0, sole_expand_request().request_id, hunks, file.clone());
+        next_tick().await;
+        let port = diff_scrollport(&container);
+        let viewport = port.get_bounding_client_rect();
+        let linked = container
+            .query_selector("[data-anchor-old-line='750']")
+            .unwrap()
+            .expect("reviewed deletion mounted in the virtual window")
+            .get_bounding_client_rect();
+        assert!(linked.top() >= viewport.top() && linked.bottom() <= viewport.bottom());
+        port.set_scroll_top(0);
+        port.dispatch_event(&web_sys::Event::new("scroll").unwrap())
+            .unwrap();
+        next_tick().await;
+        answer(1, None, hunks, file);
+        next_tick().await;
+        assert_eq!(
+            diff_scrollport(&container).scroll_top(),
+            0,
+            "refresh must not jump back"
+        );
+
+        install_send_stub();
+        open();
+        next_tick().await;
+        let request = sole_expand_request();
+        js_sys::eval(
+            r#"(() => {
+                const invoke = window.__TAURI__.core.invoke;
+                window.__TAURI__.core.invoke = (cmd, args) => {
+                    if (cmd === "send_host_line" && JSON.parse(args.line).payload.out_of_band) {
+                        return new Promise((_, reject) => window.__TAURI__.rejectContext = reject);
+                    }
+                    return invoke(cmd, args);
+                };
+            })()"#,
+        )
+        .unwrap();
+        answer(
+            2,
+            request.request_id,
+            hunks,
+            expand_base_file_for(1000, &[4]),
+        );
+        next_tick().await;
+        js_sys::eval("window.__TAURI__.rejectContext('Context read failed')")
+            .expect("out-of-band context read requested");
+        next_tick().await;
+        wasm_bindgen_test::console_log!(
+            "Review link after context failure: pending={}, outstanding reads={}, failed reads={}",
+            state.pending_diff_line.get_untracked().is_some(),
+            state
+                .diff_expand_request_ids
+                .with_untracked(|ids| ids.len()),
+            state.diff_expand_sources.with_untracked(|sources| sources
+                .values()
+                .filter(|source| source.error.is_some())
+                .count())
+        );
+        let notice = || {
+            container
+                .query_selector("[role=alert]")
+                .unwrap()
+                .expect("visible navigation error")
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+                .inner_text()
+        };
+        let error = notice();
+        assert!(
+            error.contains("Context read failed"),
+            "context error not reported; missing-line notice={}, length={}",
+            error.contains("not available"),
+            error.len()
+        );
+        click_in(&container, "[aria-label='Dismiss notice']");
+        install_send_stub();
+        click_in(&container, "button[aria-label^='Open guide.md']");
+        next_tick().await;
+        let mut base = expand_base_file_for(1000, &[4]);
+        base.relative_path = full.relative_path.clone();
+        let read = sole_expand_request();
+        install_send_stub();
+        answer(3, read.request_id, hunks, base);
+        next_tick().await;
+        assert!(container.query_selector("[role=alert]").unwrap().is_none());
+        let context = sole_expand_request();
+        assert!(context.out_of_band && context.context_mode == DiffContextMode::FullFile);
+        answer(4, context.request_id, context.context_mode, full);
+        next_tick().await;
+        let viewport = diff_scrollport(&container).get_bounding_client_rect();
+        let linked = new_side_row(&container, 750)
+            .unwrap()
+            .get_bounding_client_rect();
+        assert!(linked.top() >= viewport.top() && linked.bottom() <= viewport.bottom());
+        assert!(container.inner_text().contains("Current thread"));
+
+        click_in(&container, "button[aria-label^='Open notes.txt']");
+        next_tick().await;
+        assert!(container.inner_text().contains("Shortened file"));
+        assert!(notice().contains("Line 750 is not available"));
+        drop(handle);
+        container.remove();
+        reset_user_notice_for_tests();
     }
 
     /// Full expansion flow over a diff with two separated hunks: reveal a

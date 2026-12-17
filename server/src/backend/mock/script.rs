@@ -663,10 +663,16 @@ impl MockTurn {
     }
 
     pub fn text_completion_after_gate(text: impl Into<String>, gate: &MockGateHandle) -> Self {
-        let mut steps = text_steps(text.into(), TextShape::default());
+        Self::text(text).with_gate_before_stream_end(gate)
+    }
+
+    pub fn with_gate_before_stream_end(mut self, gate: &MockGateHandle) -> Self {
+        let MockTurnBody::Steps(steps) = &mut self.body else {
+            panic!("completion gate requires a scripted turn");
+        };
         let position = steps.iter().position(|step| matches!(step, MockStep::Emit(event) if matches!(&**event, BackendEvent::Chat(protocol::ChatEvent::StreamEnd(_))))).expect("text completion boundary");
         steps.insert(position, MockStep::Gate(gate.gate()));
-        Self::done(steps)
+        self
     }
 
     pub fn gated_text(text: impl Into<String>, gate: &MockGateHandle) -> Self {
@@ -1465,22 +1471,19 @@ impl MockTurn {
         ])
     }
 
-    pub fn starting_with_goal(mut self, goal: protocol::NativeGoal) -> Self {
-        match &mut self.body {
-            MockTurnBody::Steps(steps) => steps.insert(
-                0,
-                MockStep::emit(crate::backend::BackendEvent::Chat(
-                    protocol::ChatEvent::GoalChanged(Some(goal)),
-                )),
-            ),
-            MockTurnBody::RenderedEcho(_)
-            | MockTurnBody::RenderedTextForInput { .. }
-            | MockTurnBody::RenderedHistoryJoin
-            | MockTurnBody::RenderedWorkspaceRoots
-            | MockTurnBody::RenderedLaunchBinding(_) => {
-                panic!("goal state requires a frozen turn")
-            }
-        }
+    pub fn starting_with_tasks(self, tasks: protocol::TaskList) -> Self {
+        self.starting_with_snapshot(protocol::ChatEvent::TaskUpdate(tasks))
+    }
+
+    pub fn starting_with_goal(self, goal: protocol::NativeGoal) -> Self {
+        self.starting_with_snapshot(protocol::ChatEvent::GoalChanged(Some(goal)))
+    }
+
+    fn starting_with_snapshot(mut self, snapshot: protocol::ChatEvent) -> Self {
+        let MockTurnBody::Steps(steps) = &mut self.body else {
+            panic!("initial snapshot requires a frozen turn");
+        };
+        steps.insert(0, MockStep::emit(BackendEvent::Chat(snapshot)));
         self
     }
 

@@ -453,6 +453,14 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                     payload.operation, payload.stream, payload.message
                 );
                 log::error!("command error on {host}: {message}");
+                if payload.request_kind == FrameKind::EditQueuedMessage
+                    && let Some(request_id) = payload.request_id
+                {
+                    state.command_errors_by_request.update(|errors| {
+                        errors.insert(request_id, payload.message);
+                    });
+                    return;
+                }
                 if matches!(
                     payload.request_kind,
                     FrameKind::SettingsWrite | FrameKind::SettingsRecordWrite

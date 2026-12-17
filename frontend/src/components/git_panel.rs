@@ -877,7 +877,7 @@ fn focus_history_option(event: &web_sys::KeyboardEvent, offset: i32) {
     }
 }
 
-fn short_oid(oid: &str) -> String {
+pub(crate) fn short_oid(oid: &str) -> String {
     oid.chars().take(8).collect()
 }
 
@@ -1526,7 +1526,11 @@ fn request_historical_diff(selection: HistoricalSelection, path: String, open: b
     request_diff(&state, key);
 }
 
-fn diff_label(root: &ProjectRootPath, path: &str, revision: &ProjectDiffRevision) -> String {
+pub(crate) fn diff_label(
+    root: &ProjectRootPath,
+    path: &str,
+    revision: &ProjectDiffRevision,
+) -> String {
     let kind = if matches!(revision, ProjectDiffRevision::CommittedRange { .. }) {
         "Committed "
     } else {
@@ -1931,7 +1935,7 @@ fn view_diff(root: ProjectRootPath, scope: ProjectDiffScope, path: String) {
     request_diff(&state, key);
 }
 
-fn request_diff(state: &AppState, key: DiffKey) {
+pub(crate) fn request_diff(state: &AppState, key: DiffKey) {
     let perf_key = format!("diff:{}:{}", key.root.0, key.path);
     crate::perf::mark_start(&perf_key);
     crate::perf::log_phase("diff_open", "click", &perf_key, "");

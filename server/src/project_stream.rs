@@ -4002,17 +4002,36 @@ pub(crate) fn ensure_json_payload_is_transportable(
     payload: &impl serde::Serialize,
     description: &str,
 ) -> Result<(), String> {
-    let mut length = SerializedLen(0);
-    serde_json::to_writer(&mut length, payload)
-        .map_err(|error| format!("failed to measure {description} response: {error}"))?;
-    if length.0 > DIFF_PAYLOAD_LIMIT_BYTES {
+    ensure_json_payload_with_reserve(payload, description, 0)
+}
+
+pub(crate) fn ensure_json_payload_with_reserve(
+    payload: &impl serde::Serialize,
+    description: &str,
+    reserved_bytes: usize,
+) -> Result<(), String> {
+    let (used, limit) = json_payload_budget(payload, description, reserved_bytes)?;
+    if used > limit {
         return Err(format!(
-            "{description} is too large to send: {} bytes exceeds the {DIFF_PAYLOAD_LIMIT_BYTES} byte \
-             limit for one response",
-            length.0
+            "{description} is too large to send: {used} bytes exceeds the {limit} byte \
+             limit for one response"
         ));
     }
     Ok(())
+}
+
+pub(crate) fn json_payload_budget(
+    payload: &impl serde::Serialize,
+    description: &str,
+    reserved_bytes: usize,
+) -> Result<(usize, usize), String> {
+    let mut length = SerializedLen(0);
+    serde_json::to_writer(&mut length, payload)
+        .map_err(|error| format!("failed to measure {description} response: {error}"))?;
+    Ok((
+        length.0,
+        DIFF_PAYLOAD_LIMIT_BYTES.saturating_sub(reserved_bytes),
+    ))
 }
 
 fn validate_pinned_oid(oid: &str) -> Result<(), String> {

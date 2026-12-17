@@ -197,19 +197,7 @@ pub async fn send_composer_owned(
     payload: &protocol::HumanInputPayload,
     custody: crate::recovery::InputCustody,
 ) -> Result<Accepted, SendFrameError> {
-    let kind = match payload.action {
-        protocol::HumanInputAction::Send => FrameKind::SendMessage,
-        protocol::HumanInputAction::Steer => FrameKind::SteerMessage,
-        protocol::HumanInputAction::InterruptAndSend => FrameKind::HumanInput,
-    };
-    let result = if kind == FrameKind::HumanInput {
-        submit(host, stream, kind, payload, None, Some(custody)).await?
-    } else {
-        submit(host, stream, kind, &payload.input, None, Some(custody)).await?
-    };
-    result.ok_or_else(|| {
-        SendFrameError::Encoding("Human input returned a binary-only completion".into())
-    })
+    send_frame_with_custody(host, stream, FrameKind::HumanInput, payload, Some(custody)).await
 }
 
 pub async fn send_frame_with_custody<T: Serialize>(

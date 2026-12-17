@@ -475,7 +475,9 @@ async fn initial_history_burst_survives_a_blocked_writer_losslessly() {
     use server::backend::mock::{MockScript, MockTurn};
 
     let mut fixture = Fixture::new().await;
-    let response = "r".repeat(2304 * 1024);
+    // The one-line activity preview no longer duplicates a whole reply.
+    // Keep the eight surviving streams above the same 64 MiB lane bound.
+    let response = "r".repeat(3 * 1024 * 1024);
     let mut agents = Vec::new();
     for index in 0..9 {
         let agent = fixture

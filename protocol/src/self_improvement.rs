@@ -19,6 +19,10 @@ pub enum HumanInputSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HumanInputPayload {
     pub id: HumanInputId,
+    /// Return an actor verdict to a composer that retains the draft until
+    /// acceptance. Interrupts and question answers always require a verdict.
+    #[serde(default)]
+    pub request_status: bool,
     pub action: HumanInputAction,
     pub input: SendMessagePayload,
 }

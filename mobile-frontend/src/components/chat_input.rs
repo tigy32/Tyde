@@ -50,6 +50,7 @@ struct QueuedRowRef {
 
 #[derive(Clone, Debug, PartialEq)]
 struct QueuedEditSubmission {
+    request_id: String,
     message: String,
     images: Vec<protocol::ImageData>,
     baseline_message: String,
@@ -761,11 +762,13 @@ fn save_queued_edit(
         return;
     }
 
+    let request_id = uuid::Uuid::new_v4().to_string();
     queued_edit.update(|current| {
         if let Some(current) = current {
             current.saving = true;
             current.admitted = false;
             current.submitted = Some(QueuedEditSubmission {
+                request_id: request_id.clone(),
                 message: draft.message.clone(),
                 images: draft.images.clone(),
                 baseline_message: current_entry.message.clone(),
@@ -777,6 +780,7 @@ fn save_queued_edit(
     let state = state.clone();
     let agent_ref = row.agent_ref.clone();
     let payload = protocol::EditQueuedMessagePayload {
+        request_id: Some(request_id.clone()),
         id: draft.id,
         message: draft.message,
         images: draft.images,
@@ -787,6 +791,10 @@ fn save_queued_edit(
                 if let Some(current) = current
                     && current.owner == agent_ref
                     && current.id == payload.id
+                    && current
+                        .submitted
+                        .as_ref()
+                        .is_some_and(|save| save.request_id == request_id)
                 {
                     current.admitted = true;
                 }
@@ -795,6 +803,10 @@ fn save_queued_edit(
                 if let Some(current) = current
                     && current.owner == agent_ref
                     && current.id == payload.id
+                    && current
+                        .submitted
+                        .as_ref()
+                        .is_some_and(|save| save.request_id == request_id)
                 {
                     current.saving = false;
                     current.admitted = false;
@@ -1521,6 +1533,7 @@ pub fn ChatInput() -> impl IntoView {
                     Some((active, stream)) => {
                         let payload = protocol::HumanInputPayload {
                             id: human_input_id.clone(),
+                            request_status: true,
                             action,
                             input: protocol::SendMessagePayload {
                                 message: text.clone(),
@@ -1529,9 +1542,7 @@ pub fn ChatInput() -> impl IntoView {
                                 tool_response: None,
                             },
                         };
-                        if action == protocol::HumanInputAction::InterruptAndSend {
-                            state.begin_human_admission(&active.as_agent_ref(), &human_input_id);
-                        }
+                        state.begin_human_admission(&active.as_agent_ref(), &human_input_id);
                         crate::send::send_composer_owned(
                             &active.local_host_id,
                             stream,
@@ -1688,11 +1699,13 @@ pub fn ChatInput() -> impl IntoView {
                     origin: None,
                     tool_response: None,
                 };
+                state.begin_human_admission(&active.as_agent_ref(), &submission.human_input_id);
                 let outcome = crate::send::send_composer_owned(
                     &active.local_host_id,
                     stream,
                     &protocol::HumanInputPayload {
                         id: submission.human_input_id.clone(),
+                        request_status: true,
                         action: protocol::HumanInputAction::Steer,
                         input: payload,
                     },
@@ -2150,6 +2163,22 @@ pub fn ChatInput() -> impl IntoView {
                     });
                     return;
                 };
+                if let Some(error) = confirmation_state.command_errors_by_request.with(|errors| {
+                    errors.get(&submitted.request_id).cloned()
+                }) {
+                    confirmation_state.command_errors_by_request.update(|errors| {
+                        errors.remove(&submitted.request_id);
+                    });
+                    queued_edit.update(|current| {
+                        if let Some(current) = current {
+                            current.saving = false;
+                            current.admitted = false;
+                            current.submitted = None;
+                            current.error = Some(error);
+                        }
+                    });
+                    return;
+                }
                 if entry.message == submitted.message && entry.images == submitted.images {
                     if draft.message == submitted.message && draft.images == submitted.images {
                         close_queued_edit(queued_edit, queued_edit_focus_return);
@@ -4467,7 +4496,7 @@ mod wasm_tests {
         );
     }
 
-    /// The same guard, on the other frame kind. `SendMessage` to a live agent does
+    /// The same guard, on the other frame kind. `HumanInput` to a live agent does
     /// not create an agent, but a double-tap still delivers the user's message
     /// twice — and a duplicate turn is a duplicate paid turn.
     #[wasm_bindgen_test]
@@ -4626,17 +4655,41 @@ mod wasm_tests {
         next_tick().await;
         let lines = crate::bridge::test_sent_lines();
         let queued: protocol::Envelope = serde_json::from_str(lines.last().unwrap()).unwrap();
-        assert_eq!(queued.kind, protocol::FrameKind::SendMessage);
-        assert_eq!(
-            queued
-                .parse_payload::<protocol::SendMessagePayload>()
-                .unwrap()
-                .message,
-            "keep this newer draft"
-        );
+        // A legacy SendMessage could only confirm transport. The action on
+        // the acknowledged frame must still enqueue, never steer or interrupt.
+        assert_eq!(queued.kind, protocol::FrameKind::HumanInput);
+        let queued: protocol::HumanInputPayload = queued.parse_payload().unwrap();
+        assert!(queued.request_status);
+        assert_eq!(queued.action, protocol::HumanInputAction::Send);
+        assert_eq!(queued.input.message, "keep this newer draft");
         crate::bridge::test_resolve_next_send();
         next_tick().await;
         next_tick().await;
+        crate::bridge::test_emit_send_outcome(
+            &host,
+            2,
+            crate::bridge::SubmissionTransportOutcome::TransportAcknowledged,
+        );
+        crate::dispatch::dispatch_envelope(
+            &state,
+            &host,
+            protocol::Envelope::from_payload(
+                protocol::StreamPath("/host/host-1".to_owned()),
+                protocol::FrameKind::HumanInputStatus,
+                1,
+                &protocol::HumanInputStatusPayload {
+                    agent_id: protocol::AgentId("agent-1".to_owned()),
+                    id: queued.id,
+                    status: protocol::HumanInputStatus::Refused {
+                        reason: "Review queue is full".to_owned(),
+                    },
+                },
+            )
+            .unwrap(),
+        );
+        next_tick().await;
+        assert!(container.inner_text().contains("Review queue is full"));
+        assert!(container.inner_text().contains("keep this newer draft"));
         let input = container
             .query_selector("[data-mobile-test='chat-input']")
             .unwrap()
@@ -4865,6 +4918,7 @@ mod wasm_tests {
                             message: "review follow-up".to_owned(),
                             images: Vec::new(),
                             origin: Some(protocol::MessageOrigin::Review {
+                                feedback: None,
                                 review_id: protocol::ReviewId("review-1".to_owned()),
                             }),
                         },
@@ -5346,14 +5400,48 @@ mod wasm_tests {
             .unwrap()
             .dyn_into()
             .unwrap();
+        let save = || {
+            container
+                .query_selector("[data-mobile-test='chat-input-queued-save']")
+                .unwrap()
+                .unwrap()
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+        };
+        set_queued_editor_value(&editor, "too large");
+        save().click();
+        next_tick().await;
+        let sent: protocol::Envelope =
+            serde_json::from_str(crate::bridge::test_sent_lines().last().unwrap()).unwrap();
+        let request: protocol::EditQueuedMessagePayload = sent.parse_payload().unwrap();
+        let refusal = protocol::Envelope::from_payload(
+            StreamPath("/host/queue-edit".to_owned()),
+            protocol::FrameKind::CommandError,
+            0,
+            &protocol::CommandErrorPayload {
+                workbench_reason: None,
+                context: None,
+                request_id: request.request_id,
+                stream: sent.stream,
+                request_kind: protocol::FrameKind::EditQueuedMessage,
+                operation: "edit_queued_message".to_owned(),
+                code: protocol::CommandErrorCode::Conflict,
+                message: "Queue size exceeded".to_owned(),
+                fatal: false,
+            },
+        )
+        .unwrap();
+        crate::dispatch::dispatch_envelope(
+            state_slot.borrow().as_ref().unwrap(),
+            &LocalHostId("host-race".to_owned()),
+            refusal,
+        );
+        next_tick().await;
+        assert!(container.inner_text().contains("Queue size exceeded"));
+        assert_eq!(editor.value(), "too large");
+        assert!(!save().has_attribute("disabled"));
         set_queued_editor_value(&editor, "submitted version");
-        container
-            .query_selector("[data-mobile-test='chat-input-queued-save']")
-            .unwrap()
-            .unwrap()
-            .dyn_into::<HtmlElement>()
-            .unwrap()
-            .click();
+        save().click();
         set_queued_editor_value(&editor, "newer mobile typing");
         next_tick().await;
 
@@ -5593,11 +5681,11 @@ mod wasm_tests {
         );
     }
 
-    /// Steer is one atomic `steer_message` frame carrying the draft. The server
+    /// Steer is one atomic `HumanInput` frame carrying the draft. The server
     /// decides whether the running turn absorbs it or has to be interrupted, so
     /// the client must never send its own Interrupt.
     #[wasm_bindgen_test]
-    async fn steer_sends_one_steer_message_frame_without_interrupt() {
+    async fn steer_sends_one_acknowledged_frame_without_interrupt() {
         let _guard = crate::bridge::test_capture_sends();
         let host = LocalHostId("host-1".to_owned());
         let agent_id = AgentId("agent-1".to_owned());
@@ -5665,9 +5753,13 @@ mod wasm_tests {
             .map(|line| serde_json::from_str(line).expect("sent frame json"))
             .collect();
         assert_eq!(frames.len(), 1, "Steer must emit exactly one frame");
-        assert_eq!(frames[0]["kind"], "steer_message");
+        assert_eq!(frames[0]["kind"], "human_input");
         assert_eq!(frames[0]["stream"], "/agent/agent-1/inst");
-        assert_eq!(frames[0]["payload"]["message"], "use the other parser");
+        let steer: protocol::HumanInputPayload =
+            serde_json::from_value(frames[0]["payload"].clone()).unwrap();
+        assert!(steer.request_status);
+        assert_eq!(steer.action, protocol::HumanInputAction::Steer);
+        assert_eq!(steer.input.message, "use the other parser");
         assert!(
             frames.iter().all(|frame| frame["kind"] != "interrupt"),
             "Steer must not send a client-side Interrupt"

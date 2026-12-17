@@ -183,6 +183,7 @@ async fn exit_plan_mode_tool_response_resumes_and_drains_queue() {
         .human_input(
             &agent.stream,
             protocol::HumanInputPayload {
+                request_status: false,
                 id: protocol::HumanInputId("invalid-interrupt-approval".to_owned()),
                 action: protocol::HumanInputAction::InterruptAndSend,
                 input: SendMessagePayload {
@@ -855,6 +856,7 @@ async fn pending_user_question_survives_bootstrap_past_history_tail_and_retires_
     drop(observer);
 
     let answer_input = |id: &str, answer: &str| protocol::HumanInputPayload {
+        request_status: false,
         id: protocol::HumanInputId(id.to_owned()),
         action: protocol::HumanInputAction::Send,
         input: SendMessagePayload {
@@ -1345,6 +1347,7 @@ async fn edit_queued_message_preserves_identity_order_and_origin() {
         .edit_queued_message(
             &agent.stream,
             EditQueuedMessagePayload {
+                request_id: None,
                 id: edited_id.clone(),
                 message: "edited A\nwith detail".to_owned(),
                 images: original_images.clone(),
@@ -1405,6 +1408,7 @@ async fn edit_queued_message_rejects_supervisor_origin_without_mutation() {
         .edit_queued_message(
             &agent.stream,
             EditQueuedMessagePayload {
+                request_id: None,
                 id: supervisor_id.clone(),
                 message: "client tried to overwrite supervisor".to_owned(),
                 images: Vec::new(),
@@ -1711,6 +1715,7 @@ async fn busy_replacement_write_failure_allows_same_input_retry() {
     )
     .unwrap();
     let input = protocol::HumanInputPayload {
+        request_status: false,
         id: protocol::HumanInputId("retry".to_owned()),
         action: protocol::HumanInputAction::InterruptAndSend,
         input: steer_payload("replace"),
@@ -1805,8 +1810,6 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
                 .then(MockTurn::text("queued A reply"))
                 .then(MockTurn::text("queued B reply"))
                 .then(MockTurn::text("idle reply"))
-                .then(MockTurn::text("paused queue reply"))
-                .then(MockTurn::text("persisted retry reply"))
                 .with_user_bubbles()
                 .with_mid_turn_steering()
                 .with_native_child_idle_gate(&stop),
@@ -1846,6 +1849,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         new_agent,
     };
     let startup_input = protocol::HumanInputPayload {
+        request_status: false,
         id: protocol::HumanInputId("mobile-starting".to_owned()),
         action: protocol::HumanInputAction::InterruptAndSend,
         input: SendMessagePayload {
@@ -1920,6 +1924,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     );
     assert_eq!(original.messages[1].message, "queued A");
     let replacement = protocol::HumanInputPayload {
+        request_status: false,
         id: protocol::HumanInputId("mobile-replacement".to_owned()),
         action: protocol::HumanInputAction::InterruptAndSend,
         input: SendMessagePayload {
@@ -2078,6 +2083,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         .unwrap();
     let interrupts_before = mock.unawaited_interrupt_requests();
     let turn_write_refusal = protocol::HumanInputPayload {
+        request_status: false,
         id: protocol::HumanInputId("mobile-turn-write-refusal".to_owned()),
         action: protocol::HumanInputAction::InterruptAndSend,
         input: steer_payload("refused without cancelling the turn"),
@@ -2114,6 +2120,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     drop(database);
 
     let abandoned = protocol::HumanInputPayload {
+        request_status: false,
         id: protocol::HumanInputId("replacement-abandoned-by-stop".to_owned()),
         action: protocol::HumanInputAction::InterruptAndSend,
         input: steer_payload("must not send this replacement"),
@@ -2141,6 +2148,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     // With idle still held, another replacement must take custody before the
     // gate opens, or the ordinary queue could start legitimately.
     let after_stop = protocol::HumanInputPayload {
+        request_status: false,
         id: protocol::HumanInputId("mobile-after-stop".to_owned()),
         action: protocol::HumanInputAction::InterruptAndSend,
         input: steer_payload("new prompt after Stop"),
@@ -2215,6 +2223,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         .human_input(
             &agent.stream,
             protocol::HumanInputPayload {
+                request_status: false,
                 id: protocol::HumanInputId("mobile-idle".to_owned()),
                 action: protocol::HumanInputAction::InterruptAndSend,
                 input: steer_payload("send while idle"),
@@ -2247,37 +2256,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         "enable usage admission hold",
     )
     .await;
-    let quota = |used_percent| protocol::BackendCapacityState::Known {
-        report: protocol::CapacityReport {
-            source: protocol::CapacitySource::ClaudeControlUsage,
-            observed_at_ms: None,
-            plan: None,
-            coverage: protocol::CapacityCoverage::AllVendorBuckets,
-            buckets: vec![protocol::CapacityBucket {
-                id: protocol::CapacityBucketId::Claude {
-                    limit: protocol::ClaudeLimitType::FiveHour,
-                },
-                label: "Five hour".to_owned(),
-                measure: protocol::CapacityMeasure::UsedPercent {
-                    used_percent,
-                    remaining_percent: 100 - used_percent,
-                    provenance: protocol::ValueProvenance {
-                        vendor_reported: true,
-                    },
-                },
-                scope: protocol::CapacityScope::Account,
-                window: protocol::CapacityWindow::Rolling {
-                    duration_minutes: 300,
-                },
-                reset: protocol::CapacityReset::NotReported,
-                status: None,
-            }],
-        },
-    };
-    fixture
-        .host_for_test()
-        .record_backend_capacity_for_test(BackendKind::Claude, quota(95))
-        .await;
+    fixture::record_claude_quota(&fixture, 95).await;
     fixture
         .next_frame_matching("authoritative usage pause", |env| {
             env.stream == agent.stream
@@ -2317,6 +2296,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     .unwrap();
     database.execute_batch(REJECT_QUEUE_GROWTH).unwrap();
     let paused_input = protocol::HumanInputPayload {
+        request_status: false,
         id: protocol::HumanInputId("mobile-queue-write-refusal".to_owned()),
         action: protocol::HumanInputAction::InterruptAndSend,
         input: SendMessagePayload {
@@ -2324,46 +2304,113 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
             ..steer_payload("retain this text and image after persistence failure")
         },
     };
-    fixture
-        .client
-        .human_input(&agent.stream, paused_input.clone())
-        .await
-        .unwrap();
-    let refused: protocol::HumanInputStatusPayload = fixture
-        .next_frame_matching(
-            "correlated queue persistence verdict after successful transport",
-            |env| {
-                env.kind == FrameKind::HumanInputStatus
-                    && env
-                        .parse_payload::<protocol::HumanInputStatusPayload>()
-                        .is_ok_and(|status| status.id == paused_input.id)
-            },
-        )
-        .await
-        .parse_payload()
-        .unwrap();
-    assert_eq!(refused.agent_id, agent.new_agent.agent_id);
+    let ordinary = protocol::HumanInputPayload {
+        request_status: true,
+        id: protocol::HumanInputId("ordinary-queue-write-refusal".to_owned()),
+        action: protocol::HumanInputAction::Send,
+        input: steer_payload("retain ordinary send after persistence failure"),
+    };
+    for input in [&paused_input, &ordinary] {
+        fixture
+            .client
+            .human_input(&agent.stream, input.clone())
+            .await
+            .unwrap();
+        let refused: protocol::HumanInputStatusPayload = fixture
+            .next_frame_matching(
+                "correlated queue persistence verdict after successful transport",
+                |env| {
+                    if env.stream == agent.stream && env.kind == FrameKind::QueuedMessages {
+                        let snapshot: QueuedMessagesPayload = env.parse_payload().unwrap();
+                        assert!(
+                            snapshot.messages == paused_queue.messages,
+                            "published a refused input"
+                        );
+                    }
+                    env.kind == FrameKind::HumanInputStatus
+                        && env
+                            .parse_payload::<protocol::HumanInputStatusPayload>()
+                            .is_ok_and(|status| status.id == input.id)
+                },
+            )
+            .await
+            .parse_payload()
+            .unwrap();
+        assert_eq!(refused.agent_id, agent.new_agent.agent_id);
+        assert!(
+            matches!(refused.status, protocol::HumanInputStatus::Refused { reason }
+            if reason.contains("not queued") && reason.contains("injected queued-message persistence failure")),
+            "a failed queue write must refuse custody, never emit Accepted"
+        );
+    }
+    let (mut observer, bootstrap) = fixture.connect_with_bootstrap().await;
+    let recipient = bootstrap
+        .agents
+        .iter()
+        .find(|a| a.session_id.as_ref() == Some(&session_id))
+        .expect("paused recipient");
+    let recovered: protocol::AgentBootstrapPayload = fixture::next_frame_matching_on(
+        &mut observer,
+        "reconnect before retrying a refused queue admission",
+        |env| env.stream == recipient.instance_stream && env.kind == FrameKind::AgentBootstrap,
+    )
+    .await
+    .parse_payload()
+    .unwrap();
     assert!(
-        matches!(refused.status, protocol::HumanInputStatus::Refused { reason }
-        if reason.contains("not queued") && reason.contains("injected queued-message persistence failure")),
-        "a failed queue write must refuse custody, never emit Accepted"
+        recovered.events.iter().any(|event| matches!(event,
+            protocol::AgentBootstrapEvent::QueuedMessages(snapshot)
+                if snapshot.messages == paused_queue.messages
+        )),
+        "refusal must leave the original queue visible"
     );
-    let persisted: String = database
-        .query_row(
-            "SELECT json_extract(record, '$.queued_messages') FROM sessions WHERE id=?1",
-            [&session_id.0],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let persisted: Vec<protocol::QueuedMessageEntry> = serde_json::from_str(&persisted).unwrap();
-    assert_eq!(
-        persisted, paused_queue.messages,
-        "the failed write preserves the prior durable human queue"
-    );
+    drop(observer);
     database
         .execute_batch("DROP TRIGGER reject_mobile_queue_growth;")
         .unwrap();
     drop(database);
+    mock.assert_clean().await;
+    // A live observer sees the actor's copy. Kill the host before a retry
+    // can rewrite the store, and verify the saved queue independently.
+    // Gate restoration, not the mock event channel: the latter must
+    // actually close when the provider stops at the end of this flow.
+    let restoration = server::new_spawn_operation_test_gate();
+    fixture
+        .relaunch_host_after_kill_with_runtime_config(|config| {
+            config.restoration_snapshot_test_gate = Some(restoration.shared());
+        })
+        .await;
+    restoration.wait_until_entered().await;
+    fixture::record_claude_quota(&fixture, 95).await;
+    restoration.release_one();
+    let new_agent: protocol::NewAgentPayload = fixture
+        .next_frame_matching("restored paused agent", |env| {
+            env.kind == FrameKind::NewAgent
+                && env
+                    .parse_payload::<protocol::NewAgentPayload>()
+                    .is_ok_and(|agent| agent.session_id.as_ref() == Some(&session_id))
+        })
+        .await
+        .parse_payload()
+        .unwrap();
+    let agent = TestAgent {
+        stream: new_agent.instance_stream.clone(),
+        new_agent,
+    };
+    let resumed: protocol::AgentBootstrapPayload = fixture
+        .next_frame_matching("durable queue before retry", |env| {
+            env.stream == agent.stream && env.kind == FrameKind::AgentBootstrap
+        })
+        .await
+        .parse_payload()
+        .unwrap();
+    assert!(
+        resumed.events.iter().any(|event| matches!(event,
+            protocol::AgentBootstrapEvent::QueuedMessages(snapshot)
+                if snapshot.messages == paused_queue.messages
+        )),
+        "the original queue must survive a refused write and host loss"
+    );
     fixture
         .client
         .human_input(&agent.stream, paused_input.clone())
@@ -2377,23 +2424,50 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         paused_input.input.images.clone().unwrap()
     );
     fixture
-        .host_for_test()
-        .record_backend_capacity_for_test(BackendKind::Claude, quota(1))
-        .await;
+        .client
+        .human_input(&agent.stream, ordinary.clone())
+        .await
+        .unwrap();
+    let queued = admitted_queue(&mut fixture, &agent, &ordinary.id, 3).await;
+    assert!(queued.messages[..2] == retried.messages);
+    assert!(queued.messages[2].message == ordinary.input.message);
+    let mock = fixture.mock(&agent).await;
+    for reply in [
+        "paused queue reply",
+        "persisted retry reply",
+        "ordinary retry reply",
+    ] {
+        mock.enqueue(MockTurn::text(reply)).await;
+    }
+    fixture::record_claude_quota(&fixture, 1).await;
     let mut resumed_messages = Vec::new();
-    fixture.next_chat_event_matching(&agent, "persisted paused work drains in order", |event| {
-        if let ChatEvent::MessageAdded(message) = event
-            && matches!(message.sender, protocol::MessageSender::User)
-        {
-            resumed_messages.push(message.content.clone());
-        }
-        matches!(event, ChatEvent::StreamEnd(end) if end.message.content == "persisted retry reply")
-    }).await;
+    let mut saw_replacement = false;
+    fixture
+        .next_chat_event_matching(&agent, "persisted paused work drains in order", |event| {
+            match event {
+                ChatEvent::MessageAdded(message)
+                    if matches!(message.sender, protocol::MessageSender::User) =>
+                {
+                    resumed_messages.push(message.content.clone());
+                }
+                ChatEvent::StreamEnd(end) if end.message.content == "persisted retry reply" => {
+                    saw_replacement = true;
+                }
+                ChatEvent::StreamEnd(end) if end.message.content == "ordinary retry reply" => {
+                    assert!(saw_replacement, "the retried replacement must answer first");
+                    return true;
+                }
+                _ => {}
+            }
+            false
+        })
+        .await;
     assert_eq!(
         resumed_messages,
         [
             "keep the existing paused queue",
-            &paused_input.input.message
+            &paused_input.input.message,
+            &ordinary.input.message
         ]
     );
     fixture
@@ -2417,6 +2491,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
         .human_input(
             &agent.stream,
             protocol::HumanInputPayload {
+                request_status: false,
                 id: protocol::HumanInputId("mobile-terminal".to_owned()),
                 action: protocol::HumanInputAction::InterruptAndSend,
                 input: steer_payload("cannot deliver to a terminal actor"),
@@ -2441,14 +2516,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
     // A reconnecting client resends an input the agent ran before it stopped.
     fixture
         .client
-        .human_input(
-            &agent.stream,
-            protocol::HumanInputPayload {
-                id: protocol::HumanInputId("mobile-idle".to_owned()),
-                action: protocol::HumanInputAction::InterruptAndSend,
-                input: steer_payload("send while idle"),
-            },
-        )
+        .human_input(&agent.stream, paused_input.clone())
         .await
         .unwrap();
     let resent: protocol::HumanInputStatusPayload = fixture
@@ -2456,7 +2524,7 @@ async fn human_interrupt_and_send_preserves_queue_and_stop_boundaries() {
             env.kind == FrameKind::HumanInputStatus
                 && env
                     .parse_payload::<protocol::HumanInputStatusPayload>()
-                    .is_ok_and(|status| status.id.0 == "mobile-idle")
+                    .is_ok_and(|status| status.id == paused_input.id)
         })
         .await
         .parse_payload()

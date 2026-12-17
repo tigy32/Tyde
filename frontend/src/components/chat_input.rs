@@ -11,7 +11,7 @@ use crate::components::inflight_tray::InflightTray;
 use crate::components::session_settings::session_settings_views;
 use crate::send::send_frame;
 use crate::state::{
-    ActiveAgentRef, AppState, ComposerHandle, ConnectionStatus, DefaultSendAction,
+    ActiveAgentRef, AppState, ComposerHandle, ConnectionStatus, DefaultSendAction, PendingImage,
     PendingTeamMember,
 };
 
@@ -19,13 +19,6 @@ use protocol::{
     AgentOrigin, BackendKind, BackendSetupStatus, FrameKind, ImageData, InterruptPayload,
     SendMessagePayload, SlashCommand, StreamPath,
 };
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingImage {
-    pub(crate) name: String,
-    pub(crate) media_type: String,
-    pub(crate) data: String,
-}
 
 fn target_instance_stream(
     state: &AppState,
@@ -343,28 +336,6 @@ fn restore_submitted_input(
     }
 }
 
-/// Restores a refused Cancel + send, which can arrive after the composer has
-/// unmounted: its draft text outlives the component, its attachment list does
-/// not. Returns false when attachments were lost that way.
-fn restore_refused_redirect(
-    composer: &ComposerHandle,
-    pending_images: RwSignal<Vec<PendingImage>>,
-    draft: String,
-    images: Vec<PendingImage>,
-) -> bool {
-    let Some(current_images) = pending_images.try_get_untracked() else {
-        if composer.text.get_untracked().is_empty() {
-            composer.text.set(draft);
-        }
-        return images.is_empty();
-    };
-    if composer.text.get_untracked().is_empty() && current_images.is_empty() {
-        composer.text.set(draft);
-        pending_images.set(images);
-    }
-    true
-}
-
 fn submit_chat_input(
     state: &AppState,
     composer: &ComposerHandle,
@@ -372,6 +343,18 @@ fn submit_chat_input(
     pending_team_member: Signal<Option<PendingTeamMember>>,
     pending_images: RwSignal<Vec<PendingImage>>,
 ) {
+    if agent_ref.get_untracked().is_some() {
+        if !target_agent_is_terminated(state, agent_ref) {
+            send_agent_chat_input(
+                state,
+                composer,
+                agent_ref,
+                pending_images,
+                protocol::HumanInputAction::Send,
+            );
+        }
+        return;
+    }
     let draft = composer.text.get_untracked();
     let text = draft.trim().to_owned();
     let images = pending_images.get_untracked();
@@ -387,118 +370,69 @@ fn submit_chat_input(
         return;
     }
 
-    if agent_ref.get_untracked().is_none() {
-        // The composer owner has no live agent. If it is a draft team-member tab,
-        // route through `TeamMemberActivate` so the server spawns the agent
-        // under the right `AgentOrigin::TeamMember` (see
-        // `dev-docs/19-agent-teams.md` §5 and the backend
-        // `activate_team_member` flow). The server's `NewAgent` echo will
-        // upgrade this tab's `agent_ref` in dispatch.rs. Otherwise it's an
-        // ordinary "New Chat" draft and we fall through to `spawn_new_chat`.
-        if let Some(pending) = pending_team_member.get_untracked() {
-            let Some(stream) = state.host_stream_untracked(&pending.host_id) else {
-                log::error!(
-                    "submit_chat_input: host stream missing for {host}",
-                    host = pending.host_id
-                );
-                composer.error.set(Some(format!(
-                    "Tyde could not send the message because host “{}” is not connected.",
-                    pending.host_id
-                )));
-                return;
-            };
-            composer.text.set(String::new());
-            pending_images.set(Vec::new());
-            let restore_composer = composer.clone();
-            let restore_draft = draft.clone();
-            let restore_images = images.clone();
-            spawn_local(async move {
-                if let Err(error) = crate::send::team_member_activate(
-                    &pending.host_id,
-                    stream,
-                    pending.member_id,
-                    Some(text),
-                    payload_images,
-                )
-                .await
-                {
-                    log::error!("team_member_activate (with prompt) failed: {error}");
-                    restore_submitted_input(
-                        &restore_composer,
-                        pending_images,
-                        restore_draft,
-                        restore_images,
-                    );
-                }
-            });
+    // The composer owner has no live agent. If it is a draft team-member tab,
+    // route through `TeamMemberActivate` so the server spawns the agent
+    // under the right `AgentOrigin::TeamMember` (see
+    // `dev-docs/19-agent-teams.md` §5 and the backend
+    // `activate_team_member` flow). The server's `NewAgent` echo will
+    // upgrade this tab's `agent_ref` in dispatch.rs. Otherwise it's an
+    // ordinary "New Chat" draft and we fall through to `spawn_new_chat`.
+    if let Some(pending) = pending_team_member.get_untracked() {
+        let Some(stream) = state.host_stream_untracked(&pending.host_id) else {
+            log::error!(
+                "submit_chat_input: host stream missing for {host}",
+                host = pending.host_id
+            );
+            composer.error.set(Some(format!(
+                "Tyde could not send the message because host “{}” is not connected.",
+                pending.host_id
+            )));
             return;
-        }
+        };
+        composer.text.set(String::new());
+        pending_images.set(Vec::new());
         let restore_composer = composer.clone();
         let restore_draft = draft.clone();
         let restore_images = images.clone();
-        composer.error.set(None);
-        if spawn_new_chat(state, composer, text, payload_images, move |error| {
-            restore_composer
-                .error
-                .set(Some(format!("Could not start chat: {error}")));
-            restore_submitted_input(
-                &restore_composer,
-                pending_images,
-                restore_draft,
-                restore_images,
-            );
-        }) {
-            composer.text.set(String::new());
-            pending_images.set(Vec::new());
-        }
+        spawn_local(async move {
+            if let Err(error) = crate::send::team_member_activate(
+                &pending.host_id,
+                stream,
+                pending.member_id,
+                Some(text),
+                payload_images,
+            )
+            .await
+            {
+                log::error!("team_member_activate (with prompt) failed: {error}");
+                restore_submitted_input(
+                    &restore_composer,
+                    pending_images,
+                    restore_draft,
+                    restore_images,
+                );
+            }
+        });
         return;
     }
-
-    let active_agent = match agent_ref.get_untracked() {
-        Some(active_agent) => active_agent,
-        None => return,
-    };
-    if target_agent_is_terminated(state, agent_ref) {
-        return;
-    }
-    let host_id = active_agent.host_id.clone();
-
-    let instance_stream = match target_instance_stream(state, agent_ref) {
-        Some(stream) => stream,
-        None => {
-            log::error!("submit_chat_input: active agent stream missing");
-            crate::notices::report_agent_error(
-                &active_agent,
-                "Tyde could not send the message because the agent is no longer connected.",
-            );
-            return;
-        }
-    };
-
-    composer.text.set(String::new());
-    pending_images.set(Vec::new());
     let restore_composer = composer.clone();
     let restore_draft = draft.clone();
     let restore_images = images.clone();
-    spawn_local(async move {
-        let payload = SendMessagePayload {
-            message: text,
-            images: payload_images,
-            origin: None,
-            tool_response: None,
-        };
-        if let Err(e) =
-            send_frame(&host_id, instance_stream, FrameKind::SendMessage, &payload).await
-        {
-            log::error!("failed to send message: {e}");
-            restore_submitted_input(
-                &restore_composer,
-                pending_images,
-                restore_draft,
-                restore_images,
-            );
-        }
-    });
+    composer.error.set(None);
+    if spawn_new_chat(state, composer, text, payload_images, move |error| {
+        restore_composer
+            .error
+            .set(Some(format!("Could not start chat: {error}")));
+        restore_submitted_input(
+            &restore_composer,
+            pending_images,
+            restore_draft,
+            restore_images,
+        );
+    }) {
+        composer.text.set(String::new());
+        pending_images.set(Vec::new());
+    }
 }
 
 /// Fork the session and send the draft as a new side question, then clear the
@@ -595,12 +529,6 @@ fn claim_interrupt_slot(state: &AppState, agent_id: &protocol::AgentId) -> bool 
         .unwrap_or(false)
 }
 
-#[derive(Clone, Copy)]
-enum RunningSendAction {
-    CancelAndSend,
-    Steer,
-}
-
 fn submit_default_chat_input(
     state: &AppState,
     composer: &ComposerHandle,
@@ -613,19 +541,19 @@ fn submit_default_chat_input(
         return;
     };
     match (running, action) {
-        (true, DefaultSendAction::CancelAndSend) => send_running_chat_input(
+        (true, DefaultSendAction::CancelAndSend) => send_agent_chat_input(
             state,
             composer,
             agent_ref,
             pending_images,
-            RunningSendAction::CancelAndSend,
+            protocol::HumanInputAction::InterruptAndSend,
         ),
-        (true, DefaultSendAction::Steer) => send_running_chat_input(
+        (true, DefaultSendAction::Steer) => send_agent_chat_input(
             state,
             composer,
             agent_ref,
             pending_images,
-            RunningSendAction::Steer,
+            protocol::HumanInputAction::Steer,
         ),
         _ => submit_chat_input(
             state,
@@ -637,17 +565,12 @@ fn submit_default_chat_input(
     }
 }
 
-enum RunningFrame {
-    Redirect(protocol::HumanInputPayload),
-    Steer(SendMessagePayload),
-}
-
-fn send_running_chat_input(
+fn send_agent_chat_input(
     state: &AppState,
     composer: &ComposerHandle,
     agent_ref: Signal<Option<ActiveAgentRef>>,
     pending_images: RwSignal<Vec<PendingImage>>,
-    action: RunningSendAction,
+    action: protocol::HumanInputAction,
 ) {
     let draft = composer.text.get_untracked();
     let text = draft.trim().to_owned();
@@ -665,7 +588,7 @@ fn send_running_chat_input(
     let instance_stream = match target_instance_stream(state, agent_ref) {
         Some(stream) => stream,
         None => {
-            log::error!("send_running_chat_input: active agent stream missing");
+            log::error!("send_agent_chat_input: active agent stream missing");
             crate::notices::report_agent_error(
                 &active_agent,
                 "Tyde could not send the message because it is no longer connected.",
@@ -680,60 +603,33 @@ fn send_running_chat_input(
         origin: None,
         tool_response: None,
     };
-    // One frame: the server queues the prompt before it interrupts the turn,
-    // so the two can never be split. Its verdict arrives as HumanInputStatus.
-    let frame = match action {
-        RunningSendAction::CancelAndSend => {
-            match crate::send::new_human_input(protocol::HumanInputAction::InterruptAndSend, input)
-            {
-                Ok(payload) => RunningFrame::Redirect(payload),
-                Err(error) => {
-                    log::error!("failed to build Cancel + send input: {error}");
-                    crate::notices::report_agent_error(&active_agent, error);
-                    return;
-                }
-            }
+    let mut payload = match crate::send::new_human_input(action, input) {
+        Ok(payload) => payload,
+        Err(error) => {
+            crate::notices::report_agent_error(&active_agent, error);
+            return;
         }
-        RunningSendAction::Steer => RunningFrame::Steer(input),
     };
-
+    payload.request_status = true;
+    let id = payload.id.clone();
     composer.text.set(String::new());
     pending_images.set(Vec::new());
-    let composer = composer.clone();
-
-    match frame {
-        RunningFrame::Redirect(payload) => {
-            let id = payload.id.clone();
-            state.begin_composer_redirect(
-                id.clone(),
-                crate::state::ComposerRedirect {
-                    agent: active_agent,
-                    restore: Box::new(move || {
-                        restore_refused_redirect(&composer, pending_images, draft, images)
-                    }),
-                },
-            );
-            let state = state.clone();
-            spawn_local(async move {
-                if let Err(e) =
-                    send_frame(&host_id, instance_stream, FrameKind::HumanInput, &payload).await
-                {
-                    log::error!("failed to send Cancel + send: {e}");
-                    if let Some(redirect) = state.take_composer_redirect(&host_id, &id) {
-                        (redirect.restore)();
-                    }
-                }
-            });
+    state.begin_composer_submission(
+        id.clone(),
+        crate::state::ComposerSubmission {
+            agent: active_agent,
+            draft,
+            images,
+        },
+    );
+    let state = state.clone();
+    spawn_local(async move {
+        let result = send_frame(&host_id, instance_stream, FrameKind::HumanInput, &payload).await;
+        state.finish_composer_transport(&host_id, &id, result.is_ok());
+        if let Err(error) = result {
+            log::error!("failed to send composer input: {error}");
         }
-        RunningFrame::Steer(input) => spawn_local(async move {
-            if let Err(e) =
-                send_frame(&host_id, instance_stream, FrameKind::SteerMessage, &input).await
-            {
-                log::error!("failed to send steer: {e}");
-                restore_submitted_input(&composer, pending_images, draft, images);
-            }
-        }),
-    }
+    });
 }
 
 pub(crate) fn data_transfer_files(data_transfer: &web_sys::DataTransfer) -> Vec<web_sys::File> {
@@ -974,6 +870,13 @@ pub fn ChatInput(
         })
     });
     let composer = composer.unwrap_or_else(|| state.composer_untracked());
+    let recovery_state = state.clone();
+    let recovery_composer = composer.clone();
+    Effect::new(move |_| {
+        if let Some(agent) = agent_ref.get() {
+            recovery_state.recover_composer_submissions(&agent, &recovery_composer);
+        }
+    });
     let action_error = composer.error.clone();
     let refresh_state = state.clone();
     let refresh_composer = composer.clone();
@@ -1011,7 +914,7 @@ pub fn ChatInput(
     });
     let image_input_ref = NodeRef::<leptos::html::Input>::new();
     let input_area_ref = NodeRef::<leptos::html::Div>::new();
-    let pending_images = RwSignal::new(Vec::<PendingImage>::new());
+    let pending_images = RwSignal::from(composer.images.clone());
     let attachment_error = RwSignal::new(None::<String>);
     let drag_depth = RwSignal::new(0u32);
 
@@ -1312,11 +1215,11 @@ pub fn ChatInput(
             } else if is_steer.get_untracked() {
                 if ui_mode.get_untracked().1 && !is_readonly.get_untracked() {
                     let action = if ev.alt_key() {
-                        RunningSendAction::Steer
+                        protocol::HumanInputAction::Steer
                     } else {
-                        RunningSendAction::CancelAndSend
+                        protocol::HumanInputAction::InterruptAndSend
                     };
-                    send_running_chat_input(
+                    send_agent_chat_input(
                         &on_keydown_state,
                         &on_keydown_composer,
                         agent_ref,
@@ -1428,24 +1331,24 @@ pub fn ChatInput(
     let on_menu_cancel_send = move |_| {
         menu_open.set(false);
         menu_state.with_value(|(state, composer)| {
-            send_running_chat_input(
+            send_agent_chat_input(
                 state,
                 composer,
                 agent_ref,
                 menu_images,
-                RunningSendAction::CancelAndSend,
+                protocol::HumanInputAction::InterruptAndSend,
             )
         });
     };
     let on_menu_steer = move |_| {
         menu_open.set(false);
         menu_state.with_value(|(state, composer)| {
-            send_running_chat_input(
+            send_agent_chat_input(
                 state,
                 composer,
                 agent_ref,
                 menu_images,
-                RunningSendAction::Steer,
+                protocol::HumanInputAction::Steer,
             )
         });
     };
@@ -3166,6 +3069,10 @@ mod wasm_tests {
             .expect("typed human input boundary");
         assert_eq!(payload.action, action);
         assert!(
+            payload.request_status,
+            "the composer needs the actor verdict"
+        );
+        assert!(
             !payload.id.0.is_empty(),
             "Human input needs a replay identity"
         );
@@ -4590,12 +4497,15 @@ mod wasm_tests {
         let state = AppState::new();
         configure(&state, false, false, "");
         let calls = stub_send_recording();
-        let mount_state = state.clone();
         let container = make_container();
-        let _h = mount_to(container.clone(), move || {
-            provide_context(mount_state.clone());
-            view! { <ChatInput /> }
-        });
+        let mount = || {
+            let mount_state = state.clone();
+            mount_to(container.clone(), move || {
+                provide_context(mount_state.clone());
+                view! { <ChatInput /> }
+            })
+        };
+        let original = mount();
         next_tick().await;
 
         let allowed = dispatch_paste(
@@ -4691,6 +4601,11 @@ mod wasm_tests {
                 .is_some_and(|src| src.starts_with("blob:")),
             "composer thumbnails must not expose the image bytes in their URLs"
         );
+        state
+            .composer_untracked()
+            .text
+            .set("Review this image".to_owned());
+        next_tick().await;
         primary(&container)
             .dyn_into::<HtmlElement>()
             .unwrap()
@@ -4699,6 +4614,81 @@ mod wasm_tests {
         let payloads = send_message_payloads(&calls);
         assert_eq!(payloads.len(), 2);
         assert_eq!(payloads[1]["images"][0]["data"], "AQID");
+        let args: JsonValue = serde_json::from_str(&calls.get(1).as_string().unwrap()).unwrap();
+        let sent: protocol::Envelope =
+            serde_json::from_str(args["line"].as_str().unwrap()).unwrap();
+        let rejected: protocol::HumanInputPayload = sent.parse_payload().unwrap();
+        let refusal = protocol::Envelope::from_payload(
+            StreamPath("/host/review-queue".to_owned()),
+            FrameKind::HumanInputStatus,
+            0,
+            &protocol::HumanInputStatusPayload {
+                agent_id: AgentId(AGENT.to_owned()),
+                id: rejected.id,
+                status: protocol::HumanInputStatus::Refused {
+                    reason: "Message queue with review feedback is too large".to_owned(),
+                },
+            },
+        )
+        .unwrap();
+        let agent = state.active_agent.get_untracked().unwrap();
+        state.tabs_enabled.set(false);
+        drop(original);
+        state.open_tab(TabContent::empty_chat(), "New chat".to_owned(), true);
+        let other = mount();
+        js_sys::eval(
+            r#"
+            window.__old_event_api = window.__TAURI__.event;
+            window.__composer_events = {};
+            window.__TAURI__.event = {listen: (name, callback) => {
+                window.__composer_events[name] = callback;
+                return Promise.resolve(() => delete window.__composer_events[name]);
+            }};
+        "#,
+        )
+        .unwrap();
+        let listeners = crate::app::install_host_listeners(state.clone())
+            .await
+            .unwrap();
+        js_sys::eval(
+            r#"window.__composer_events['tyde://host-error']({
+            payload: {hostId: 'host-1', message: 'Voice authorization denied'}
+        })"#,
+        )
+        .unwrap();
+        crate::dispatch::dispatch_envelope(&state, HOST, refusal);
+        for listener in listeners {
+            listener.remove();
+        }
+        js_sys::eval("window.__TAURI__.event = window.__old_event_api; delete window.__old_event_api; delete window.__composer_events;").unwrap();
+        crate::components::header::reset_user_notice_for_tests();
+        next_tick().await;
+        let field: web_sys::HtmlTextAreaElement = textarea(&container).dyn_into().unwrap();
+        assert!(field.value().is_empty());
+        assert!(query(&container, ".chat-attachment-thumb").is_none());
+
+        drop(other);
+        state.open_tab(TabContent::chat_with_agent(agent), "Chat".to_owned(), true);
+        let _reopened = mount();
+        next_tick().await;
+        let field: web_sys::HtmlTextAreaElement = textarea(&container).dyn_into().unwrap();
+        assert_eq!(field.value(), "Review this image");
+        assert!(query(&container, ".chat-attachment-thumb").is_some());
+        primary(&container)
+            .dyn_into::<HtmlElement>()
+            .unwrap()
+            .click();
+        next_tick().await;
+        let retried = send_message_payloads(&calls);
+        assert_eq!(retried.len(), 3);
+        assert!(
+            retried[2] == payloads[1],
+            "retry must preserve text and images"
+        );
+        crate::notices::clear_scope(&crate::notices::NoticeScope::Agent(
+            HOST.to_owned(),
+            AgentId(AGENT.to_owned()),
+        ));
         js_sys::eval("window.__native_clipboard_failure = true").unwrap();
         assert!(!dispatch_paste(&textarea(&container), &[], None));
         next_tick().await;
@@ -5702,7 +5692,9 @@ mod wasm_tests {
                         const frame = JSON.parse(args.line);
                         if (frame.kind === '{failure_kind}' ||
                             (frame.kind === 'human_input' && frame.payload.action === '{failure_kind}')) {{
-                            return Promise.reject('test transport failure');
+                            return new Promise((_, reject) => {{
+                                window.__reject_composer_send = () => reject('test transport failure');
+                            }});
                         }}
                     }}
                     return result;
@@ -5715,9 +5707,11 @@ mod wasm_tests {
                 .set("preserve failed draft".to_owned());
             next_tick().await;
             dispatch_keydown_modifiers(&textarea(&container), "Enter", true, false, false, alt);
-            for _ in 0..4 {
-                next_tick().await;
-            }
+            next_tick().await;
+            state.unconfirm_composer_submissions(HOST);
+            js_sys::eval("window.__reject_composer_send(); delete window.__reject_composer_send;")
+                .unwrap();
+            next_tick().await;
             assert_eq!(
                 calls.length(),
                 expected_calls,

@@ -474,6 +474,16 @@ fn FileViewLoaded(
     // window is first computed, so a deep target line lands in the very first
     // rendered window (no top-then-jump flash). Cleared immediately so it
     // fires once. `pending_line` then drives the measured re-snap below.
+    let available_line = move |line: u32| {
+        if searchable && (1..=total).contains(&(line as usize)) {
+            Some(line)
+        } else {
+            crate::components::header::report_user_error(format!(
+                "Line {line} is not available in this file."
+            ));
+            None
+        }
+    };
     let initial_goto_line: Option<u32> = state.pending_goto_line.with_untracked(|pending| {
         pending
             .as_ref()
@@ -482,6 +492,7 @@ fn FileViewLoaded(
     if initial_goto_line.is_some() {
         state.pending_goto_line.set(None);
     }
+    let initial_goto_line = initial_goto_line.and_then(available_line);
     // Go-to-definition targets address by byte offset, not line. Convert with
     // this file's `FileLines` to a 1-based line and feed the same goto path.
     let initial_goto_offset_line: Option<u32> =
@@ -654,9 +665,12 @@ fn FileViewLoaded(
         if let Some((target, line)) = state_for_goto.pending_goto_line.get()
             && target == tab_id
         {
-            markdown_rendered.set(false);
-            pending_line.set(Some(line));
             state_for_goto.pending_goto_line.set(None);
+            let target = available_line(line);
+            if target.is_some() {
+                markdown_rendered.set(false);
+            }
+            pending_line.set(target);
         }
     });
 

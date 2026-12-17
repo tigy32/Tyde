@@ -2654,6 +2654,7 @@ async fn private_cancel_and_send_settles_once_across_busy_and_idle_retries() {
         .instance_stream
         .clone();
     let input = protocol::HumanInputPayload {
+        request_status: false,
         id: protocol::HumanInputId(uuid::Uuid::new_v4().to_string()),
         action: protocol::HumanInputAction::InterruptAndSend,
         input: protocol::SendMessagePayload {

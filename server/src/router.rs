@@ -737,7 +737,8 @@ pub(crate) async fn route_client_envelope(
                 let payload: protocol::HumanInputPayload = parse_payload(&envelope, "human_input")?;
                 let id = payload.id.clone();
                 let action = payload.action;
-                let requires_status = action == protocol::HumanInputAction::InterruptAndSend
+                let requires_status = payload.request_status
+                    || action == protocol::HumanInputAction::InterruptAndSend
                     || matches!(
                         payload.input.tool_response,
                         Some(protocol::SendMessageToolResponse::AskUserQuestion { .. })
@@ -794,7 +795,7 @@ pub(crate) async fn route_client_envelope(
                     input,
                     stream_path,
                     host_output_stream,
-                    Some((id, action)),
+                    Some((id, action, requires_status)),
                 )
                 .await;
             }
@@ -810,6 +811,7 @@ pub(crate) async fn route_client_envelope(
                             | protocol::MessageOrigin::Tychat { .. }
                             | protocol::MessageOrigin::Agent { .. }
                             | protocol::MessageOrigin::System
+                            | protocol::MessageOrigin::Review { .. }
                     )
                 ) {
                     return Err(AppError::invalid(
@@ -841,6 +843,7 @@ pub(crate) async fn route_client_envelope(
                             | protocol::MessageOrigin::Tychat { .. }
                             | protocol::MessageOrigin::Agent { .. }
                             | protocol::MessageOrigin::System
+                            | protocol::MessageOrigin::Review { .. }
                     )
                 ) {
                     return Err(AppError::invalid(
@@ -875,20 +878,16 @@ pub(crate) async fn route_client_envelope(
                 .await;
             }
             FrameKind::EditQueuedMessage => {
-                let stream_path = envelope.stream.clone();
-                let agent_id = parse_agent_id(&stream_path)?;
+                let agent_id = parse_agent_id(&envelope.stream)?;
                 let payload: EditQueuedMessagePayload =
                     parse_payload(&envelope, "edit_queued_message")?;
-
-                deliver_agent_input(
-                    host,
-                    agent_id,
-                    AgentInput::EditQueuedMessage(payload),
-                    stream_path,
-                    host_output_stream,
-                    None,
-                )
-                .await;
+                let agent = host.agent_handle(&agent_id).await.ok_or_else(|| {
+                    AppError::not_found("edit_queued_message", "The agent is no longer available.")
+                })?;
+                agent
+                    .edit_queued_message(payload)
+                    .await
+                    .map_err(|error| AppError::conflict("edit_queued_message", error))?;
             }
             FrameKind::CancelQueuedMessage => {
                 let stream_path = envelope.stream.clone();
@@ -2015,17 +2014,11 @@ async fn deliver_agent_input(
     input: AgentInput,
     stream_path: StreamPath,
     host_output_stream: &Stream,
-    human: Option<(protocol::HumanInputId, protocol::HumanInputAction)>,
+    human: Option<(protocol::HumanInputId, protocol::HumanInputAction, bool)>,
 ) {
-    // Question answers and atomic mobile input transfer custody by typed
-    // status. Ordinary chat and plan answers still render their existing errors.
-    let is_question_answer = matches!(&input,
-        AgentInput::SendMessage(payload) | AgentInput::SteerMessage(payload)
-            if matches!(payload.tool_response, Some(protocol::SendMessageToolResponse::AskUserQuestion { .. })));
-    let status_id = human.as_ref().and_then(|(id, action)| {
-        (is_question_answer || *action == protocol::HumanInputAction::InterruptAndSend)
-            .then(|| id.clone())
-    });
+    let status_id = human
+        .as_ref()
+        .and_then(|(id, _, requested)| requested.then(|| id.clone()));
     match host
         .deliver_swarm_private_input(&agent_id, &input, status_id.clone())
         .await
@@ -2082,13 +2075,14 @@ async fn deliver_agent_input(
                 AgentInput::SendMessage(payload) | AgentInput::SteerMessage(payload)
                     if matches!(payload.origin, None | Some(protocol::MessageOrigin::User))
             ) {
-                let (id, action) = human.unwrap_or_else(|| {
+                let (id, action, _) = human.unwrap_or_else(|| {
                     (
                         protocol::HumanInputId(uuid::Uuid::new_v4().to_string()),
                         match &input {
                             AgentInput::SteerMessage(_) => protocol::HumanInputAction::Steer,
                             _ => protocol::HumanInputAction::Send,
                         },
+                        false,
                     )
                 });
                 let receipt = agent.enqueue_human_input(input, id, action, host.config.clone());
