@@ -1,5 +1,7 @@
+use crate::process_env::launch::{pty, spawn, spawn_blocking};
 use futures_util::future::BoxFuture;
 use protocol::{AcpAdapterId, AcpAgentSpec, BackendKind, SessionId};
+use protocol::{BackendCapacityState as State, CapacityUnavailableReason as Reason};
 use tyde_agent_adapter::{BackendCapabilities, BackendCapability};
 
 use super::acp::adapter::{AcpAgentAdapter, AcpCapabilities, AcpSessionKind, AcpSessionRoots};
@@ -107,12 +109,11 @@ impl AcpAgentAdapter for BobAdapter {
     }
 
     fn account_capacity(&self) -> Option<BoxFuture<'static, protocol::BackendCapacityState>> {
-        Some(Box::pin(read_capacity()))
+        Some(Box::pin(read_capacity(self.0.command.clone())))
     }
 
     fn normalize_capabilities(&self, capabilities: &mut AcpCapabilities) {
-        // Bob advertises interactive SSO even for authenticated API key sessions.
-        // session/new validates the stored login or BOB_API_KEY itself.
+        // Bob advertises SSO even when signed in. Let session/new validate the CLI login.
         capabilities
             .auth_methods
             .retain(|method| method.id != "sso");
@@ -341,9 +342,15 @@ impl Backend for BobBackend {
     }
 
     async fn read_capacity_out_of_band(
-        _context: &super::BackendProbeContext,
+        context: &super::BackendProbeContext,
     ) -> protocol::BackendCapacityState {
-        read_capacity().await
+        read_capacity(
+            context
+                .program
+                .clone()
+                .unwrap_or_else(|| agent_spec().command),
+        )
+        .await
     }
 
     fn session_settings_schema() -> protocol::SessionSettingsSchema {
@@ -493,113 +500,255 @@ impl Backend for BobBackend {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct Profile {
-    instances: Vec<Instance>,
-}
+const UNREACHABLE: State = State::Unavailable {
+    reason: Reason::SourceUnreachable,
+};
+const MALFORMED: State = State::Unavailable {
+    reason: Reason::MalformedReport,
+};
 
-#[derive(serde::Deserialize)]
-struct Instance {
-    plan_name: String,
-    refresh_at: Option<u64>,
-    teams: Vec<Team>,
-}
-
-#[derive(serde::Deserialize)]
-struct Team {
-    usage: f64,
-    budget_limit: Option<f64>,
-}
-
-async fn read_capacity() -> protocol::BackendCapacityState {
-    use protocol::{
-        BackendCapacityState as State, CapacityBucket, CapacityBucketId, CapacityCoverage,
-        CapacityErrorCode, CapacityErrorDetail, CapacityMeasure, CapacityPlanLabel, CapacityReport,
-        CapacityReset, CapacityScope, CapacitySource, CapacityUnavailableReason as Reason,
-        CapacityWindow, ValueProvenance,
-    };
-
-    let auth_error = || State::AuthError {
-        detail: CapacityErrorDetail {
-            code: CapacityErrorCode::NotAuthenticated,
-            summary: "IBM Bob capacity requires a valid General BOB_API_KEY".into(),
-        },
-    };
-    let Ok(key) = std::env::var("BOB_API_KEY") else {
-        return auth_error();
-    };
-    if key.trim().is_empty() {
-        return auth_error();
-    }
-    let Ok(mut header) = reqwest::header::HeaderValue::from_str(&format!("apikey {key}")) else {
-        return auth_error();
-    };
-    header.set_sensitive(true);
-    crate::install_default_crypto_provider();
-    let unreachable = State::Unavailable {
-        reason: Reason::SourceUnreachable,
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
-        return unreachable;
-    };
-    let Ok(response) = client
-        .get("https://api.us-east.bob.ibm.com/admin/v1/profile")
-        .header(reqwest::header::AUTHORIZATION, header)
-        .send()
+// Interactive Bob opens a browser when signed out. ACP rejects the same
+// startup without prompting. Close this empty, prompt-free session before
+// opening /status. Bob refuses ACP sessions in the explicitly untrusted
+// folder used by the interactive panel.
+async fn check_cli_session(program: &str) -> Result<(), State> {
+    let cwd = spawn_blocking(|| super::tyde_owned_no_root_cwd("bob-check"))
         .await
-    else {
-        return unreachable;
-    };
-    match response.status().as_u16() {
-        200 => {}
-        401 | 403 => return auth_error(),
-        429 => {
-            return State::RateLimited {
-                detail: CapacityErrorDetail {
-                    code: CapacityErrorCode::RateLimited,
-                    summary: "IBM Bob rate limited the account lookup".into(),
-                },
-                retry_at_ms: None,
-            };
+        .map_err(|_| UNREACHABLE)?
+        .map_err(|_| UNREACHABLE)?;
+    let spec = AcpSpawnSpec::new(
+        "IBM Bob",
+        program,
+        &["acp", "--disable-mcp", "--disable-subagents"],
+    )
+    .with_local_cwd(&cwd);
+    let (bridge, _events) = AcpBridge::spawn(spec).await.map_err(|_| UNREACHABLE)?;
+    let outcome = async {
+        bridge
+            .request(
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{}}),
+            )
+            .await
+            .map_err(|_| UNREACHABLE)?;
+        let session = bridge
+            .request_typed("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .await
+            .map_err(|err| match err {
+                super::acp::AcpRequestError::Rejected(message)
+                    if message.contains("(code -32000)") =>
+                {
+                    State::AuthError {
+                        detail: protocol::CapacityErrorDetail {
+                            code: protocol::CapacityErrorCode::NotAuthenticated,
+                            summary: "Sign in to IBM Bob Shell".into(),
+                        },
+                    }
+                }
+                _ => UNREACHABLE,
+            })?;
+        let id = session["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(MALFORMED)?;
+        bridge
+            .request("session/close", json!({"sessionId":id}))
+            .await
+            .map_err(|_| UNREACHABLE)?;
+        Ok(())
+    }
+    .await;
+    bridge.shutdown().await;
+    outcome
+}
+
+const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const TIMED_OUT: State = State::Unavailable {
+    reason: Reason::SourceTimedOut,
+};
+
+async fn read_capacity(program: String) -> State {
+    // Bob exposes /status only in its interactive terminal. Keep the process
+    // owner alive through cleanup even if the caller drops its refresh.
+    spawn(async move {
+        let deadline = tokio::time::Instant::now() + STATUS_TIMEOUT;
+        match tokio::time::timeout_at(deadline, check_cli_session(&program)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(state)) => return state,
+            Err(_) => return TIMED_OUT,
         }
-        _ => return unreachable,
+        let Ok(Ok(pty::Session { master, mut child })) = spawn_blocking(move || {
+            let mut command = crate::process_env::command(program)?;
+            command
+                .current_dir(super::tyde_owned_no_root_cwd("bob-status")?)
+                .args(["chat", "--disable-mcp", "--disable-subagents", "/status"]);
+            pty::spawn(
+                command,
+                portable_pty::PtySize {
+                    rows: 55,
+                    cols: 140,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        else {
+            return UNREACHABLE;
+        };
+        let mut read = spawn_blocking(move || {
+            let reader = master.try_clone_reader()?;
+            let mut writer = master.take_writer()?;
+            let state = read_status(
+                reader,
+                &mut writer,
+                #[cfg(unix)]
+                master
+                    .as_raw_fd()
+                    .ok_or_else(|| anyhow::anyhow!("No Bob terminal fd"))?,
+                #[cfg(unix)]
+                deadline.into_std(),
+            )
+            .unwrap_or(UNREACHABLE);
+            // A PTY writer can send Enter + EOF on drop. Retain it until the
+            // child has exited, including when an unexpected prompt appears.
+            Ok::<_, anyhow::Error>((state, master, writer))
+        });
+        let result = tokio::time::timeout_at(deadline, &mut read).await;
+        let cleanup = spawn_blocking(move || {
+            child.kill()?;
+            child.wait()
+        })
+        .await;
+        if !cleanup.is_ok_and(|exit| exit.is_ok()) {
+            return UNREACHABLE;
+        }
+        match result {
+            Ok(Ok(Ok((state, ..)))) => state,
+            Ok(_) => UNREACHABLE,
+            Err(_) => TIMED_OUT,
+        }
+    })
+    .await
+    .unwrap_or(UNREACHABLE)
+}
+
+fn read_status(
+    mut reader: impl std::io::Read,
+    mut writer: impl std::io::Write,
+    #[cfg(unix)] fd: std::os::fd::RawFd,
+    #[cfg(unix)] deadline: std::time::Instant,
+) -> std::io::Result<State> {
+    let ansi = regex::Regex::new(r"\x1b\[[0-9;?]*[a-zA-Z]").expect("ANSI pattern");
+    let mut output = Vec::new();
+    let mut buffer = [0; 8192];
+    let mut selecting = false;
+    let mut declined = false;
+    while output.len() < 256 * 1024 {
+        // A descendant may retain the slave after Bob exits. Bound the
+        // blocking reader independently of process exit and terminal EOF.
+        #[cfg(unix)]
+        {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Ok(TIMED_OUT);
+            };
+            let mut event = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: master owns fd through this call, and poll receives
+            // one live, writable pollfd for the single terminal reader.
+            match unsafe { libc::poll(&mut event, 1, remaining.as_millis() as i32) } {
+                0 => return Ok(TIMED_OUT),
+                -1 => {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                _ => {}
+            }
+        }
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(UNREACHABLE);
+        }
+        output.extend_from_slice(&buffer[..count]);
+        let text = String::from_utf8_lossy(&output);
+        let screen = ansi.replace_all(&text, "");
+        if !declined && screen.contains("Do you trust this folder?") {
+            // Never authorize a directory. Only confirm an explicitly
+            // selected "Don't trust", not a positional menu default.
+            if selecting && screen.contains("→ 3. Don't trust") {
+                writer.write_all(b"\r")?;
+                declined = true;
+            } else if !selecting
+                && screen.contains("→ 1. Trust folder")
+                && screen.contains("3. Don't trust")
+            {
+                writer.write_all(b"\x1b[A")?;
+                selecting = true;
+            }
+        }
+        if let Some(state) = status_capacity(&screen) {
+            return Ok(state);
+        }
     }
-    let malformed = State::Unavailable {
-        reason: Reason::MalformedReport,
+    Ok(MALFORMED)
+}
+
+fn status_capacity(screen: &str) -> Option<State> {
+    use protocol::{
+        CapacityBucket, CapacityBucketId, CapacityCoverage, CapacityMeasure, CapacityReport,
+        CapacityReset, CapacityScope, CapacitySource, CapacityWindow, ValueProvenance,
     };
-    let Ok(profile) = response.json::<Profile>().await else {
-        return malformed;
-    };
-    // A general key can span teams. Never attribute a different team's budget
-    // to the active session when there is no unambiguous account.
-    let [instance] = profile.instances.as_slice() else {
-        return ambiguous_account();
-    };
-    let [team] = instance.teams.as_slice() else {
-        return ambiguous_account();
-    };
-    let Some(limit) = team.budget_limit else {
-        return ambiguous_account();
-    };
-    if limit <= 0.0 || team.usage < 0.0 {
-        return malformed;
+    let (_, overview) = screen.rsplit_once("Task Overview")?;
+    let (_, rows) = overview.rsplit_once("Monthly Budget:")?;
+    let (budget, rest) = rows.split_once('\n')?;
+    let usage = rest
+        .trim_start()
+        .strip_prefix("Monthly Usage:")?
+        .split_once('\n')?
+        .0
+        .trim();
+    let budget = budget.trim();
+    if budget == "Fetching budget..." || usage == "Fetching budget..." {
+        return None;
     }
-    let used_percent = (team.usage / limit * 100.0).round().min(100.0) as u8;
-    State::Known {
+    if budget == "Unlimited" {
+        return Some(State::Unsupported {
+            reason: protocol::CapacityUnsupportedReason::AccountTypeNotReported,
+        });
+    }
+    if budget == "—" || usage == "—" {
+        return Some(UNREACHABLE);
+    }
+    let coins = |row: &str| {
+        row.strip_suffix('🅞')?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+    };
+    let (Some(limit), Some(used)) = (coins(budget), coins(usage)) else {
+        return Some(MALFORMED);
+    };
+    if limit <= 0.0 || used < 0.0 {
+        return Some(MALFORMED);
+    }
+    let used_percent = (used / limit * 100.0).round().min(100.0) as u8;
+    Some(State::Known {
         report: CapacityReport {
             source: CapacitySource::BobProfile,
             observed_at_ms: None,
-            plan: Some(CapacityPlanLabel {
-                label: instance.plan_name.clone(),
-            }),
+            plan: None,
             buckets: vec![CapacityBucket {
                 id: CapacityBucketId::BobMonthly,
                 label: "Monthly Bobcoins".into(),
                 measure: CapacityMeasure::CreditUsage {
-                    used: team.usage.to_string(),
+                    used: used.to_string(),
                     limit: limit.to_string(),
                     used_percent,
                     remaining_percent: 100 - used_percent,
@@ -609,20 +758,10 @@ async fn read_capacity() -> protocol::BackendCapacityState {
                 },
                 scope: CapacityScope::Account,
                 window: CapacityWindow::NotReported,
-                reset: instance
-                    .refresh_at
-                    .and_then(|s| s.checked_mul(1000))
-                    .map(|at_ms| CapacityReset::At { at_ms })
-                    .unwrap_or(CapacityReset::NotReported),
+                reset: CapacityReset::NotReported,
                 status: None,
             }],
             coverage: CapacityCoverage::RepresentativeBucketOnly,
         },
-    }
-}
-
-fn ambiguous_account() -> protocol::BackendCapacityState {
-    protocol::BackendCapacityState::Unsupported {
-        reason: protocol::CapacityUnsupportedReason::AccountTypeNotReported,
-    }
+    })
 }

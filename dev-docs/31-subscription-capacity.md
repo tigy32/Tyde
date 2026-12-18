@@ -118,6 +118,7 @@ arithmetic.
 | **Codex** | `account/read` + `account/rateLimits/read` | short-lived app-server | `AllVendorBuckets` |
 | **Kiro** | `kiro-cli-chat chat --agent-engine v1 --no-interactive /usage` | the command itself | `RepresentativeBucketOnly` |
 | **Antigravity** | `agy -p /usage` | the command itself | `AllVendorBuckets` |
+| **IBM Bob** | Bob Shell `/status` monthly budget and usage | short-lived interactive CLI in a Tyde-owned directory | `RepresentativeBucketOnly` |
 | **Grok** | `_x.ai/billing` ACP extension | ephemeral admin ACP connection | `RepresentativeBucketOnly` |
 | Hermes, Opencode, custom ACP agents, Tycode | — | — | `Unsupported { BackendHasNoCapacitySource }` |
 
