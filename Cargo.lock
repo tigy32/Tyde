@@ -8820,6 +8820,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rmcp",
  "rtc-transport",
+ "rusqlite",
  "serde",
  "serde_json",
  "server",

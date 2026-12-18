@@ -281,6 +281,14 @@ while the native process is stopped. OpenCode's native import updates the
 existing session's project and directory while retaining message identities;
 the adapter compares the complete exported messages before and after import.
 
+IBM Bob supports workbench removal for **closed** conversations only.
+Bob Shell keys each task to the directory the process sees. When a
+Bubblewrap checkout and its parent share that directory, the adapter verifies
+the task in read-only mode. For a different directory it changes only the
+native project key and workspace fields of the idle task tree in one SQLite
+statement. Bob's import would assign new IDs. A mismatched source, active
+lease or different task store rejects the move without changing history.
+
 Antigravity registers only the primary project directory with native terminals:
 empty-cwd calls otherwise choose different project roots between calls.
 Additional project directories remain available through absolute-path tools

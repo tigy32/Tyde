@@ -1,4 +1,4 @@
-use crate::process_env::launch::{pty, spawn, spawn_blocking};
+use crate::process_env::launch::{WorkspacePath, environment_var_os, pty, spawn, spawn_blocking};
 use futures_util::future::BoxFuture;
 use protocol::{AcpAdapterId, AcpAgentSpec, BackendKind, SessionId};
 use protocol::{BackendCapacityState as State, CapacityUnavailableReason as Reason};
@@ -7,7 +7,7 @@ use tyde_agent_adapter::{BackendCapabilities, BackendCapability};
 use super::acp::adapter::{AcpAgentAdapter, AcpCapabilities, AcpSessionKind, AcpSessionRoots};
 use super::acp::adapter::{LoadedSession, NormalizedUpdate};
 use super::acp::{AcpBridge, AcpSpawnSpec};
-use super::{Backend, BackendSpawnConfig};
+use super::{Backend, BackendExecutionTarget, BackendSessionRelocation, BackendSpawnConfig};
 use serde_json::{Value, json};
 
 pub(super) struct BobAdapter(pub AcpAgentSpec);
@@ -317,6 +317,86 @@ fn configure(mut config: BackendSpawnConfig) -> BackendSpawnConfig {
     config
 }
 
+fn task_workspace(target: &BackendExecutionTarget) -> Result<(std::path::PathBuf, String), String> {
+    if target.roots.len() > 1 {
+        return Err("IBM Bob can only relocate a single workspace root".into());
+    }
+    target.scope.run_sync(|| {
+        let root = super::pick_workspace_root(&target.roots, "IBM Bob")?;
+        let cwd = WorkspacePath::host(root)?.execution_string()?;
+        if cwd.contains('?') {
+            return Err("IBM Bob interprets '?' in a workspace path as a URI query".into());
+        }
+        let development = environment_var_os("NODE_ENV").is_some_and(|env| env == "development");
+        let database = crate::paths::execution_home_dir()?
+            .join(".bob")
+            .join(if development { "dev-db" } else { "db" })
+            .join("bob.db");
+        Ok((
+            WorkspacePath::execution(database)?.on_host().to_owned(),
+            cwd,
+        ))
+    })
+}
+
+fn relocate_task(id: &SessionId, relocation: &BackendSessionRelocation) -> Result<(), String> {
+    use rusqlite::{Connection, OpenFlags, params};
+
+    let (database, source) = task_workspace(&relocation.source)?;
+    let (target, destination) = task_workspace(&relocation.destination)?;
+    if database != target {
+        return Err("IBM Bob cannot move a task between different native stores".into());
+    }
+
+    // Bob's import assigns new task and message IDs. Scope the native change
+    // to the entire idle task tree or none of it, in the same SQLite statement.
+    const ELIGIBLE: &str = "
+        WITH RECURSIVE family(id) AS (
+            SELECT id FROM tasks WHERE id = ?1 AND parent_id IS NULL AND task_type = 'normal'
+            UNION ALL
+            SELECT t.id FROM tasks t JOIN family ON t.parent_id = family.id
+        )
+        SELECT id FROM family WHERE NOT EXISTS (
+            SELECT 1 FROM tasks WHERE id IN family AND (
+                project_id IS NOT ('file:' || ?2)
+                OR json_extract(env, '$.scheme') IS NOT 'file'
+                OR json_extract(env, '$.workspace') IS NOT ?2
+                OR json_extract(env, '$.staticEnvInfo.primaryWorkspace') IS NOT ?2
+                OR (locked_by IS NOT NULL AND
+                    (lock_lease_until IS NULL OR lock_lease_until >= unixepoch('subsec') * 1000))
+            )
+        )";
+    let moving = source != destination;
+    let flags = if moving {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let db = Connection::open_with_flags(database, flags)
+        .map_err(|error| format!("Cannot open the IBM Bob task store: {error}"))?;
+    let eligible = if moving {
+        db.execute(
+            &format!(
+                "UPDATE tasks SET project_id = 'file:' || ?3,
+                 env = json_replace(env, '$.workspace', ?3, '$.staticEnvInfo.primaryWorkspace', ?3)
+                 WHERE id IN ({ELIGIBLE})"
+            ),
+            params![id.0, source, destination],
+        )
+        .map(|tasks| tasks > 0)
+    } else {
+        // Bubblewrap changes the host checkout, not Bob's execution path.
+        db.prepare(ELIGIBLE)
+            .and_then(|mut query| query.exists(params![id.0, source]))
+    }
+    .map_err(|error| format!("Cannot relocate the IBM Bob task: {error}"))?;
+    if !eligible {
+        return Err("IBM Bob task tree is missing, locked, or outside the source workspace".into());
+    }
+    tracing::info!(moving, "Verified closed IBM Bob task workspace");
+    Ok(())
+}
+
 pub struct BobBackend(super::acp::backend::KiroBackend);
 
 impl Backend for BobBackend {
@@ -404,10 +484,14 @@ impl Backend for BobBackend {
     }
 
     async fn relocate_stopped_session(
-        _session_id: &SessionId,
-        _relocation: &super::BackendSessionRelocation,
+        session_id: &SessionId,
+        relocation: &BackendSessionRelocation,
     ) -> Result<(), String> {
-        Err("IBM Bob cannot relocate sessions between workspaces".into())
+        let id = session_id.clone();
+        let relocation = relocation.clone();
+        spawn_blocking(move || relocate_task(&id, &relocation))
+            .await
+            .map_err(|_| "IBM Bob task relocation worker failed")?
     }
 
     async fn spawn_in_workspace(

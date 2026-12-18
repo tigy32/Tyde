@@ -17975,6 +17975,122 @@ async fn collect_owned_background_turn<B: Backend>(host: &mut Harness<B>, prompt
     }
 }
 
+#[test]
+#[ignore = "real backend conformance; requires TYDE_RUN_REAL_AI_TESTS=1"]
+fn real_bob_saved_task_relocation() {
+    run_native_scenario(
+        "real_bob_saved_task_relocation",
+        "bob",
+        Profile::new(&[], &[("mode", "agent")]),
+        |host| Box::pin(bob_saved_task_relocation(host)),
+    );
+}
+
+// Bob import can replay the same text under new identities. Check the native
+// project binding and original message rows independently of Tyde's replay.
+fn bob_task_messages(id: &SessionId, root: &str) -> String {
+    let development = std::env::var_os("NODE_ENV").is_some_and(|env| env == "development");
+    let path = std::env::home_dir()
+        .expect("Bob home")
+        .join(".bob")
+        .join(if development { "dev-db" } else { "db" })
+        .join("bob.db");
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("read the Bob Shell task store");
+    db.query_row(
+        "SELECT json_group_array(json_array(m.id, m.role, m.data, m.created_at) ORDER BY m.id)
+         FROM tasks t JOIN messages m ON m.task_id = t.id
+         WHERE t.id = ?1 AND t.project_id = 'file:' || ?2 AND t.locked_by IS NULL
+           AND json_extract(t.env, '$.workspace') = ?2
+           AND json_extract(t.env, '$.staticEnvInfo.primaryWorkspace') = ?2
+         GROUP BY t.id",
+        rusqlite::params![id.0, root],
+        |row| row.get(0),
+    )
+    .expect("original Bob task with messages in the expected project")
+}
+
+async fn bob_saved_task_relocation(host: &mut Harness<server::backend::bob::BobBackend>) {
+    use server::backend::bob::BobBackend;
+    use tyde_process_env::launch::ExecutionScope;
+
+    let (project, _peer) = host.prepare_bubblewrap().await;
+    let clone = BackendExecutionTarget {
+        scope: ExecutionScope::new(Some(project)),
+        roots: host.workspace_roots(),
+    };
+    let parent = BackendExecutionTarget {
+        scope: ExecutionScope::new(None),
+        roots: vec![host.bubblewrap_logical_root()],
+    };
+    assert_ne!(clone.roots, parent.roots);
+    let secret = unique_payload();
+    let prompt = remember_prompt(&secret);
+    let id = clone
+        .scope
+        .run(async {
+            let agent = spawn_agent(host, &prompt).await;
+            let first = collect_turn(host, &agent, &prompt).await;
+            assert!(first.final_text().contains(MEMORIZED_MARKER));
+            assert_clean_close(host, &agent).await;
+            agent.session_id
+        })
+        .await;
+    let messages = bob_task_messages(&id, &parent.roots[0]);
+    let removal = BackendSessionRelocation {
+        source: clone,
+        destination: parent.clone(),
+    };
+    BobBackend::relocate_stopped_session(&id, &removal)
+        .await
+        .expect("release the closed task from its workbench");
+    assert!(bob_task_messages(&id, &parent.roots[0]) == messages);
+
+    let other = tempfile::tempdir().expect("separate native project");
+    let rollback = BackendSessionRelocation {
+        source: BackendExecutionTarget {
+            scope: ExecutionScope::new(None),
+            roots: vec![other.path().to_str().unwrap().to_owned()],
+        },
+        destination: parent,
+    };
+    assert!(
+        BobBackend::relocate_stopped_session(&id, &rollback)
+            .await
+            .is_err(),
+        "reject a different source project"
+    );
+    assert!(bob_task_messages(&id, &rollback.destination.roots[0]) == messages);
+    let relocation = BackendSessionRelocation {
+        source: rollback.destination.clone(),
+        destination: rollback.source.clone(),
+    };
+    BobBackend::relocate_stopped_session(&id, &relocation)
+        .await
+        .expect("move the closed Bob task to another directory");
+    assert!(bob_task_messages(&id, &relocation.destination.roots[0]) == messages);
+    let moved = resume_agent_at_roots(host, relocation.destination.roots, &id).await;
+    let replay = moved.replayed_history.iter().filter(|event| {
+        matches!(event, ChatEvent::MessageAdded(message)
+            if matches!(message.sender, MessageSender::User) && message.content == prompt)
+    });
+    assert_eq!(replay.count(), 1, "replay the original prompt exactly once");
+    assert_clean_close(host, &moved).await;
+
+    BobBackend::relocate_stopped_session(&id, &rollback)
+        .await
+        .expect("return the same task to its original project");
+    assert!(bob_task_messages(&id, &rollback.destination.roots[0]) == messages);
+    let resumed = resume_agent_at_roots(host, rollback.destination.roots, &id).await;
+    let recall = ask(host, &resumed, recall_prompt()).await;
+    assert!(
+        recall.final_text().contains(&secret),
+        "lost Bob conversation"
+    );
+    assert_clean_close(host, &resumed).await;
+}
+
 conformance2_scenario!(
     real_bubblewrap_session_move,
     [BackendCapability::RestartInWorkspace]

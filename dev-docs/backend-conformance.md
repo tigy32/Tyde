@@ -86,6 +86,12 @@ without the repair, rather than injecting malformed transport configuration.
 
 ## Restore before workspace relocation
 
+`real_bob_saved_task_relocation` checks Bob Shell's native SQLite binding
+and original message rows across closed-workbench removal, rejection of
+a stale source, a directory change and rollback. It resumes through the
+`Backend` trait and checks replay and recall. This does not qualify Bob
+for live workspace changes or restarting an open agent in a workbench.
+
 `real_restored_workspace_relocation` requires `ResumeSession` and
 `SetWorkspaceRoots`. It closes and restores a real conversation, relocates it
 before any follow-up, and verifies the original user message replays exactly
