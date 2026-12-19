@@ -8670,7 +8670,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-shell"
-version = "0.9.9-beta.11"
+version = "0.9.9-beta.12"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -9506,7 +9506,7 @@ dependencies = [
 
 [[package]]
 name = "tyde-server"
-version = "0.9.9-beta.11"
+version = "0.9.9-beta.12"
 dependencies = [
  "fs2",
  "host-config",
