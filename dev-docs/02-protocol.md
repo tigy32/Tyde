@@ -80,9 +80,8 @@ reconnecting state while the connection manager opens a new data room; terminal
 `disconnected` is reserved for explicit user/device removal, and `failed` for
 non-retryable failures.
 
-Production managed-broker ownership, Tyggs Pass gating, `tycode.dev` pairing
-APIs, and AWS IoT authorization are specified in
-`30-mobile-managed-access.md`. This protocol document remains about the Tyde
+Managed mobile sign-in, `tycode.dev` pairing APIs and TURN authorization
+are specified in `30-mobile-managed-access.md`. This protocol document remains about the Tyde
 wire stream: any Tyde-visible mobile state still has to be modeled in Rust in
 `protocol/src/types.rs` and emitted by the server for the UI to render.
 

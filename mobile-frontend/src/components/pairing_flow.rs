@@ -260,12 +260,7 @@ fn ManualPasteScreen() -> impl IntoView {
     }
 }
 
-/// Drives the managed (`tyde-pair://v2`) auth + redeem sequence against
-/// `tycode.dev`. The pre-transport Tyggs sign-in runs first; only once
-/// `tycode.dev` confirms a valid Tyggs Pass does the offer redeem + managed
-/// broker connect proceed. Every terminal state renders an explicit card — a
-/// paywall link, a retry, or a re-pair prompt — so the user is never left on an
-/// indefinite spinner.
+/// Managed pairing requires a signed-in mobile session before offer redemption.
 #[component]
 fn ServiceAuthScreen(
     qr_uri: String,

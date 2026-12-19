@@ -19,7 +19,7 @@ callback bodies without a transport version increase.
    New managed QR offers advertise WebRTC transport version 3. Existing stored
    managed identities can connect after both applications and the service update.
 2. Each reconnect signs `POST /pairings/{id}/webrtc` with its role's pairing
-   secret. Mobile also needs its current Tyggs Pass session cookie. The service
+   secret. Mobile also needs its current Tyde mobile session cookie. The service
    checks pairing status and issues fresh Cloudflare credentials and a scoped
    signaling grant. The host accept task retains its credentials across socket
    reconnects, renewing only within 60 seconds of expiry. They are never persisted.

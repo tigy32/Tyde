@@ -64,7 +64,8 @@ Keep that host running and connected while you use mobile.
 
 On desktop, open **Settings → Mobile**, select the host, enable mobile
 connections, and choose **Pair via cloud**. Open Tyde mobile on your phone,
-scan the pairing QR, and complete the Tyggs Pass sign-in flow. For access through
+scan the pairing QR, and sign in with your Tyggs account. Cloud pairing is free.
+For access through
 your own network, Tyde also supports **Pair via local server** with direct
 hosting configured.
 

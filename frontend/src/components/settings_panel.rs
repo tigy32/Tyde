@@ -793,7 +793,7 @@ impl SettingsTab {
                 "tycode.dev",
                 "WebRTC",
                 "Cloudflare TURN",
-                "Tyggs Pass",
+                "Tyggs account",
                 "Repair",
                 "Encryption",
                 "Metadata",
@@ -7061,7 +7061,7 @@ fn MobileTab() -> impl IntoView {
         <div class="settings-field settings-mobile-pairing">
             <label class="settings-label">"Pair a mobile device"</label>
             <p class="settings-description">
-                "Scan the QR code with the Tyde mobile app, signed in with your Tyggs Pass. The code is a one-time key; keep it private."
+                "Scan the QR code in Tyde mobile. Keep this one-time code private. Cloud pairing is free with a Tyggs account."
             </p>
             // Connection status pill — surfaces connection_status from the
             // MobileAccessState snapshot. Keeps the user informed when

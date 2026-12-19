@@ -9,11 +9,10 @@ HTTP API, durable schema, runtime secrets and approved deployment procedure.
 
 ## Ownership and authentication
 
-Tyggs Account provides generic identity, OAuth and Pass ownership. It has no
-Tyde-specific pairing endpoints. The phone signs in and establishes a managed
-mobile session before redeeming an offer. Pass-required and authentication
-failures render explicit recovery screens. The host never receives Account
-OAuth tokens, Pass proofs or billing data.
+Tyggs Account provides identity and OAuth. The phone signs in and establishes
+a managed mobile session before redeeming an offer. Cloud pairing is free:
+TydeMobileService verifies the Account handoff without checking subscription
+status. The host never receives Account OAuth tokens or billing data.
 
 The host creates a short-lived offer through `POST /host/offers`. Its QR carries
 the offer secret, release/protocol versions and pairing PSK inside a URL fragment.
