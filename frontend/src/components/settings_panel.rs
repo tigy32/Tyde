@@ -10888,7 +10888,7 @@ mod wasm_tests {
                 .unwrap()
                 .get_property_value("background-color")
                 .unwrap(),
-            "rgb(250, 250, 250)",
+            "rgb(245, 247, 247)",
             "Current light must theme the canonical command surface too"
         );
         let picker: HtmlSelectElement = settings
@@ -10997,6 +10997,10 @@ mod wasm_tests {
             .unwrap()
             .get_property_value("background-color")
             .unwrap();
+        assert_eq!(
+            current_code_background, "rgb(30, 30, 46)",
+            "Default chat must keep Mocha syntax on its own background in Tyde Light"
+        );
         let current_draft_height = input.client_height();
         let commands_before = calls.length();
         let painted_layout = js_sys::Function::new_no_args(
@@ -11787,9 +11791,7 @@ mod wasm_tests {
             .dyn_into()
             .unwrap();
         assert!(send.disabled());
-        // Native Current and Ink light both keep rgb(229,229,229) backgrounds.
-        // The canonical split dims foreground from rgb(30,30,30) to (158,158,158)
-        // when unavailable; an Ink-only fill change would violate its design.
+        // Both presentations dim unavailable Send text without changing the fill.
         // Finish transitions so this checks the settled visible distinction.
         let settle_send_styles = js_sys::Function::new_with_args(
             "button",
@@ -11937,7 +11939,7 @@ mod wasm_tests {
                 "rgb(205, 214, 244)",
                 "dark",
             ),
-            ("light", "Tyde Light", "rgb(30, 30, 30)", "light"),
+            ("light", "Tyde Light", "rgb(33, 41, 46)", "light"),
             ("dark", "Tyde Dark", "rgb(232, 232, 232)", "dark"),
         ] {
             select.set_value(id);

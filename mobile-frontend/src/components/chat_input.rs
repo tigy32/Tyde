@@ -6681,7 +6681,7 @@ mod wasm_tests {
                 .unwrap();
             assert_eq!(prop("background-position"), position, "horizontal sweep");
         }
-        for (theme, accent) in [("light", "rgb(37, 99, 235)"), ("dark", "rgb(0, 122, 204)")] {
+        for (theme, accent) in [("light", "rgb(0, 108, 118)"), ("dark", "rgb(0, 122, 204)")] {
             container.set_attribute("data-theme", theme).unwrap();
             let gradient = prop("background-image");
             assert_eq!(

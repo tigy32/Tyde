@@ -6749,7 +6749,25 @@ mod wasm_tests {
         let theme_control = container
             .query_selector("[data-mobile-test='settings-theme']")
             .unwrap()
+            .unwrap()
+            .dyn_into::<web_sys::HtmlSelectElement>()
             .unwrap();
+        for (theme, ink, fill) in [
+            ("light", "rgb(33, 41, 46)", "rgb(245, 247, 247)"),
+            ("dark", "rgb(232, 232, 232)", "rgb(36, 36, 36)"),
+        ] {
+            theme_control.set_value(theme);
+            theme_control
+                .dispatch_event(&web_sys::Event::new("change").unwrap())
+                .unwrap();
+            next_tick().await;
+            let style = frame_window
+                .get_computed_style(&theme_control)
+                .unwrap()
+                .unwrap();
+            assert_eq!(style.get_property_value("color").unwrap(), ink);
+            assert_eq!(style.get_property_value("background-color").unwrap(), fill);
+        }
         for (width, height) in [(669, 867), (1024, 768), (385, 571), (669, 867)] {
             frame
                 .set_attribute(

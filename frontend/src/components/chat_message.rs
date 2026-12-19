@@ -1590,8 +1590,7 @@ mod wasm_tests {
             );
         }
 
-        // Native light-theme captures showed black text on the unchanged
-        // dark-blue bubble. Check the rendered colour pair, not theme tokens.
+        // Check the rendered pair with both the palette and its native scheme.
         let luminance = |color: &str| {
             let channels = color
                 .trim_start_matches("rgb(")
@@ -1608,27 +1607,39 @@ mod wasm_tests {
                 .collect::<Vec<_>>();
             channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722
         };
-        for theme in [
-            "dark",
-            "light",
-            "github-light",
-            "github-dark",
-            "catppuccin-latte",
-            "catppuccin-mocha",
-        ] {
-            short_container.set_attribute("data-theme", theme).unwrap();
+        for theme in crate::appearance::THEMES {
+            short_container
+                .set_attribute("data-theme", theme.color_scheme)
+                .unwrap();
+            short_container
+                .set_attribute("data-appearance-theme", theme.id)
+                .unwrap();
             let style = web_sys::window()
                 .unwrap()
                 .get_computed_style(&short_body)
                 .unwrap()
                 .unwrap();
-            let foreground = luminance(&style.get_property_value("color").unwrap());
-            let background = luminance(&style.get_property_value("background-color").unwrap());
+            let text = style.get_property_value("color").unwrap();
+            let fill = style.get_property_value("background-color").unwrap();
+            match theme.id {
+                "light" => assert_eq!(
+                    (text.as_str(), fill.as_str()),
+                    ("rgb(33, 41, 46)", "rgb(225, 243, 240)")
+                ),
+                "dark" => assert_eq!(
+                    (text.as_str(), fill.as_str()),
+                    ("rgb(255, 255, 255)", "rgb(38, 79, 120)")
+                ),
+                _ => {}
+            }
+            let foreground = luminance(&text);
+            let background = luminance(&fill);
             let contrast =
                 (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
             assert!(
                 contrast >= 4.5,
-                "User text must remain readable in {theme}: contrast {contrast}"
+                "User text must remain readable in {}: contrast {contrast}",
+                theme.label
             );
         }
 

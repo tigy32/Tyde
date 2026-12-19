@@ -58,43 +58,43 @@
     --selection-bg: color-mix(in srgb, var(--accent-primary) 35%, transparent);
 }
 
-/* --- Light theme --- */
+/* --- Tyde Light · Harbour --- */
 [data-theme="light"] {
     color-scheme: light;
 
     --tool-command-background: var(--surface-0);
-    --surface-base: #f5f5f5;
-    --surface-0: #fafafa;
+    --surface-base: #ffffff;
+    --surface-0: #f5f7f7;
     --surface-1: #ffffff;
-    --surface-2: #f0f0f0;
-    --surface-3: #e5e5e5;
-    --surface-hover: rgba(0, 0, 0, 0.04);
+    --surface-2: #e9eff0;
+    --surface-3: #dce6e8;
+    --surface-hover: rgba(20, 66, 75, 0.07);
 
-    --text-primary: #1e1e1e;
-    --text-secondary: #616161;
-    --text-tertiary: #9e9e9e;
-    --text-bright: #000000;
+    --text-primary: #21292e;
+    --text-secondary: #495c63;
+    --text-tertiary: #56656b;
+    --text-bright: #101b20;
     --text-on-accent: #ffffff;
 
-    --border-primary: #d4d4d4;
-    --border-secondary: #c0c0c0;
+    --border-primary: #dae2e4;
+    --border-secondary: #b9c8cc;
 
-    --accent-primary: #0066b8;
-    --accent-hover: #1177c8;
-    --accent-link: #0066b8;
-    --accent-subtle: rgba(0, 102, 184, 0.10);
+    --accent-primary: #006c76;
+    --accent-hover: #005763;
+    --accent-link: #00616c;
+    --accent-subtle: #cfebe9;
 
-    --success: #16825d;
-    --warning: #bf8803;
-    --error: #cd3131;
-    --info: #0066b8;
+    --success: #086547;
+    --warning: #835000;
+    --error: #b02c3e;
+    --info: #1c5f85;
 
     --font-sans: system-ui, -apple-system, sans-serif;
     --font-mono: "Cascadia Code", "Fira Code", Consolas, monospace;
 
-    --scrollbar-thumb: rgba(0, 0, 0, 0.15);
-    --scrollbar-thumb-hover: rgba(0, 0, 0, 0.25);
-    --selection-bg: rgba(0, 102, 184, 0.25);
+    --scrollbar-thumb: rgba(33, 41, 46, 0.22);
+    --scrollbar-thumb-hover: rgba(33, 41, 46, 0.38);
+    --selection-bg: #a8dcd9;
 }
 
 /* Named palettes change colors only. Sources and extension guide:
@@ -193,8 +193,10 @@
     --selection-bg: color-mix(in srgb, var(--accent-primary) 25%, transparent);
     --scrollbar-thumb: color-mix(in srgb, var(--text-primary) 20%, transparent);
     --scrollbar-thumb-hover: color-mix(in srgb, var(--text-primary) 35%, transparent);
+}
 
-    /* Older component tokens must resolve to the selected palette too. */
+/* Older component tokens must resolve to the selected palette too. */
+[data-appearance-theme]:not([data-appearance-theme="dark"]) {
     --accent: var(--accent-primary);
     --accent-secondary: var(--accent-link);
     --bg-elevated: var(--surface-1);
@@ -211,6 +213,61 @@
     --status-success: var(--success);
     --diff-added-bg: color-mix(in srgb, var(--success) 12%, transparent);
     --diff-removed-bg: color-mix(in srgb, var(--error) 12%, transparent);
+}
+
+/* Component color roles. Keep the original treatments for the other palettes. */
+:root, [data-theme] {
+    --sidebar-surface: var(--surface-1);
+    --sidebar-tabs: var(--surface-2);
+    --input-surface: var(--surface-2);
+    --input-border: var(--border-primary);
+    --select-chevron: #a0a0a0;
+    --chat-user-surface: #264f78;
+    --chat-user-text: #ffffff;
+    --chat-activity: #4a9eff;
+    --reasoning-surface: rgba(180, 0, 255, 0.06);
+    --reasoning-border: rgba(207, 92, 255, 0.15);
+    --reasoning-heading: rgba(236, 156, 255, 0.96);
+    --reasoning-hover: rgba(255, 255, 255, 0.05);
+    --reasoning-tokens: rgba(236, 156, 255, 0.85);
+    --reasoning-text: rgba(230, 213, 240, 0.96);
+    --inline-code-surface: rgba(255, 255, 255, 0.08);
+    --tool-surface: rgba(255, 255, 255, 0.03);
+    --context-task-link: #2f8ff6;
+    --timing-command: #4d9bea;
+    --timing-tool: #ad83e6;
+    --review-hover-text: #ffffff;
+    --review-pending: #e0b34a;
+    --review-ai: #b88aff;
+}
+
+[data-appearance-theme="light"] {
+    --bg-primary: var(--surface-1);
+    --border-color: var(--border-primary);
+    --color-error: var(--error);
+    --color-warning: var(--warning);
+    --sidebar-surface: var(--surface-0);
+    --sidebar-tabs: var(--surface-0);
+    --input-surface: var(--surface-1);
+    --input-border: var(--border-secondary);
+    --select-chevron: var(--text-tertiary);
+    --chat-user-surface: #e1f3f0;
+    --chat-user-text: var(--text-primary);
+    --chat-activity: var(--accent-primary);
+    --reasoning-surface: transparent;
+    --reasoning-border: transparent;
+    --reasoning-heading: var(--text-primary);
+    --reasoning-hover: var(--surface-hover);
+    --reasoning-tokens: var(--text-tertiary);
+    --reasoning-text: var(--text-secondary);
+    --inline-code-surface: var(--surface-2);
+    --tool-surface: var(--surface-0);
+    --context-task-link: var(--accent-link);
+    --timing-command: var(--info);
+    --timing-tool: #62459a;
+    --review-hover-text: var(--text-bright);
+    --review-pending: var(--warning);
+    --review-ai: #62459a;
 }
 
 /* ===== Reset ===== */
@@ -487,8 +544,8 @@ details summary:focus:not(:focus-visible) {
     appearance: none;
     -webkit-appearance: none;
     background-image:
-        linear-gradient(45deg, transparent calc(50% - 0.75px), #a0a0a0 calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px)),
-        linear-gradient(135deg, transparent calc(50% - 0.75px), #a0a0a0 calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px));
+        linear-gradient(45deg, transparent calc(50% - 0.75px), var(--select-chevron) calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px)),
+        linear-gradient(135deg, transparent calc(50% - 0.75px), var(--select-chevron) calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px));
     background-repeat: no-repeat;
     background-position: right 14px center, right 10px center;
     background-size: 4px 4px;
@@ -500,8 +557,8 @@ details summary:focus:not(:focus-visible) {
     font-size: 0.846rem;
     font-weight: 500;
     color: var(--text-secondary);
-    background-color: var(--surface-2);
-    border: 1px solid var(--border-primary);
+    background-color: var(--input-surface);
+    border: 1px solid var(--input-border);
     border-radius: 4px;
     cursor: pointer;
     transition: background 0.12s, color 0.12s, border-color 0.12s;
@@ -986,6 +1043,23 @@ details summary:focus:not(:focus-visible) {
     border-color: var(--border-secondary);
 }
 
+[data-appearance-theme="light"] .project-rail {
+    background: var(--surface-2);
+}
+
+[data-appearance-theme="light"] .rail-item.rail-project {
+    background: transparent;
+    border-color: transparent;
+}
+
+[data-appearance-theme="light"] .project-rail :is(.rail-item, .rail-toggle):hover {
+    background: var(--surface-hover);
+}
+
+[data-appearance-theme="light"] .project-rail .rail-item.active {
+    background: var(--accent-subtle);
+}
+
 .rail-item.rail-workbench.active .rail-tag,
 .rail-item.rail-workbench.active .rail-label,
 .rail-item.rail-workbench:hover .rail-tag,
@@ -1082,7 +1156,7 @@ details summary:focus:not(:focus-visible) {
 }
 
 .rail-label-input {
-    background: var(--surface-2);
+    background: var(--input-surface);
     border: 1px solid var(--border-secondary);
     border-radius: 3px;
     color: var(--text-primary);
@@ -1272,7 +1346,7 @@ details summary:focus:not(:focus-visible) {
 
 .browser-host-select {
     padding: 5px 28px 5px 10px;
-    background-color: var(--surface-2);
+    background-color: var(--input-surface);
     color: var(--text-primary);
     border: 1px solid var(--border-secondary);
     border-radius: 4px;
@@ -1392,7 +1466,7 @@ details summary:focus:not(:focus-visible) {
 
 /* ===== Dock Zones ===== */
 .dock-zone {
-    background: var(--surface-1);
+    background: var(--sidebar-surface);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2281,6 +2355,11 @@ kbd {
     color: #388bff;
 }
 
+[data-appearance-theme="light"] .backend-badge:not(.sidebar-backend-label) {
+    color: var(--text-primary);
+    background: var(--surface-3);
+}
+
 /* ===== Views ===== */
 
 .placeholder-text {
@@ -3038,7 +3117,7 @@ kbd {
     margin-top: 6px;
 }
 
-/* --- User message: right-aligned blue bubble --- */
+/* --- User message: right-aligned bubble --- */
 .chat-card-user {
     background: transparent;
     color: var(--text-primary);
@@ -3055,8 +3134,8 @@ kbd {
 }
 
 .chat-card-user .chat-card-body {
-    background: #264f78;
-    color: #ffffff;
+    background: var(--chat-user-surface);
+    color: var(--chat-user-text);
     border-radius: 6px;
     padding: 6px 10px;
     max-width: 85%;
@@ -3078,7 +3157,7 @@ kbd {
     min-height: 24px;
 }
 
-/* --- Assistant message: full-width dark card --- */
+/* --- Assistant message: full-width card --- */
 .chat-card-assistant {
     background: var(--surface-1);
     color: var(--text-primary);
@@ -3206,6 +3285,11 @@ kbd {
     color: var(--text-secondary);
     font-size: 0.85em;
     opacity: 0.8;
+}
+
+[data-appearance-theme="light"] :is(.context-compaction-metric, .context-compaction-method, .compacting-card-note) {
+    color: var(--text-tertiary);
+    opacity: 1;
 }
 
 @keyframes compacting-spin {
@@ -3498,16 +3582,16 @@ kbd {
 .chat-card-reasoning {
     margin: 6px 0;
     padding: 0;
-    background: rgba(180, 0, 255, 0.06);
+    background: var(--reasoning-surface);
     border-radius: 6px;
-    border: 1px solid rgba(207, 92, 255, 0.15);
+    border: 1px solid var(--reasoning-border);
     overflow: hidden;
 }
 
 .chat-card-reasoning summary {
     font-size: 1rem;
     font-weight: 600;
-    color: rgba(236, 156, 255, 0.96);
+    color: var(--reasoning-heading);
     cursor: pointer;
     user-select: none;
     display: flex;
@@ -3518,7 +3602,7 @@ kbd {
 }
 
 .chat-card-reasoning summary:hover {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--reasoning-hover);
 }
 
 .reasoning-icon {
@@ -3526,15 +3610,19 @@ kbd {
     font-style: normal;
 }
 
+[data-appearance-theme="light"] .reasoning-icon {
+    color: var(--accent-primary);
+}
+
 .reasoning-tokens {
     font-size: 0.846rem;
-    color: rgba(236, 156, 255, 0.85);
+    color: var(--reasoning-tokens);
     font-family: var(--font-mono);
 }
 
 .reasoning-content {
     font-size: 1rem;
-    color: rgba(230, 213, 240, 0.96);
+    color: var(--reasoning-text);
     padding: 2px 10px 10px;
     white-space: pre-wrap;
     font-style: normal;
@@ -3765,6 +3853,10 @@ kbd {
     opacity: 0.8;
 }
 
+[data-appearance-theme="light"] :is(.token-badge, .token-stat-agent, .token-stat-model, .footer-time) {
+    opacity: 1;
+}
+
 .chat-card-footer-right {
     display: inline-flex;
     align-items: center;
@@ -3796,6 +3888,10 @@ kbd {
     background: transparent;
     cursor: pointer;
     line-height: 1;
+}
+
+[data-appearance-theme="light"] .footer-copy-btn {
+    opacity: 0.8;
 }
 
 .footer-copy-btn:hover {
@@ -3855,6 +3951,10 @@ kbd {
     padding: 3px 0 3px 4px;
 }
 
+[data-appearance-theme="light"] .chat-card-tools {
+    background: transparent;
+}
+
 /* No top margin when tools are first visible child (no text body above) */
 .chat-card-tools:first-child,
 .chat-card-header + .chat-card-tools {
@@ -3862,7 +3962,7 @@ kbd {
 }
 
 .tool-card {
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--tool-surface);
     border: 1px solid var(--border-primary);
     border-radius: 6px;
     overflow: hidden;
@@ -3877,7 +3977,7 @@ kbd {
     padding: 6px 8px;
     border: 1px solid var(--border-primary);
     border-radius: 6px;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--tool-surface);
     color: var(--text-muted);
     font-size: 0.78rem;
 }
@@ -4621,8 +4721,8 @@ kbd {
     background: linear-gradient(
         90deg,
         transparent 0%,
-        #4a9eff 40%,
-        #4a9eff 60%,
+        var(--chat-activity) 40%,
+        var(--chat-activity) 60%,
         transparent 100%
     );
     background-size: 200% 100%;
@@ -4637,7 +4737,7 @@ kbd {
 @media (prefers-reduced-motion: reduce) {
     .chat-thinking-ring {
         animation: none;
-        background: #4a9eff;
+        background: var(--chat-activity);
         opacity: 0.45;
     }
 }
@@ -4652,7 +4752,7 @@ kbd {
     font-size: 1.077rem;
     line-height: 1.45;
     color: var(--text-primary);
-    background: var(--surface-2);
+    background: var(--input-surface);
     border: 1px solid var(--border-secondary);
     border-radius: 4px;
     resize: none;
@@ -5401,13 +5501,17 @@ kbd {
     font-size: 0.9em;
     padding: 1px 5px;
     border-radius: 3px;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--inline-code-surface);
     color: var(--text-primary);
 }
 
 .chat-card-user code {
     background: rgba(255, 255, 255, 0.15);
     color: var(--text-bright);
+}
+
+[data-appearance-theme="light"] .chat-card-user :not(pre) > code {
+    background: var(--accent-subtle);
 }
 
 :is(.chat-card-body, .tool-md) .md-code-block {
@@ -5490,6 +5594,15 @@ math merror {
     padding: 0;
     background: none;
     border-radius: 0;
+}
+
+/* The syntax palette can be dark even in a light workspace. */
+[data-appearance-theme="light"] :is(.chat-card-body, .tool-md) .md-code-block pre {
+    background: var(--code-background);
+}
+
+[data-appearance-theme="light"] :is(.chat-card-body, .tool-md) .md-code-block pre code {
+    color: var(--code-foreground);
 }
 
 :is(.chat-card-body, .tool-md) :is(ul, ol) {
@@ -6291,12 +6404,16 @@ math merror {
     padding: 0;
     border: none;
     background: none;
-    color: #2f8ff6;
+    color: var(--context-task-link);
     cursor: pointer;
     font-size: 0.769rem;
     opacity: 0.7;
     white-space: nowrap;
     transition: opacity 0.2s, color 0.2s;
+}
+
+[data-appearance-theme="light"] .context-task-hint {
+    opacity: 1;
 }
 
 .context-task-hint:hover {
@@ -6352,7 +6469,7 @@ math merror {
     align-items: stretch;
     height: 32px;
     min-height: 32px;
-    background: var(--surface-2);
+    background: var(--sidebar-tabs);
     border-bottom: 1px solid var(--border-primary);
     padding: 0 var(--space-2);
     gap: 1px;
@@ -6413,8 +6530,8 @@ math merror {
     font-family: var(--font-sans);
     font-size: 0.923rem;
     color: var(--text-primary);
-    background: var(--surface-2);
-    border: 1px solid var(--border-primary);
+    background: var(--input-surface);
+    border: 1px solid var(--input-border);
     border-radius: 6px;
     outline: none;
 }
@@ -7553,15 +7670,23 @@ math merror {
 }
 
 /* Backend identity and activity use separate colors. */
-[data-sidebar-backend="Claude"] { --sidebar-backend-color: #e8a832; }
-[data-sidebar-backend="Codex"] { --sidebar-backend-color: #6199f0; }
-[data-sidebar-backend="Tycode"] { --sidebar-backend-color: #9a9a9a; }
-[data-sidebar-backend="Kiro"] { --sidebar-backend-color: #b794f6; }
-[data-sidebar-backend="Antigravity"] { --sidebar-backend-color: #34a853; }
-[data-sidebar-backend="Hermes"] { --sidebar-backend-color: #2dd4bf; }
-[data-sidebar-backend="Grok"] { --sidebar-backend-color: #db7fa8; }
-[data-sidebar-backend="IBM Bob"] { --sidebar-backend-color: #579aff; }
-[data-sidebar-backend="OpenCode"] { --sidebar-backend-color: #db8657; }
+[data-sidebar-backend="Claude"] { --sidebar-backend-base: #e8a832; }
+[data-sidebar-backend="Codex"] { --sidebar-backend-base: #6199f0; }
+[data-sidebar-backend="Tycode"] { --sidebar-backend-base: #9a9a9a; }
+[data-sidebar-backend="Kiro"] { --sidebar-backend-base: #b794f6; }
+[data-sidebar-backend="Antigravity"] { --sidebar-backend-base: #34a853; }
+[data-sidebar-backend="Hermes"] { --sidebar-backend-base: #2dd4bf; }
+[data-sidebar-backend="Grok"] { --sidebar-backend-base: #db7fa8; }
+[data-sidebar-backend="IBM Bob"] { --sidebar-backend-base: #579aff; }
+[data-sidebar-backend="OpenCode"] { --sidebar-backend-base: #db8657; }
+
+[data-sidebar-backend] {
+    --sidebar-backend-color: var(--sidebar-backend-base);
+}
+
+[data-appearance-theme="light"] [data-sidebar-backend] {
+    --sidebar-backend-color: color-mix(in srgb, var(--sidebar-backend-base) 36%, var(--text-bright));
+}
 
 .session-card[data-sidebar-backend] {
     border-left: 2px solid var(--sidebar-backend-color);
@@ -8183,7 +8308,7 @@ math merror {
 .gp-review-open-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--accent-primary) 24%, transparent);
     border-color: color-mix(in srgb, var(--accent-primary) 62%, transparent);
-    color: #ffffff;
+    color: var(--review-hover-text);
 }
 
 .gp-review-open-btn:disabled {
@@ -8801,8 +8926,8 @@ math merror {
     font-family: var(--font-mono);
     font-size: 0.923rem;
     color: var(--text-primary);
-    background: var(--surface-2);
-    border: 1px solid var(--border-primary);
+    background: var(--input-surface);
+    border: 1px solid var(--input-border);
     border-radius: 4px;
     resize: vertical;
 }
@@ -9231,7 +9356,7 @@ math merror {
 
 .reviewable-diff-banner-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--accent-primary) 20%, transparent);
-    color: #ffffff;
+    color: var(--review-hover-text);
 }
 
 .reviewable-diff-banner-btn:disabled {
@@ -9653,6 +9778,10 @@ math merror {
     color: var(--text-tertiary);
     content: attr(data-md-start);
     user-select: none;
+}
+
+[data-appearance-theme="light"] .md-source-code::before {
+    color: var(--code-foreground);
 }
 
 .md-block-comment,
@@ -10449,8 +10578,8 @@ math merror {
     color: var(--text-primary);
     background-color: var(--surface-1);
     background-image:
-        linear-gradient(45deg, transparent calc(50% - 0.75px), #a0a0a0 calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px)),
-        linear-gradient(135deg, transparent calc(50% - 0.75px), #a0a0a0 calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px));
+        linear-gradient(45deg, transparent calc(50% - 0.75px), var(--select-chevron) calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px)),
+        linear-gradient(135deg, transparent calc(50% - 0.75px), var(--select-chevron) calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px));
     background-repeat: no-repeat;
     background-position: right 14px center, right 10px center;
     background-size: 4px 4px;
@@ -10498,8 +10627,8 @@ math merror {
     font-family: var(--font-sans);
     font-size: 1rem;
     color: var(--text-primary);
-    background: var(--surface-2);
-    border: 1px solid var(--border-primary);
+    background: var(--input-surface);
+    border: 1px solid var(--input-border);
     border-radius: 6px;
     outline: none;
     transition: border-color 0.15s;
@@ -10673,14 +10802,14 @@ math merror {
     font-family: var(--font-sans);
     font-size: 1rem;
     color: var(--text-primary);
-    background-color: var(--surface-2);
+    background-color: var(--input-surface);
     background-image:
-        linear-gradient(45deg, transparent calc(50% - 0.75px), #a0a0a0 calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px)),
-        linear-gradient(135deg, transparent calc(50% - 0.75px), #a0a0a0 calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px));
+        linear-gradient(45deg, transparent calc(50% - 0.75px), var(--select-chevron) calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px)),
+        linear-gradient(135deg, transparent calc(50% - 0.75px), var(--select-chevron) calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px));
     background-repeat: no-repeat;
     background-position: right 14px center, right 10px center;
     background-size: 4px 4px;
-    border: 1px solid var(--border-primary);
+    border: 1px solid var(--input-border);
     border-radius: 6px;
     outline: none;
     cursor: pointer;
@@ -10757,6 +10886,11 @@ math merror {
     transform: translateX(16px);
 }
 
+[data-appearance-theme="light"] .settings-toggle input:checked + .settings-toggle-slider::after,
+[data-appearance-theme="light"] .session-setting-toggle input:checked + .session-setting-toggle-slider::before {
+    background: var(--text-on-accent);
+}
+
 .settings-toggle input:disabled + .settings-toggle-slider {
     opacity: 0.4;
     cursor: not-allowed;
@@ -10769,8 +10903,8 @@ math merror {
     font-family: var(--font-mono);
     font-size: 0.923rem;
     color: var(--text-primary);
-    background: var(--surface-2);
-    border: 1px solid var(--border-primary);
+    background: var(--input-surface);
+    border: 1px solid var(--input-border);
     border-radius: 6px;
     outline: none;
     transition: border-color 0.15s;
@@ -13200,8 +13334,8 @@ math merror {
     font-size: 0.82rem;
     font-family: var(--font-sans);
     color: var(--text-primary);
-    background-color: var(--surface-2);
-    border: 1px solid var(--border-primary);
+    background-color: var(--input-surface);
+    border: 1px solid var(--input-border);
     border-radius: 4px;
     padding: 2px 28px 2px 6px;
     outline: none;
@@ -13216,8 +13350,8 @@ math merror {
     font-size: 0.82rem;
     font-family: var(--font-sans);
     color: var(--text-primary);
-    background: var(--surface-2);
-    border: 1px solid var(--border-primary);
+    background: var(--input-surface);
+    border: 1px solid var(--input-border);
     border-radius: 4px;
     padding: 2px 6px;
     outline: none;
@@ -13742,7 +13876,7 @@ pre.tool-error-pre {
     { background: color-mix(in srgb, var(--accent-primary) 15%, transparent); color: var(--accent-primary); }
 .review-status-badge.submitted,
 .review-status-badge[data-status="submitted"]
-    { background: rgba(220, 170, 60, 0.18); color: #e0b34a; }
+    { background: rgba(220, 170, 60, 0.18); color: var(--review-pending); }
 .review-status-badge.consumed,
 .review-status-badge[data-status="consumed"]
     { background: rgba(78, 201, 176, 0.15); color: var(--success); }
@@ -13771,7 +13905,7 @@ pre.tool-error-pre {
 
 .review-status-banner.submitted {
     background: rgba(220, 170, 60, 0.10);
-    border-left-color: #e0b34a;
+    border-left-color: var(--review-pending);
 }
 
 .review-status-banner.consumed {
@@ -13910,14 +14044,14 @@ pre.tool-error-pre {
 
 .review-count-badge.ai {
     background: rgba(184, 138, 255, 0.18);
-    color: #b88aff;
+    color: var(--review-ai);
 }
 
 /* Draft-composer indicator on a file-list row when the inline composer
  * is open against a file other than the one currently being viewed. */
 .review-count-badge.draft {
     background: rgba(224, 179, 74, 0.20);
-    color: #e0b34a;
+    color: var(--review-pending);
 }
 
 .review-center {
@@ -13976,8 +14110,8 @@ pre.tool-error-pre {
     box-sizing: border-box;
     background-color: var(--surface-0);
     background-image:
-        linear-gradient(45deg, transparent calc(50% - 0.75px), #a0a0a0 calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px)),
-        linear-gradient(135deg, transparent calc(50% - 0.75px), #a0a0a0 calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px));
+        linear-gradient(45deg, transparent calc(50% - 0.75px), var(--select-chevron) calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px)),
+        linear-gradient(135deg, transparent calc(50% - 0.75px), var(--select-chevron) calc(50% - 0.75px) calc(50% + 0.75px), transparent calc(50% + 0.75px));
     background-repeat: no-repeat;
     background-position: right 14px center, right 10px center;
     background-size: 4px 4px;
@@ -14285,7 +14419,7 @@ pre.tool-error-pre {
         color-mix(in srgb, var(--accent-primary) 28%, transparent) 0%,
         color-mix(in srgb, var(--accent-primary) 18%, transparent) 100%);
     border-color: color-mix(in srgb, var(--accent-primary) 62%, transparent);
-    color: #ffffff;
+    color: var(--review-hover-text);
     box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset,
                 0 2px 8px color-mix(in srgb, var(--accent-primary) 30%, transparent);
 }
@@ -14349,7 +14483,7 @@ pre.tool-error-pre {
         color-mix(in srgb, var(--accent-primary) 28%, transparent) 0%,
         color-mix(in srgb, var(--accent-primary) 18%, transparent) 100%);
     border-color: color-mix(in srgb, var(--accent-primary) 62%, transparent);
-    color: #ffffff;
+    color: var(--review-hover-text);
     box-shadow: 0 2px 8px color-mix(in srgb, var(--accent-primary) 30%, transparent);
 }
 
@@ -14657,7 +14791,7 @@ select.review-send-target {
 }
 
 .review-suggestion-card.pending {
-    border-left-color: #e0b34a;
+    border-left-color: var(--review-pending);
 }
 
 .review-suggestion-card.rejected {
@@ -14666,7 +14800,7 @@ select.review-send-target {
 }
 
 .review-comment-card[data-source="ai_suggestion"] {
-    border-left-color: #b88aff;
+    border-left-color: var(--review-ai);
 }
 
 .review-comment-header {
@@ -14689,8 +14823,8 @@ select.review-send-target {
 }
 
 .review-source-pill.user          { background: color-mix(in srgb, var(--accent-primary) 18%, transparent); color: var(--accent-primary); }
-.review-source-pill.ai            { background: rgba(184, 138, 255, 0.18); color: #b88aff; }
-.review-source-pill.ai-pending    { background: rgba(224, 179, 74, 0.18); color: #e0b34a; }
+.review-source-pill.ai            { background: rgba(184, 138, 255, 0.18); color: var(--review-ai); }
+.review-source-pill.ai-pending    { background: rgba(224, 179, 74, 0.18); color: var(--review-pending); }
 .review-source-pill.ai-rejected   { background: rgba(160, 160, 160, 0.18); color: var(--text-tertiary); }
 
 .review-stale-pill {
@@ -14701,7 +14835,7 @@ select.review-send-target {
     padding: 1px 6px;
     border-radius: 3px;
     background: rgba(224, 179, 74, 0.18);
-    color: #e0b34a;
+    color: var(--review-pending);
 }
 
 .review-comment-time {
@@ -18213,10 +18347,10 @@ button.swarm-card-member:hover { background: var(--surface-hover); }
 }
 .sidebar-center { grid-column: 3; grid-row: 1 / 3; min-width: 0; min-height: 0; display: flex; overflow: hidden; }
 .sidebar-center > .center-zone { flex: 1; min-width: 0; }
-.sidebar-bar { min-width: 0; grid-row: 1; background: var(--surface-1); }
+.sidebar-bar { min-width: 0; grid-row: 1; background: var(--sidebar-surface); }
 .sidebar-bar-left { grid-column: 1; }
 .sidebar-bar-right { grid-column: 5; }
-.sidebar-panel { min-width: 0; background: var(--surface-1); }
+.sidebar-panel { min-width: 0; background: var(--sidebar-surface); }
 .sidebar-resize-left { grid-column: 2; grid-row: 1 / 3; }
 .sidebar-resize-right { grid-column: 4; grid-row: 1 / 3; }
 .sidebar-bar .dock-tab-bar { padding: 0 2px; height: 100%; min-height: 34px; flex-wrap: wrap; overflow: visible; }
@@ -18485,7 +18619,7 @@ button.swarm-card-member:hover { background: var(--surface-hover); }
 .task-limit-others[open] > summary::after { content: "⌃"; }
 .task-limit-buckets { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 10px; padding-top: 10px; }
 .task-limit-others:not([open]) > .task-limit-buckets { display: none; }
-.task-agent-controls input { margin-left: auto; min-width: 100px; width: 160px; background: var(--surface-2); color: var(--text-primary); border: 1px solid var(--border-primary); border-radius: 6px; padding: 7px; font: inherit; }
+.task-agent-controls input { margin-left: auto; min-width: 100px; width: 160px; background: var(--input-surface); color: var(--text-primary); border: 1px solid var(--input-border); border-radius: 6px; padding: 7px; font: inherit; }
 .task-agent-controls [aria-pressed=true] { color: var(--accent-link); outline: 1px solid var(--border-primary); border-radius: 6px; }
 .task-agent-list .session-task-row { font-family: var(--font-sans); font-size: .85rem; padding: 3px 8px; min-height: 30px; border-bottom: 1px solid var(--border-primary); align-items: center; }
 .task-agent-list .session-task-row-name { flex: 0 1 280px; min-width: 80px; max-width: 34%; padding: 3px 0; }
@@ -18499,8 +18633,8 @@ button.swarm-card-member:hover { background: var(--surface-hover); }
 .task-time-metrics dd { margin: 4px 0; font-size: .9rem; }
 .task-timing-legend { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 16px; }
 .task-timing-legend > span[class] { padding-left: 8px; border-left: 5px solid currentColor; }
-.timing-command { color: #4d9bea; }
-.timing-tool { color: #ad83e6; }
+.timing-command { color: var(--timing-command); }
+.timing-tool { color: var(--timing-tool); }
 .timing-wait { color: #e0a33a; }
 [data-theme="light"] .timing-wait, [data-theme="light"] .phase-wait { color: #7a4f00; }
 .task-timing-agent, .task-timing-axis { display: grid; grid-template-columns: minmax(140px, 220px) minmax(120px, 1fr); align-items: start; gap: 12px; padding: 6px 16px; border-bottom: 1px solid var(--border-primary); }
@@ -18537,8 +18671,8 @@ button.swarm-card-member:hover { background: var(--surface-hover); }
 .task-time-interrupted { background-image: linear-gradient(90deg, transparent calc(100% - 3px), var(--text-primary) calc(100% - 3px)); }
 .phase-starting { color: #8aa4b8; }
 .phase-model { color: #3fb68b; }
-.phase-command { color: #4d9bea; }
-.phase-tool { color: #ad83e6; }
+.phase-command { color: var(--timing-command); }
+.phase-tool { color: var(--timing-tool); }
 .phase-wait { color: #e0a33a; }
 .phase-human { color: #e5605b; }
 .phase-queued { color: #c9b458; }
