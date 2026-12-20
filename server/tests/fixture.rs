@@ -1,7 +1,8 @@
 use settings_model::HostBootstrapPayload;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use protocol::{
@@ -113,7 +114,9 @@ pub fn init_tracing() {
 // Pause only transport writes; host registration and actor attachment keep running.
 struct PausedWriter {
     writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    pause: Arc<AtomicBool>,
     release: tokio::sync::oneshot::Receiver<()>,
+    flush: Option<tokio::sync::oneshot::Receiver<()>>,
     entered: Option<tokio::sync::oneshot::Sender<()>>,
     released: bool,
 }
@@ -124,7 +127,7 @@ impl tokio::io::AsyncWrite for PausedWriter {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        if !self.released {
+        if !self.released && self.pause.load(Ordering::Acquire) {
             if let Some(entered) = self.entered.take() {
                 let _ = entered.send(());
             }
@@ -143,6 +146,13 @@ impl tokio::io::AsyncWrite for PausedWriter {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
+        if self.released
+            && let Some(flush) = &mut self.flush
+        {
+            std::task::ready!(std::future::Future::poll(std::pin::Pin::new(flush), cx))
+                .expect("mobile flush gate dropped");
+            self.flush = None;
+        }
         std::pin::Pin::new(&mut self.writer).poll_flush(cx)
     }
 
@@ -834,7 +844,9 @@ impl Fixture {
                 .expect("paused connection handshake");
             connection.writer = Box::new(PausedWriter {
                 writer: connection.writer,
+                pause: Arc::new(AtomicBool::new(true)),
                 release: released,
+                flush: None,
                 entered: Some(entered),
                 released: false,
             });
@@ -2348,7 +2360,7 @@ async fn connect_client_with_bootstrap(
 }
 
 // Keep paused Tokio clocks from advancing while the real store threads do I/O.
-async fn read_initial_host_bootstrap(client: &mut client::Connection) -> HostBootstrapPayload {
+pub async fn read_initial_host_bootstrap(client: &mut client::Connection) -> HostBootstrapPayload {
     let next_event = client.next_event();
     tokio::pin!(next_event);
     let env = loop {
@@ -2391,15 +2403,39 @@ pub async fn connect_raw_mobile_client(
     host: server::HostHandle,
     device_id: &str,
 ) -> client::Connection {
+    connect_mobile_with_gates(host, device_id, None).await
+}
+
+pub struct MobileOutputGates {
+    pub pause: Arc<AtomicBool>,
+    pub writes: tokio::sync::oneshot::Receiver<()>,
+    pub flush: tokio::sync::oneshot::Receiver<()>,
+}
+
+pub async fn connect_mobile_with_gates(
+    host: server::HostHandle,
+    device_id: &str,
+    gates: Option<MobileOutputGates>,
+) -> client::Connection {
     let (client_stream, server_stream) = tokio::io::duplex(8192);
     let server_config = server::ServerConfig::current();
     let client_config = client::ClientConfig::current();
     let device_id = protocol::MobileDeviceId(device_id.to_owned());
 
     tokio::spawn(async move {
-        let conn = server::accept(&server_config, server_stream)
+        let mut conn = server::accept(&server_config, server_stream)
             .await
             .expect("mobile handshake failed");
+        if let Some(gates) = gates {
+            conn.writer = Box::new(PausedWriter {
+                writer: conn.writer,
+                pause: gates.pause,
+                release: gates.writes,
+                flush: Some(gates.flush),
+                entered: None,
+                released: false,
+            });
+        }
         if let Err(err) = server::run_mobile_connection(conn, host, device_id).await {
             eprintln!("mobile connection loop failed: {err:?}");
         }

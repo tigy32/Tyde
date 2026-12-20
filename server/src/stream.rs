@@ -41,6 +41,7 @@ pub(crate) enum SchedulerToken {
 struct Queues {
     control: VecDeque<QueuedOutput>,
     chat: VecDeque<QueuedOutput>,
+    pending_mobile_stats: HashMap<StreamPath, u8>,
     bulk: VecDeque<QueuedOutput>,
     replay: VecDeque<QueuedOutput>,
     prefer_replay: bool,
@@ -61,6 +62,7 @@ struct Queues {
 
 #[derive(Clone)]
 pub(crate) struct OutputQueue {
+    mobile: bool,
     inner: Arc<Mutex<Queues>>,
     ready: Arc<Notify>,
     replay_capacity: Arc<Semaphore>,
@@ -75,9 +77,10 @@ pub(crate) struct OutputQueue {
     audio_high_water_packets: Arc<AtomicU64>,
 }
 
-impl Default for OutputQueue {
-    fn default() -> Self {
+impl OutputQueue {
+    pub fn new(mobile: bool) -> Self {
         Self {
+            mobile,
             inner: Arc::default(),
             ready: Arc::default(),
             replay_capacity: Arc::new(Semaphore::new(2)),
@@ -91,6 +94,10 @@ impl Default for OutputQueue {
             #[cfg(feature = "test-support")]
             replay_changed: Arc::default(),
         }
+    }
+
+    pub fn is_mobile(&self) -> bool {
+        self.mobile
     }
 }
 
@@ -140,7 +147,7 @@ pub(crate) struct OutputReceiver {
 }
 
 pub(crate) fn output_channel() -> (OutputQueue, OutputReceiver) {
-    let queue = OutputQueue::default();
+    let queue = OutputQueue::new(false);
     queue.set_close_on_no_streams();
     (queue.clone(), OutputReceiver { queue })
 }
@@ -226,7 +233,16 @@ impl OutputQueue {
             OutputLane::Audio | OutputLane::Replay => {}
         }
     }
-    fn subtract_lane_bytes(queues: &mut Queues, item: &QueuedOutput) {
+    fn account_removal(queues: &mut Queues, item: &QueuedOutput) {
+        let envelope = &item.frame.envelope;
+        if envelope.kind == FrameKind::AgentActivityStats
+            && let Some(count) = queues.pending_mobile_stats.get_mut(&envelope.stream)
+        {
+            *count -= 1;
+            if *count == 0 {
+                queues.pending_mobile_stats.remove(&envelope.stream);
+            }
+        }
         match item.lane {
             OutputLane::Control => {
                 queues.control_bytes = queues.control_bytes.saturating_sub(item.bytes)
@@ -297,7 +313,7 @@ impl OutputQueue {
             if lane == OutputLane::Audio {
                 queues.audio_packets = queues.audio_packets.saturating_sub(item.audio_packets)
             } else {
-                Self::subtract_lane_bytes(queues, item)
+                Self::account_removal(queues, item)
             }
         }
         item
@@ -361,6 +377,22 @@ impl OutputQueue {
             drop(queues);
             self.ready.notify_one();
             return Ok(());
+        }
+        // Keep the first pending snapshot in place so continuous streaming
+        // cannot postpone it forever. Only the newer, unsent tail is superseded.
+        let envelope = &output.frame.envelope;
+        let mobile_stats = self.mobile && envelope.kind == FrameKind::AgentActivityStats;
+        if mobile_stats && queues.pending_mobile_stats.get(&envelope.stream) == Some(&2) {
+            let stale = queues
+                .chat
+                .iter()
+                .rposition(|item| {
+                    item.frame.envelope.kind == FrameKind::AgentActivityStats
+                        && item.frame.envelope.stream == envelope.stream
+                })
+                .and_then(|index| queues.chat.remove(index))
+                .expect("counted mobile stats must be in the chat queue");
+            Self::account_removal(&mut queues, &stale);
         }
         let (limit, byte_limit) = match output.lane {
             OutputLane::Control | OutputLane::Chat | OutputLane::Bulk => (None, LANE_BYTE_LIMIT),
@@ -432,6 +464,12 @@ impl OutputQueue {
                 continue;
             }
             *queues.pending_tokens.entry(token.clone()).or_default() += 1;
+        }
+        if mobile_stats {
+            *queues
+                .pending_mobile_stats
+                .entry(envelope.stream.clone())
+                .or_default() += 1;
         }
         Self::queue_mut(&mut queues, lane).push_back(output);
         Self::add_lane_bytes(&mut queues, lane, bytes);

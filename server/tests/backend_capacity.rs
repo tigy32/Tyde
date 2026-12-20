@@ -657,12 +657,18 @@ async fn usage_compaction_recovers_once_after_quota_rejection() {
 
 #[tokio::test]
 async fn usage_limits_resume_only_the_interrupted_work() {
+    use protocol::{
+        AgentActivityStatsPayload, AgentBootstrapEvent, AgentBootstrapPayload, ChatEvent,
+    };
     use server::backend::mock::{MockRequest, MockScript, MockTurn};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     let mut fixture = Fixture::new().await;
     let agent = fixture
         .spawn_scripted(
             "usage interrupt",
-            MockScript::one(MockTurn::held_text("working")).then(MockTurn::text("continued")),
+            MockScript::one(MockTurn::held_text("working"))
+                .then(MockTurn::text_streamed_per_character("continued")),
         )
         .await;
     fixture.next_chat_event_matching(&agent, "working", |event| {
@@ -671,9 +677,89 @@ async fn usage_limits_resume_only_the_interrupted_work() {
     set_usage_setting(&mut fixture, "/usage_limits/enabled", true).await;
     quota(&fixture, 90, wall_ms().saturating_sub(1)).await;
     usage_notice(&mut fixture, &agent, "Usage limit pause:").await;
+    fixture
+        .next_chat_event_matching(&agent, "paused turn idle", |event| {
+            matches!(event, ChatEvent::TypingStatusChanged(false))
+        })
+        .await;
+
+    let pause = Arc::new(AtomicBool::new(false));
+    let (allow_writes, writes) = tokio::sync::oneshot::channel();
+    let (allow_flush, flush) = tokio::sync::oneshot::channel();
+    let mut phone = fixture::connect_mobile_with_gates(
+        fixture.host_for_test(),
+        "paused-phone",
+        Some(fixture::MobileOutputGates {
+            pause: pause.clone(),
+            writes,
+            flush,
+        }),
+    )
+    .await;
+    let bootstrap = fixture::read_initial_host_bootstrap(&mut phone).await;
+    let stream = &bootstrap
+        .agents
+        .iter()
+        .find(|a| a.agent_id == agent.new_agent.agent_id)
+        .expect("paused agent")
+        .instance_stream;
+    fixture::send_load_agent_on(&mut phone, stream).await;
+    let replay: AgentBootstrapPayload = next_frame_matching_on(&mut phone, "paused agent", |env| {
+        env.kind == FrameKind::AgentBootstrap && env.stream == *stream
+    })
+    .await
+    .parse_payload()
+    .unwrap();
+    assert!(replay.events.iter().any(|event| matches!(event,
+        AgentBootstrapEvent::AgentActivityStats(p) if p.stats.usage_limit_pause.as_ref().is_some_and(|pause| pause.resume_interrupted_turn)
+    )));
+
+    // Build a real mobile backlog while the independent desktop drains the turn.
+    pause.store(true, Ordering::Release);
     quota(&fixture, 1, wall_ms() + 18_000_000).await;
     usage_notice(&mut fixture, &agent, "Usage limit pause ended").await;
-    fixture.finish_turn(&agent).await;
+    let desktop = fixture.finish_turn(&agent).await;
+    allow_writes.send(()).unwrap();
+    // The peer must receive the whole short burst before the first flush returns.
+    let resumed = fixture::finish_turn_on(&mut phone, stream).await;
+    allow_flush.send(()).unwrap();
+    let mut stats = Vec::new();
+    let mut deltas = String::new();
+    for frame in resumed.frames {
+        if frame.kind == FrameKind::AgentActivityStats {
+            let snapshot = frame.parse_payload::<AgentActivityStatsPayload>().unwrap();
+            assert_eq!(snapshot.agent_id, agent.new_agent.agent_id);
+            assert!(snapshot.stats.usage_limit_pause.is_none());
+            stats.push(snapshot.stats);
+        } else if frame.kind == FrameKind::ChatEvent
+            && let ChatEvent::StreamDelta(delta) = frame.parse_payload().unwrap()
+        {
+            assert!(!stats.is_empty(), "clear the pause before resumed text");
+            deltas.push_str(&delta.text);
+        }
+    }
+    assert!(
+        deltas == "continued",
+        "all chat deltas must arrive in order"
+    );
+    assert_eq!(stats.len(), 2, "retain the first and latest snapshots");
+    let desktop_stats: Vec<_> = desktop
+        .frames
+        .iter()
+        .filter(|frame| frame.kind == FrameKind::AgentActivityStats)
+        .map(|frame| {
+            frame
+                .parse_payload::<AgentActivityStatsPayload>()
+                .unwrap()
+                .stats
+        })
+        .collect();
+    assert!(desktop_stats.len() > stats.len());
+    assert!(
+        stats.last() == desktop_stats.last(),
+        "preserve final accounting"
+    );
+    drop(phone);
     let control = fixture.mock(&agent).await;
     assert_eq!(
         control
@@ -723,10 +809,21 @@ async fn usage_limits_resume_only_the_interrupted_work() {
         .await;
     quota(&fixture, 0, wall_ms() + 18_000_000).await;
     usage_notice(&mut fixture, &agent, "Usage limit pause ended").await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    fixture
+        .next_frame_matching("usage pause cleared after cancellation", |env| {
+            env.stream == agent.stream
+                && env.kind == FrameKind::AgentActivityStats
+                && env
+                    .parse_payload::<AgentActivityStatsPayload>()
+                    .unwrap()
+                    .stats
+                    .usage_limit_pause
+                    .is_none()
+        })
+        .await;
     assert_eq!(
         control
-            .requests()
+            .requests_after_commands()
             .await
             .iter()
             .filter(|request| matches!(request, MockRequest::Input(_)))

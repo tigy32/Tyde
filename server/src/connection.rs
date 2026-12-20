@@ -266,7 +266,7 @@ async fn supervise_connection_scope(
         outgoing_seq,
     } = connection;
 
-    let output_queue = OutputQueue::default();
+    let output_queue = OutputQueue::new(mobile_connection);
     let lifetime = ConnectionLifetime {
         output: output_queue.clone(),
         cancel: cancel.clone(),
@@ -529,6 +529,7 @@ where
     let mut pending_records = std::collections::VecDeque::<EncodedRecord>::new();
     let mut pending_record_stream: Option<protocol::StreamPath> = None;
     let mut pending_host_bootstrap = false;
+    let mut flush_pending = false;
     let mut pending_record_completions = Vec::<SchedulerToken>::new();
     let mut pending_record_admission = None;
     let mut deferred_same_stream = std::collections::VecDeque::<QueuedOutput>::new();
@@ -545,7 +546,14 @@ where
     }
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Ok(()),
+            // RTC flush waits for peer ACKs. While it is pending, poll_write
+            // can still fill the transport's bounded window with later frames.
+            flushed = writer.flush(), if flush_pending => {
+                flushed?;
+                flush_pending = false;
+            }
             next = async {
                 if pending_records.is_empty()
                     && let Some(item) = deferred_same_stream.pop_front()
@@ -615,6 +623,7 @@ where
                                 drop(pending_record_admission.take());
                                 pending_record_stream = None;
                                 writer.flush().await?;
+                                flush_pending = false;
                                 if pending_host_bootstrap {
                                     pending_host_bootstrap = false;
                                     if let Some(written) = bootstrap_written.take() {
@@ -626,7 +635,12 @@ where
                             }
                             continue;
                         }
-                        WriterNext::Closed => return Ok(()),
+                        WriterNext::Closed => {
+                            if flush_pending {
+                                writer.flush().await?;
+                            }
+                            return Ok(());
+                        }
                         WriterNext::Output(_) => unreachable!(),
                     }
                 };
@@ -651,6 +665,10 @@ where
                 output.record_written();
                 if records.is_empty() {
                     output.complete(&queued);
+                    if output.is_mobile() && queued.frame.envelope.kind != FrameKind::HostBootstrap {
+                        flush_pending = true;
+                        continue;
+                    }
                 } else {
                     if interleaved {
                         return Err(FrameError::Protocol(
@@ -667,6 +685,7 @@ where
                 }
                 if interleaved || pending_records.is_empty() {
                     writer.flush().await?;
+                    flush_pending = false;
                     if queued.frame.envelope.kind == FrameKind::HostBootstrap {
                         tracing::info!(target: "tyde::connection_bootstrap", elapsed_ms = write_started.elapsed().as_millis(), "host bootstrap transport flush completed");
                         if let Some(written) = bootstrap_written.take() {
@@ -772,7 +791,7 @@ pub fn start_production_writer_probe(
     ProductionWriterProbe,
     tokio::task::JoinHandle<Result<(), FrameError>>,
 ) {
-    let queue = OutputQueue::default();
+    let queue = OutputQueue::new(true);
     let stream = Stream::new(protocol::StreamPath("/host/test".into()), queue.clone());
     let task_queue = queue.clone();
     let task = tokio::spawn(async move {
