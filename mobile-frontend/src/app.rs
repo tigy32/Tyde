@@ -3628,6 +3628,22 @@ mod wasm_tests {
                 && container.query_selector(".chat-header-center .chat-connection-status").unwrap().is_none()
                 && projected()?.chat_connection_status.is_none(),
                 "A horizontal bar keeps one compact chat-local header, with live latency at its action edge, not inside the title")?;
+            navigate(NativeIntent::RegularWidth)?;
+            let original_layout = shell.style().css_text();
+            shell.style().set_property("width", "669px").unwrap();
+            shell.style().set_property("--native-chat-status-right", "124px").unwrap();
+            next_tick().await;
+            let shared_row = find(".chat-header")?.get_bounding_client_rect();
+            let more = find("[data-mobile-test='chat-more']")?.get_bounding_client_rect();
+            let latency = horizontal_status.get_bounding_client_rect();
+            check(projected()?.chat_status_row_height == Some(45)
+                && shared_row.height() == 45.0 && more.right() <= shared_row.right() - 124.0
+                && more.width() >= 44.0 && latency.width() > 0.0 && latency.right() <= more.left()
+                && find("[data-mobile-test='chat-title']")?.get_bounding_client_rect().right() <= latency.left()
+                && find("[data-mobile-test='chat-input']")?.is_same_node(Some(&composer)),
+                "The Duo chat row keeps its title, latency and menu clear of the system clock")?;
+            shell.style().set_css_text(&original_layout);
+            navigate(NativeIntent::RegularLandscape)?;
             navigate(NativeIntent::ChatDockShell)?;
             next_tick().await;
             check(find("[data-mobile-test='chat-back']")?.get_bounding_client_rect().height() == 0.0

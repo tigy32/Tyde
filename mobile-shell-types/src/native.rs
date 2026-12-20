@@ -189,7 +189,7 @@ native_struct!(NativePresentation {
     sidebar_available: [bool], sidebar_open: [bool], chat_header_owner: [Option<NativeChatHeaderOwner>],
     root_status_owner: [Option<NativeRootStatusOwner>], root_connected_status: [Option<NativeConnectedStatus>],
     chat_dock_owner: [Option<NativeChatDockOwner>], chat_connection_status: [Option<NativeChatConnectionStatus>],
-    chat_back_label: [Option<String>],
+    chat_back_label: [Option<String>], chat_status_row_height: [Option<u32>],
     board_toolbar: [Option<bool>], activity_rail: [Option<NativeActivityRail>],
     back_surface_version: [Option<u32>], navigation_revision: [Option<u64>], back_ready_revision: [Option<u64>], back_destination: [Option<NativeBackDestination>]
 });
@@ -246,6 +246,7 @@ pub fn bootstrap_javascript() -> Result<String, serde_json::Error> {
         chat_dock_owner: None,
         chat_connection_status: None,
         chat_back_label: None,
+        chat_status_row_height: None,
         board_toolbar: None,
         activity_rail: None,
         back_surface_version: None,

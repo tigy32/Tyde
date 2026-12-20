@@ -5830,7 +5830,10 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
     grid-template-columns: minmax(0, 1fr);
 }
 
-[data-native-host] .native-workspace-status { flex: none; }
+[data-native-host] .native-workspace-status {
+    flex: none;
+    padding-right: var(--native-chat-status-right, 0px);
+}
 [data-native-host] .native-pane { min-height: 0; min-width: 0; overflow: hidden; }
 [data-native-host] .native-pane[hidden] { display: none; }
 [data-native-host] .native-workspace:not(.native-pairing) .view-header > .view-title,
@@ -6046,6 +6049,9 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
     border-radius: 0;
 }
 [data-native-host][data-native-chat-header="client"] .chat-header:not(:has(.chat-rename-bar)) > :not(.chat-context-bar) { display: flex; }
+[data-native-host][data-native-chat-header="client"][data-native-chat-dock="client"] .chat-header.tws-header {
+    padding-right: calc(var(--space-3) + var(--native-chat-status-right, 0px));
+}
 [data-native-host][data-native-chat-header="client"][data-native-chat-dock="shell"] .chat-header > :is(.chat-back-button, .chat-sidebar-toggle, .chat-header-actions) { display: none; }
 [data-native-host] .native-split .agents-view .view-header { display: none; }
 [data-native-host] .native-split .agents-view .search-bar { margin: 0; }

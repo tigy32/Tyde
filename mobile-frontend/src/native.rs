@@ -938,6 +938,10 @@ fn presentation(
         sidebar_open: sidebar_visible(state),
         chat_header_owner: state.native_chat_header_owner.get(),
         chat_dock_owner: state.native_chat_dock_owner.get(),
+        chat_status_row_height: (chat
+            && state.native_chat_dock_owner.get()
+                == Some(mobile_shell_types::native::NativeChatDockOwner::Client))
+        .then_some(45),
         chat_back_label: (chat
             && state.native_chat_dock_owner.get()
                 == Some(mobile_shell_types::native::NativeChatDockOwner::Shell))

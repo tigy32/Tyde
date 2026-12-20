@@ -204,6 +204,7 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
     private var loadDocument: (() -> Void)?
     private var documentNavigation: WKNavigation?
     private var lastLayout: NativeLayout?
+    private var chatStatusInset: CGFloat = 0
 
     #if DEBUG
     var navigationDiagnostics: NativeNavigationDiagnostics?
@@ -613,7 +614,34 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
         guard ready, presentation?.workspace == true, webView.superview === view,
               let navigation = tabs.selectedViewController as? UINavigationController,
               let content = navigation.topViewController?.view else { return }
-        webView.frame = content.convert(content.safeAreaLayoutGuide.layoutFrame, to: view)
+        var frame = content.convert(content.safeAreaLayoutGuide.layoutFrame, to: view)
+        var inset: CGFloat = 0
+        if #available(iOS 27.1, *), let state = presentation,
+           backInteraction == nil, backCommitRevision == nil,
+           let rowHeight = state.chat_status_row_height, !state.modal, !state.sidebar_open,
+           navigationBarHidden(for: state.route, state: state),
+           NativeChatDock.owner(for: traitCollection) == .client {
+            // Reclaim only the header row. A notch, island or leading clock
+            // leaves no continuous run for Back, title, latency and More.
+            let height = min(CGFloat(rowHeight), frame.minY - view.bounds.minY)
+            let row = CGRect(x: frame.minX, y: frame.minY - height, width: frame.width, height: height)
+            let start = view.reservedRegions(kind: .occlusion).lazy.map(\.frame)
+                .filter { $0.intersects(row) }.map(\.minX).min()
+            if let start, start > frame.midX, start - frame.minX >= 320 {
+                inset = frame.maxX - start
+                frame.origin.y -= height
+                frame.size.height += height
+            }
+        }
+        if inset != chatStatusInset {
+            chatStatusInset = inset
+            let generation = loadGeneration
+            webView.evaluateJavaScript("document.documentElement.style.setProperty('--native-chat-status-right', '\(inset)px')") { [weak self] _, error in
+                guard let self, self.ready, self.loadGeneration == generation else { return }
+                if error != nil { self.fail("Native chat status layout could not reach the client") }
+            }
+        }
+        webView.frame = frame
     }
 
     private func attach(to controller: UIViewController) {
@@ -1065,6 +1093,7 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
             let interaction = UIPercentDrivenInteractiveTransition()
             interaction.completionCurve = .easeOut
             backInteraction = interaction
+            updateWorkspaceViewport()
             navigation.popViewController(animated: true)
         case .changed:
             backInteraction?.update(progress)
@@ -1241,6 +1270,7 @@ final class TydeHostController: UIViewController, UITabBarControllerDelegate, UI
         #endif
         if documentState != .recovering { documentState = .loading }
         lastLayout = nil
+        chatStatusInset = 0
         platform.beginBootstrap()
         webView.isHidden = false
     }

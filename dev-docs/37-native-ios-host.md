@@ -301,6 +301,11 @@ horizontal axis. Typed `chat_dock_shell`/`chat_dock_client` presentation intents
 update that ownership on layout changes; they never navigate. Horizontal poses
 keep one compact chat-local header, with latency at its action edge rather than
 inside its title. There is no second native horizontal action row.
+Clients that can share a row with system status declare its height in
+`chat_status_row_height`. The shell expands the viewport by at most that
+height when UIKit reports a trailing occlusion with enough clear space.
+It passes the occupied width as `--native-chat-status-right`. Older clients,
+modals, split panes and interactive Back transitions keep the safe viewport.
 The client keeps the compact chat-local title and full-height untitled Agents
 hierarchy, but transfers Back, sidebar, menu and healthy latency to UIKit.
 `NativeChatDock` uses the navigation item's leading groups and system overflow,
