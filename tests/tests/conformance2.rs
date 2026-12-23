@@ -11139,12 +11139,16 @@ async fn real_capacity_without_a_conversation<B: Backend>(host: &mut Harness<B>)
                 report.source,
                 protocol::CapacitySource::ClaudeRateLimitEvent
             );
-            assert!(report.buckets.iter().any(|b| matches!(
-                b.id,
-                protocol::CapacityBucketId::Claude {
-                    limit: protocol::ClaudeLimitType::FiveHour
-                }
-            )));
+            // Some plans have no five-hour window; the reading must say so
+            // explicitly rather than leave the bucket unaccounted for.
+            let session = protocol::CapacityBucketId::Claude {
+                limit: protocol::ClaudeLimitType::FiveHour,
+            };
+            assert_ne!(
+                report.buckets.iter().any(|b| b.id == session),
+                report.retired_buckets.contains(&session),
+                "the five-hour window must be either reported or retired"
+            );
             assert!(report.buckets.iter().any(|b| matches!(
                 b.id,
                 protocol::CapacityBucketId::Claude {

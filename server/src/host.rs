@@ -27315,7 +27315,9 @@ pub(crate) const CAPACITY_FRESHNESS_THRESHOLD_MS: u64 = 60 * 60 * 1000;
 /// keep showing numbers for a backend that has stopped reporting.
 ///
 /// A reading that covers fewer buckets than the one already held is folded into
-/// it rather than replacing it. See `merge_narrower_capacity_report`.
+/// it rather than replacing it. See `merge_narrower_capacity_report`. Buckets
+/// the reading names as retired are dropped first, so they neither survive the
+/// merge nor make a reading that covers everything else look narrower.
 fn resolve_recorded_capacity(
     current: Option<&BackendCapacitySnapshot>,
     incoming: BackendCapacityState,
@@ -27350,12 +27352,23 @@ fn resolve_recorded_capacity(
                 current.freshness.clone(),
             );
         }
+        let mut held = held.clone();
+        held.buckets
+            .retain(|bucket| !report.retired_buckets.contains(&bucket.id));
         if report.buckets.len() >= held.buckets.len() {
-            return fresh;
+            // A source that never names retirements does not undo one; only the
+            // bucket being reported again does.
+            let mut report = report.clone();
+            report.retired_buckets = carried_retired_buckets(&held, &report, &report.buckets);
+            return (
+                BackendCapacityState::Known { report },
+                now_ms,
+                protocol::CapacityFreshness::Fresh { age_ms: 0 },
+            );
         }
         return (
             BackendCapacityState::Known {
-                report: merge_narrower_capacity_report(held, report),
+                report: merge_narrower_capacity_report(&held, report),
             },
             current.retrieved_at_ms,
             capacity_freshness_at(current.retrieved_at_ms, now_ms),
@@ -27414,6 +27427,23 @@ fn capacity_freshness_at(retrieved_at_ms: u64, now_ms: u64) -> protocol::Capacit
     }
 }
 
+/// Every bucket known to be retired after `incoming`, given the `buckets` that
+/// will be stored. Reporting a bucket again brings it back.
+fn carried_retired_buckets(
+    held: &protocol::CapacityReport,
+    incoming: &protocol::CapacityReport,
+    buckets: &[protocol::CapacityBucket],
+) -> Vec<protocol::CapacityBucketId> {
+    let mut retired = held.retired_buckets.clone();
+    for id in &incoming.retired_buckets {
+        if !retired.contains(id) {
+            retired.push(id.clone());
+        }
+    }
+    retired.retain(|id| !buckets.iter().any(|bucket| &bucket.id == id));
+    retired
+}
+
 /// Folds a reading that covers fewer buckets than the held one into it.
 ///
 /// A narrower reading is not a retraction of the buckets it leaves out: their
@@ -27443,6 +27473,7 @@ fn merge_narrower_capacity_report(
         }
     }
     protocol::CapacityReport {
+        retired_buckets: carried_retired_buckets(held, narrower, &buckets),
         source: held.source,
         observed_at_ms: held.observed_at_ms,
         plan: narrower.plan.clone().or_else(|| held.plan.clone()),

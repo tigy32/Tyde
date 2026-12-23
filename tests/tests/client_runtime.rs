@@ -45,6 +45,7 @@ fn codex_capacity_state(used_percent: u8) -> BackendCapacityState {
     };
     BackendCapacityState::Known {
         report: CapacityReport {
+            retired_buckets: Vec::new(),
             source: CapacitySource::CodexAccountRateLimitsUpdated,
             observed_at_ms: None,
             plan: Some(CapacityPlanLabel {
@@ -90,6 +91,7 @@ fn claude_capacity_state() -> BackendCapacityState {
     use protocol::*;
     BackendCapacityState::Known {
         report: CapacityReport {
+            retired_buckets: Vec::new(),
             source: CapacitySource::ClaudeRateLimitEvent,
             observed_at_ms: None,
             plan: None,

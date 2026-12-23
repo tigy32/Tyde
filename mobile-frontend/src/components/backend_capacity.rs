@@ -789,6 +789,7 @@ mod wasm_tests {
             backend_kind: BackendKind::Claude,
             state: BackendCapacityState::Known {
                 report: CapacityReport {
+                    retired_buckets: Vec::new(),
                     source: CapacitySource::ClaudeRateLimitEvent,
                     observed_at_ms: None,
                     plan: None,
@@ -807,6 +808,7 @@ mod wasm_tests {
             backend_kind: BackendKind::Kiro,
             state: BackendCapacityState::Known {
                 report: CapacityReport {
+                    retired_buckets: Vec::new(),
                     source: CapacitySource::KiroUsageCommand,
                     observed_at_ms: None,
                     plan: Some(CapacityPlanLabel {
@@ -845,6 +847,7 @@ mod wasm_tests {
             backend_kind: BackendKind::Codex,
             state: BackendCapacityState::Known {
                 report: CapacityReport {
+                    retired_buckets: Vec::new(),
                     source: CapacitySource::CodexAccountRateLimitsUpdated,
                     observed_at_ms: None,
                     plan: Some(CapacityPlanLabel {

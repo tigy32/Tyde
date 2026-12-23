@@ -2445,6 +2445,7 @@ pub(crate) fn map_passive_rate_limits_updated(
     let complete_windows = snapshot.get("primary").is_some_and(Value::is_object)
         && snapshot.get("secondary").is_some_and(Value::is_object);
     Ok(CapacityReport {
+        retired_buckets: Vec::new(),
         source: CapacitySource::CodexAccountRateLimitsUpdated,
         observed_at_ms: None,
         plan: match snapshot.get("planType") {

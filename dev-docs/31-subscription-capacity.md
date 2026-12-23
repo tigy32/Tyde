@@ -157,6 +157,11 @@ the normal case for interactive OAuth. With a setup token, normal turns
 provide the usage windows. Explicit refresh runs one tool-free, nonpersistent
 Haiku turn. Automatic polling never starts that turn or re-dates its reading.
 
+`unifiedWindows` lists every account-wide rolling window. Some plans have no
+five-hour window, so when the list is present the adapter names the missing
+window in `CapacityReport::retired_buckets` and the host drops it. A bucket that
+is merely omitted is still unknown and is kept.
+
 Without `CapacityCoverage` on the wire a one-bucket report and a complete one
 would render identically, and a user looking at a healthy row would have no way
 to know a *different* limit sits at 98%. Grok reports one subscription period
@@ -583,8 +588,8 @@ below the configured pause percentage if it is lower), with no other bucket at
 or above the pause threshold. A small dip below the pause percentage, or raising
 that percentage, does not release an existing pause. Reset timestamps remain
 informational: a sufficiently low corrected reading can restore capacity without
-a new reset marker. Missing buckets, unknown
-magnitudes, expired timestamps and unavailable readings alone never release
+a new reset marker. A bucket the vendor's reading shows no longer exists
+(`retired_buckets`) stops holding work. Missing buckets, unknown magnitudes, expired timestamps and unavailable readings alone never release
 work. Both collection age and any supplied observation age must be at most two
 minutes. A provider that silently returns cached data without observation
 metadata cannot have its true observation age established by Tyde.

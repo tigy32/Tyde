@@ -16568,6 +16568,7 @@ pub(crate) fn map_claude_control_usage(
         .and_then(normalize_nonempty)
         .map(|label| protocol::CapacityPlanLabel { label });
     Ok(CapacityReport {
+        retired_buckets: Vec::new(),
         source: CapacitySource::ClaudeControlUsage,
         observed_at_ms: None,
         plan,
@@ -16604,7 +16605,23 @@ pub(crate) fn map_passive_rate_limit_event(
     {
         buckets.push(claude_passive_bucket(binding, info)?);
     }
+    // `unifiedWindows` lists every account-wide rolling window, so one it leaves
+    // out does not exist on this plan. Model-scoped limits are not listed there.
+    let retired_buckets = if info
+        .get("unifiedWindows")
+        .and_then(Value::as_object)
+        .is_some_and(|windows| !windows.is_empty())
+    {
+        [ClaudeLimitType::FiveHour, ClaudeLimitType::SevenDay]
+            .into_iter()
+            .map(|limit| CapacityBucketId::Claude { limit })
+            .filter(|id| !buckets.iter().any(|bucket| &bucket.id == id))
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(CapacityReport {
+        retired_buckets,
         source: CapacitySource::ClaudeRateLimitEvent,
         observed_at_ms: None,
         plan: None,

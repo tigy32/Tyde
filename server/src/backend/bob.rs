@@ -595,7 +595,7 @@ const MALFORMED: State = State::Unavailable {
 // startup without prompting. Close this empty, prompt-free session before
 // opening /status. Bob refuses ACP sessions in the explicitly untrusted
 // folder used by the interactive panel.
-async fn check_cli_session(program: &str) -> Result<(), State> {
+async fn check_cli_session(program: &str) -> Result<(), Box<State>> {
     let cwd = spawn_blocking(|| super::tyde_owned_no_root_cwd("bob-check"))
         .await
         .map_err(|_| UNREACHABLE)?
@@ -658,7 +658,7 @@ async fn read_capacity(program: String) -> State {
         let deadline = tokio::time::Instant::now() + STATUS_TIMEOUT;
         match tokio::time::timeout_at(deadline, check_cli_session(&program)).await {
             Ok(Ok(())) => {}
-            Ok(Err(state)) => return state,
+            Ok(Err(state)) => return *state,
             Err(_) => return TIMED_OUT,
         }
         let Ok(Ok(pty::Session { master, mut child })) = spawn_blocking(move || {
@@ -825,6 +825,7 @@ fn status_capacity(screen: &str) -> Option<State> {
     let used_percent = (used / limit * 100.0).round().min(100.0) as u8;
     Some(State::Known {
         report: CapacityReport {
+            retired_buckets: Vec::new(),
             source: CapacitySource::BobProfile,
             observed_at_ms: None,
             plan: None,

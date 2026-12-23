@@ -2824,6 +2824,7 @@ impl Actor {
             BackendKind::Muse,
             protocol::BackendCapacityState::Known {
                 report: protocol::CapacityReport {
+                    retired_buckets: Vec::new(),
                     source: protocol::CapacitySource::MuseUsage,
                     observed_at_ms: Some(observed_at),
                     plan: Some(protocol::CapacityPlanLabel {

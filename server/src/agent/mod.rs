@@ -6337,11 +6337,12 @@ pub(crate) fn spawn_agent_actor(
                 }
                 let capacity_available = usage_report.is_some_and(|report| {
                     pause.held_buckets.iter().all(|held| {
-                        report.buckets.iter().any(|current| {
-                            current.id == held.id
-                                && usage_limit_used(current)
-                                    .is_some_and(|used| used < resume_below_percent)
-                        })
+                        report.retired_buckets.contains(&held.id)
+                            || report.buckets.iter().any(|current| {
+                                current.id == held.id
+                                    && usage_limit_used(current)
+                                        .is_some_and(|used| used < resume_below_percent)
+                            })
                     }) && exceeded.is_empty()
                 });
                 pause.compaction_needed |= usage_settings.compact_enabled
@@ -6363,10 +6364,11 @@ pub(crate) fn spawn_agent_actor(
                         || pause.compaction_retry_after_ms.is_some());
                 let compaction_headroom = usage_report.is_some_and(|report| {
                     pause.held_buckets.iter().all(|held| {
-                        report.buckets.iter().any(|current| {
-                            current.id == held.id
-                                && usage_limit_used(current).is_some_and(|used| used < 100)
-                        })
+                        report.retired_buckets.contains(&held.id)
+                            || report.buckets.iter().any(|current| {
+                                current.id == held.id
+                                    && usage_limit_used(current).is_some_and(|used| used < 100)
+                            })
                     }) && !report
                         .buckets
                         .iter()

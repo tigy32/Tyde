@@ -8723,6 +8723,7 @@ fn map_grok_capacity(response: &Value) -> Result<CapacityReport, CapacityUnavail
         });
 
     Ok(CapacityReport {
+        retired_buckets: Vec::new(),
         source: CapacitySource::GrokBilling,
         observed_at_ms: Some(observed_at_ms),
         plan,
@@ -8807,6 +8808,7 @@ fn map_kiro_capacity(capture: &str) -> Result<CapacityReport, CapacityUnavailabl
         "Parsed Kiro subscription capacity"
     );
     Ok(CapacityReport {
+        retired_buckets: Vec::new(),
         source: CapacitySource::KiroUsageCommand,
         observed_at_ms: None,
         plan,

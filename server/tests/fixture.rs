@@ -1435,6 +1435,7 @@ pub async fn record_claude_quota(fixture: &Fixture, used: u8) {
             BackendKind::Claude,
             BackendCapacityState::Known {
                 report: CapacityReport {
+                    retired_buckets: Vec::new(),
                     source: CapacitySource::ClaudeControlUsage,
                     observed_at_ms: None,
                     plan: None,

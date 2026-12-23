@@ -240,6 +240,7 @@ fn map_antigravity_capacity(
         return Err(CapacityUnavailableReason::MalformedReport);
     }
     Ok(CapacityReport {
+        retired_buckets: Vec::new(),
         source: CapacitySource::AntigravityUsageCommand,
         observed_at_ms: Some(now_ms()),
         plan: None,

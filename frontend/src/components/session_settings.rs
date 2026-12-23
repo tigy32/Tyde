@@ -4208,6 +4208,7 @@ mod wasm_tests {
             backend_kind: BackendKind::Claude,
             state: protocol::BackendCapacityState::Known {
                 report: protocol::CapacityReport {
+                    retired_buckets: Vec::new(),
                     source: protocol::CapacitySource::ClaudeRateLimitEvent,
                     observed_at_ms: None,
                     plan: None,

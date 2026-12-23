@@ -3011,6 +3011,11 @@ pub struct CapacityReport {
     pub plan: Option<CapacityPlanLabel>,
     pub buckets: Vec<CapacityBucket>,
     pub coverage: CapacityCoverage,
+    /// Limits this reading positively shows the account does not have. An
+    /// omitted bucket is only unknown; one named here must be dropped.
+    /// Consumed by the server and never sent to clients.
+    #[serde(skip)]
+    pub retired_buckets: Vec<CapacityBucketId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

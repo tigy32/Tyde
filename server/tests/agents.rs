@@ -7230,6 +7230,7 @@ async fn agent_control_end_to_end_flow_uses_full_stack() {
             BackendKind::Claude,
             protocol::BackendCapacityState::Known {
                 report: protocol::CapacityReport {
+                    retired_buckets: Vec::new(),
                     source: protocol::CapacitySource::ClaudeRateLimitEvent,
                     observed_at_ms: Some(789),
                     plan: None,
@@ -7478,6 +7479,7 @@ async fn agent_control_http_limits_spawn_selection_to_profile_backend_and_tier()
             BackendKind::Claude,
             protocol::BackendCapacityState::Known {
                 report: protocol::CapacityReport {
+                    retired_buckets: Vec::new(),
                     source: protocol::CapacitySource::ClaudeRateLimitEvent,
                     observed_at_ms: Some(123_456),
                     plan: None,

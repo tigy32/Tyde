@@ -127,6 +127,7 @@ async fn narrower_capacity_report_updates_bars_instead_of_replacing_them() {
     record(
         &fixture,
         CapacityReport {
+            retired_buckets: Vec::new(),
             source: CapacitySource::ClaudeControlUsage,
             observed_at_ms: None,
             plan: Some(CapacityPlanLabel {
@@ -158,6 +159,7 @@ async fn narrower_capacity_report_updates_bars_instead_of_replacing_them() {
     record(
         &fixture,
         CapacityReport {
+            retired_buckets: Vec::new(),
             source: CapacitySource::ClaudeControlUsage,
             observed_at_ms: None,
             plan: None,
@@ -228,6 +230,7 @@ async fn narrower_capacity_report_updates_bars_instead_of_replacing_them() {
     record(
         &fixture,
         CapacityReport {
+            retired_buckets: Vec::new(),
             source: CapacitySource::ClaudeRateLimitEvent,
             observed_at_ms: None,
             plan: None,
@@ -310,6 +313,7 @@ async fn narrower_capacity_report_updates_bars_instead_of_replacing_them() {
                     BackendKind::Claude,
                     BackendCapacityState::Known {
                         report: CapacityReport {
+                            retired_buckets: Vec::new(),
                             source: CapacitySource::ClaudeControlUsage,
                             observed_at_ms: None,
                             plan: None,
@@ -338,6 +342,112 @@ async fn narrower_capacity_report_updates_bars_instead_of_replacing_them() {
     }
 }
 
+/// A plan change can remove a limit outright. A reading that says so must drop
+/// the bar, count as a complete fresh reading of what remains, and release work
+/// that was held only by the removed limit.
+#[tokio::test]
+async fn retired_limit_is_dropped_and_releases_held_work() {
+    use server::backend::mock::{MockScript, MockTurn};
+    let mut fixture = Fixture::new().await;
+    let session = CapacityBucketId::Claude {
+        limit: ClaudeLimitType::FiveHour,
+    };
+    let agent = fixture
+        .spawn_scripted(
+            "retired quota",
+            MockScript::one(MockTurn::text("ready")).with_unbounded_echo(),
+        )
+        .await;
+    fixture.finish_turn(&agent).await;
+    set_usage_setting(&mut fixture, "/usage_limits/enabled", true).await;
+    let mut report = CapacityReport {
+        retired_buckets: Vec::new(),
+        source: CapacitySource::ClaudeRateLimitEvent,
+        observed_at_ms: None,
+        plan: None,
+        buckets: vec![
+            claude_bucket(ClaudeLimitType::FiveHour, "session limit", 98),
+            claude_bucket(ClaudeLimitType::SevenDay, "weekly limit", 3),
+            model_bucket("Fable", 5),
+        ],
+        coverage: CapacityCoverage::RepresentativeBucketOnly,
+    };
+    record(&fixture, report.clone()).await;
+    usage_notice(&mut fixture, &agent, "Usage limit pause:").await;
+    fixture
+        .client
+        .send_message(&agent.stream, "held by the session limit".to_owned())
+        .await
+        .unwrap();
+    fixture.expect_queued_messages(&agent, 1).await;
+    let host = fixture.host_for_test();
+    host.age_backend_capacity_for_test(BackendKind::Claude, AGED_BY_MS)
+        .await;
+
+    // The model limit is only omitted, so it stays and keeps the reading old,
+    // which defers the release.
+    let weekly = claude_bucket(ClaudeLimitType::SevenDay, "weekly limit", 4);
+    report.buckets = vec![weekly.clone()];
+    report.retired_buckets = vec![session];
+    record(&fixture, report.clone()).await;
+    let snapshot = replayed_claude_snapshot(&fixture).await;
+    assert_eq!(
+        held_report(&snapshot.state).unwrap().buckets,
+        vec![weekly.clone(), model_bucket("Fable", 5)],
+        "only the retired limit may be dropped"
+    );
+    assert!(freshness_age_ms(&snapshot.freshness) >= AGED_BY_MS);
+
+    // A complete reading that says nothing about retirement must not undo it.
+    record(
+        &fixture,
+        CapacityReport {
+            retired_buckets: Vec::new(),
+            buckets: vec![weekly.clone(), model_bucket("Fable", 6)],
+            ..report.clone()
+        },
+    )
+    .await;
+    usage_notice(&mut fixture, &agent, "Usage limit pause ended").await;
+    fixture.finish_turn(&agent).await;
+
+    // With nothing merely omitted, the reading is complete and re-dates itself.
+    record(
+        &fixture,
+        CapacityReport {
+            retired_buckets: Vec::new(),
+            buckets: vec![
+                claude_bucket(ClaudeLimitType::FiveHour, "session limit", 1),
+                weekly.clone(),
+            ],
+            ..report.clone()
+        },
+    )
+    .await;
+    host.age_backend_capacity_for_test(BackendKind::Claude, AGED_BY_MS)
+        .await;
+    record(&fixture, report).await;
+    let snapshot = replayed_claude_snapshot(&fixture).await;
+    assert_eq!(
+        held_report(&snapshot.state).unwrap().buckets,
+        vec![weekly],
+        "a retired limit must not stay on screen"
+    );
+    assert!(
+        freshness_age_ms(&snapshot.freshness) < AGED_BY_MS,
+        "a reading covering every remaining limit must reset the collection age"
+    );
+}
+
+async fn replayed_claude_snapshot(fixture: &Fixture) -> BackendCapacitySnapshot {
+    let mut client = fixture.connect().await;
+    let env = next_frame_matching_on(&mut client, "claude capacity replay", |env| {
+        claude_snapshot(env).is_some()
+    })
+    .await;
+    claude_snapshot(&env).unwrap()
+}
+
 async fn set_usage_setting(fixture: &mut Fixture, path: &str, value: bool) {
     fixture
         .client
@@ -357,6 +467,7 @@ async fn quota(fixture: &Fixture, used: u8, reset: u64) {
     record(
         fixture,
         CapacityReport {
+            retired_buckets: Vec::new(),
             source: CapacitySource::ClaudeControlUsage,
             observed_at_ms: None,
             plan: None,
@@ -858,6 +969,7 @@ async fn usage_limits_recover_from_corrections_without_reset_markers() {
         let mut bucket = claude_bucket(ClaudeLimitType::FiveHour, "session limit", 98);
         bucket.reset = reset;
         let mut report = CapacityReport {
+            retired_buckets: Vec::new(),
             source: CapacitySource::ClaudeControlUsage,
             observed_at_ms: None,
             plan: None,
@@ -971,6 +1083,7 @@ async fn usage_limits_do_not_treat_cached_observations_as_fresh() {
     fixture.finish_turn(&agent).await;
     set_usage_setting(&mut fixture, "/usage_limits/enabled", true).await;
     let mut report = CapacityReport {
+        retired_buckets: Vec::new(),
         source: CapacitySource::ClaudeControlUsage,
         observed_at_ms: Some(wall_ms().saturating_sub(180_000)),
         plan: None,
@@ -1049,6 +1162,7 @@ fn wakeup_report(
     (
         backend,
         CapacityReport {
+            retired_buckets: Vec::new(),
             source,
             observed_at_ms: Some(now),
             plan: None,
