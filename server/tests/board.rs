@@ -1537,10 +1537,12 @@ async fn keep_working_lane_wakes_idle_agents_until_stopped_or_moved() {
     // With nobody watching the board, a newly spawned agent still lands in
     // the keep-working first lane and is woken on its first idle.
     drop(admin);
+    let errors = MockGateHandle::new();
     let reservation = f
         .reserve_next_mock_launch(
             "Newcomer",
-            MockScript::one(MockTurn::echo())
+            MockScript::one(MockTurn::error_before_typing("limit", "first", &errors))
+                .then(MockTurn::error_before_typing("other", "second", &errors))
                 .then(MockTurn::held_echo())
                 .with_user_bubbles(),
         )
@@ -1567,6 +1569,13 @@ async fn keep_working_lane_wakes_idle_agents_until_stopped_or_moved() {
     drop(reservation);
     let first = next_lane_message(&mut f, &newcomer, "newcomer task prompt").await;
     assert_eq!(first.content, "Start the next task");
-    idle(&mut f, &newcomer, "newcomer task settled").await;
-    assert_lane_wake(&next_lane_message(&mut f, &newcomer, "unwatched board wake").await);
+    tokio::time::pause();
+    for seconds in [1, 2] {
+        errors.wait_until_entered().await;
+        let released = tokio::time::Instant::now();
+        errors.release_one();
+        idle(&mut f, &newcomer, "turn with an error settled").await;
+        assert_lane_wake(&next_lane_message(&mut f, &newcomer, "unwatched board wake").await);
+        assert!(released.elapsed() >= std::time::Duration::from_secs(seconds));
+    }
 }

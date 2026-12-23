@@ -5392,6 +5392,7 @@ pub(crate) fn spawn_agent_actor(
         let mut backend = Some(backend);
         // Fixed by the spawn until a restart relaunches inside another workspace.
         let mut execution_scope = ExecutionScope::capture();
+        let mut lane_wake = LaneWakeBackoff::default();
         let mut in_turn = starts_with_initial_turn;
         let mut idle_transition_armed = false;
         // Last typing value the backend itself emitted. While this is true the
@@ -6685,6 +6686,7 @@ pub(crate) fn spawn_agent_actor(
                 .values()
                 .find_map(|agents| agents.get(&current_start.agent_id).cloned());
             if let Some(lane) = keep_working_lane
+                && lane_wake.deadline.is_none()
                 && backend.is_some()
                 && matches!(lifecycle, ActorLifecycle::Running)
                 && !in_turn
@@ -7164,6 +7166,7 @@ pub(crate) fn spawn_agent_actor(
                 // to wake the loop rather than wait for unrelated traffic.
                 Ok(()) = supervisor_settings_rx.changed() => {}
                 Ok(()) = lane_keep_working_rx.changed() => {}
+                () = deadline_elapsed(&lane_wake.deadline) => lane_wake.deadline = None,
                 Ok(()) = usage_limits_rx.changed() => {}
                 _ = usage_tick.tick(), if usage_settings.enabled || usage_paused => {}
                 Some((launched_at, result)) = supervisor_verdict_rx.recv() => {
@@ -8415,6 +8418,7 @@ pub(crate) fn spawn_agent_actor(
                                 }
                             }
                             if matches!(message.sender, MessageSender::Error) {
+                                lane_wake.turn_had_error |= in_turn;
                                 let msg = message.content.clone();
                                 status_handle.update(|s| {
                                     s.last_error = Some(msg);
@@ -8500,6 +8504,7 @@ pub(crate) fn spawn_agent_actor(
                                 if !status_handle.pending_restart_continuation() {
                                     status_handle.persist_recovery(None).await;
                                 }
+                                lane_wake.finish_turn();
                                 real_idle_transition = true;
                                 completed_by_idle = true;
                                 in_turn = false;
@@ -12737,7 +12742,7 @@ pub(crate) fn spawn_agent_actor(
                         }
                     }
                 }
-                () = close_grace_elapsed(&close_deadline) => {
+                () = deadline_elapsed(&close_deadline) => {
                     // The interrupt issued when this close began never produced
                     // an idle transition. Waiting longer only preserves an
                     // agent the user can no longer cancel, close, or message,
@@ -13730,7 +13735,7 @@ pub(crate) fn spawn_relay_agent_actor(
                         }
                     }
                 }
-                () = close_grace_elapsed(&close_deadline) => {
+                () = deadline_elapsed(&close_deadline) => {
                     // The mirrored turn never reported idle. Holding the relay
                     // open only preserves a row the user cannot dismiss.
                     let reply = close_reply
@@ -14075,12 +14080,29 @@ fn supervisor_failure_warning_event(attempts_started: u8) -> ChatEvent {
     })
 }
 
-/// Resolves when a pending close's grace period expires.
-///
-/// Stays pending forever while `deadline` is `None`, so the select arm this
-/// feeds is inert outside [`ActorLifecycle::Closing`] and never competes with
-/// the backend-event or command arms during normal operation.
-async fn close_grace_elapsed(deadline: &Option<tokio::time::Instant>) {
+#[derive(Default)]
+struct LaneWakeBackoff {
+    turn_had_error: bool,
+    delay: Duration,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl LaneWakeBackoff {
+    fn finish_turn(&mut self) {
+        if !std::mem::take(&mut self.turn_had_error) {
+            *self = Self::default();
+            return;
+        }
+        self.delay = (self.delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(60));
+        self.deadline = Some(tokio::time::Instant::now() + self.delay);
+        tracing::info!(
+            delay_seconds = self.delay.as_secs(),
+            "deferring automatic lane wake after turn error"
+        );
+    }
+}
+
+async fn deadline_elapsed(deadline: &Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(*deadline).await,
         None => std::future::pending().await,
