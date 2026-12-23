@@ -486,3 +486,51 @@ test('project board moves and nests only through typed server state on a phone',
   await expect(page.getByRole('region',{name:'Projects',exact:true}).getByRole('button',{name:'Tychat',exact:true})).toBeVisible();
 
 });
+
+test('a question is answered in one place and keeps the reader where they scrolled', async ({page}, testInfo) => {
+  await page.goto('/?tyde-fixture=question');
+  await page.waitForFunction(()=>window.__TYDE_FIXTURE_READY__===true);
+  const chat=page.locator('[data-mobile-test=chat-messages]');
+  const inline=chat.locator('[data-mobile-test=tool-card-ask-question]');
+  const bar=page.locator('[data-mobile-test=activity-toggle]');
+  const dock=page.locator('[data-mobile-test=pinned-question-body]');
+  const answer='[data-mobile-test=ask-question-custom]';
+  const drag=top=>chat.evaluate((element,top)=>{
+    element.dispatchEvent(new Event('touchstart',{bubbles:true}));
+    element.dispatchEvent(new Event('touchmove',{bubbles:true}));
+    element.scrollTop=top<0?element.scrollHeight:top;
+  },top);
+
+  await inline.getByText('Stale catalog only').click();
+  await inline.locator(answer).fill('from chat');
+  await expect(bar).toHaveCount(0);
+  await page.screenshot({path:testInfo.outputPath('question-inline.png')});
+
+  await drag(0);
+  await expect(bar).toContainText('Error handling');
+  await expect(inline.locator(answer)).not.toBeFocused();
+  await expect(dock).toHaveCount(0);
+  await page.screenshot({path:testInfo.outputPath('question-bar.png')});
+  await bar.click();
+  await expect(dock.locator(answer)).toHaveValue('from chat');
+  await expect(dock.locator('[aria-pressed=true]')).toHaveText('Stale catalog only');
+  expect(await chat.evaluate(element=>element.scrollTop),'the chat stays where it was').toBe(0);
+  await page.evaluate(()=>Promise.all(document.getAnimations()
+    .filter(animation=>animation.effect.getComputedTiming().iterations!==Infinity)
+    .map(animation=>animation.finished)));
+  await page.screenshot({path:testInfo.outputPath('question-open.png')});
+
+  await dock.locator(answer).fill('from bar');
+  await drag(-1);
+  await expect(bar).toHaveCount(0);
+  await expect(dock).toHaveCount(0);
+  await expect(inline.locator(answer)).toHaveValue('from bar');
+
+  // Fully inside the scroller, but behind the glass composer.
+  await chat.evaluate(element=>{
+    const card=element.querySelector('[data-mobile-test=tool-card-ask-question]');
+    const composer=document.querySelector('[data-mobile-test=chat-bottom-dock]');
+    element.scrollTop-=composer.getBoundingClientRect().top-card.getBoundingClientRect().top-8;
+  });
+  await expect(bar).toBeVisible();
+});

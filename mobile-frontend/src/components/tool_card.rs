@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use leptos::prelude::*;
+use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::components::ui::{Button, ButtonSize, ButtonVariant};
@@ -93,8 +96,14 @@ pub fn ToolCardView(owner_agent_ref: AgentRef, entry: ToolRequestEntry) -> impl 
         && entry.result.as_ref().is_none_or(completion_succeeded)
     {
         let questions = questions.clone();
+        let card = NodeRef::<leptos::html::Div>::new();
+        observe_inline_question(
+            card,
+            owner_agent_ref.clone(),
+            entry.request.tool_call_id.clone(),
+        );
         return view! {
-            <div class="tool-card ask-question" data-mobile-test="tool-card-ask-question">
+            <div class="tool-card ask-question" data-mobile-test="tool-card-ask-question" node_ref=card>
                 <div class="tool-card-header">
                     <span class="tool-name">{tool_name}</span>
                 </div>
@@ -1094,6 +1103,220 @@ fn AwaitResultAgentRow(owner_agent_ref: AgentRef, agent: TydeAgentWaitStatus) ->
 // Mirrors the desktop `tool_card::ask_user_question` renderer. The two
 // frontends are separate crates with separate component trees, so the small
 // view-model / format helpers are duplicated rather than shared.
+
+/// Enough of a card to recognise and answer it. A thinner sliver at the edge of
+/// the transcript leaves the question offered above the composer.
+const USABLE_QUESTION_HEIGHT_PX: f64 = 64.0;
+
+/// Layout information only. The server's pending requests decide what can be
+/// answered; the viewport decides where to offer the form.
+#[derive(Clone, Copy)]
+pub(crate) struct QuestionViewport {
+    root: NodeRef<leptos::html::Div>,
+    visible: RwSignal<HashMap<(AgentRef, String), usize>>,
+    /// The reader's own gesture is what last moved the transcript.
+    dragged: StoredValue<bool>,
+}
+
+impl QuestionViewport {
+    pub(crate) fn new(root: NodeRef<leptos::html::Div>) -> Self {
+        Self {
+            root,
+            visible: RwSignal::new(HashMap::new()),
+            dragged: StoredValue::new(false),
+        }
+    }
+
+    /// The transcript is about to scroll itself, so a question it pushes away
+    /// was not abandoned by the reader.
+    pub(crate) fn scrolling_automatically(self) {
+        self.dragged.set_value(false);
+    }
+
+    pub(crate) fn contains(self, owner: &AgentRef, tool_call_id: &str) -> bool {
+        self.visible
+            .with(|visible| visible.contains_key(&(owner.clone(), tool_call_id.to_owned())))
+    }
+}
+
+/// The transcript scrolls behind the header and composer. The shell publishes
+/// the area they cover as the scroller's scroll padding.
+fn question_is_usable(root: &web_sys::Element, card: &web_sys::Element) -> bool {
+    let covered = |property: &str| {
+        let value = window()
+            .get_computed_style(root)
+            .ok()
+            .flatten()
+            .and_then(|style| style.get_property_value(property).ok())
+            .unwrap_or_default();
+        match value.as_str() {
+            "auto" => Some(0.0),
+            length => length.strip_suffix("px").and_then(|px| px.parse().ok()),
+        }
+        .or_else(|| {
+            log::error!("Transcript has an unreadable {property}: {value:?}");
+            None
+        })
+    };
+    let (Some(covered_top), Some(covered_bottom)) = (
+        covered("scroll-padding-top"),
+        covered("scroll-padding-bottom"),
+    ) else {
+        return false;
+    };
+    let bounds = root.get_bounding_client_rect();
+    let top: f64 = bounds.top() + covered_top;
+    let bottom: f64 = bounds.bottom() - covered_bottom;
+    let rect = card.get_bounding_client_rect();
+    let shown = rect.bottom().min(bottom) - rect.top().max(top);
+    shown > 0.0
+        && shown
+            >= USABLE_QUESTION_HEIGHT_PX
+                .min(rect.height())
+                .min((bottom - top) / 2.0)
+}
+
+fn observe_inline_question(
+    card: NodeRef<leptos::html::Div>,
+    owner: AgentRef,
+    tool_call_id: String,
+) {
+    let Some(viewport) = use_context::<QuestionViewport>() else {
+        return;
+    };
+    let state = expect_context::<AppState>();
+    let pending = state.pending_user_questions;
+    let shell_error = state.mobile_shell_error;
+    let key = (owner, tool_call_id);
+    let live_key = Memo::new(move |_| {
+        pending
+            .with(|requests| {
+                requests
+                    .get(&key.0)
+                    .is_some_and(|requests| requests.iter().any(|r| r.tool_call_id == key.1))
+            })
+            .then(|| key.clone())
+    });
+    Effect::new(move |_| {
+        let (Some(key), Some(root), Some(card)) = (live_key.get(), viewport.root.get(), card.get())
+        else {
+            return;
+        };
+        let root: web_sys::Element = root.unchecked_into();
+        let card: web_sys::Element = card.unchecked_into();
+        // The native parent pane renders the same conversation outside this scroller.
+        if !root.contains(Some(&card)) {
+            return;
+        }
+
+        let reported = StoredValue::new(false);
+        let report = move |in_view: bool| {
+            if reported.get_value() == in_view {
+                return;
+            }
+            reported.set_value(in_view);
+            // Counted because a re-rendered card can mount before the old one is disposed.
+            let _ = viewport.visible.try_update(|visible| {
+                if in_view {
+                    *visible.entry(key.clone()).or_default() += 1;
+                } else if let Some(count) = visible.get_mut(&key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        visible.remove(&key);
+                    }
+                }
+            });
+        };
+
+        let measure = {
+            let (root, card, report) = (root.clone(), card.clone(), report.clone());
+            move || {
+                let usable = question_is_usable(&root, &card);
+                report(usable);
+                usable
+            }
+        };
+        let resized = Closure::<dyn FnMut()>::new({
+            let measure = measure.clone();
+            move || {
+                measure();
+            }
+        });
+        let observer = match web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()) {
+            Ok(observer) => observer,
+            Err(error) => {
+                log::error!("Could not observe question visibility: {error:?}");
+                shell_error.set(Some(crate::state::MobileShellError {
+                    code: protocol::MobileAccessErrorCode::Internal,
+                    message: "Could not observe question visibility".into(),
+                }));
+                return;
+            }
+        };
+        // The flow's padding tracks the header and composer, so its border box
+        // changes whenever the area they cover does.
+        let border_box = web_sys::ResizeObserverOptions::new();
+        border_box.set_box(web_sys::ResizeObserverBoxOptions::BorderBox);
+        for element in [Some(root.clone()), root.first_element_child()]
+            .into_iter()
+            .flatten()
+        {
+            observer.observe_with_options(&element, &border_box);
+        }
+
+        // The shell keeps a focused field in view, which would drag the reader
+        // back to a question they deliberately scrolled away from. The draft is
+        // shared, so let go of the field; automatic scrolling never does.
+        let dragged = viewport.dragged;
+        let gesture = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            dragged.set_value(matches!(event.type_().as_str(), "touchmove" | "wheel"));
+        });
+        let scrolled = Closure::<dyn FnMut()>::new({
+            let card = card.clone();
+            move || {
+                if measure() || !dragged.get_value() {
+                    return;
+                }
+                if let Some(field) = document()
+                    .active_element()
+                    .filter(|active| card.contains(Some(active)))
+                {
+                    let _ = field.unchecked_ref::<web_sys::HtmlElement>().blur();
+                }
+            }
+        });
+        let listeners = [
+            ("scroll", scrolled.as_ref().clone()),
+            ("touchstart", gesture.as_ref().clone()),
+            ("touchmove", gesture.as_ref().clone()),
+            ("wheel", gesture.as_ref().clone()),
+            ("focusin", gesture.as_ref().clone()),
+        ];
+        let passive = web_sys::AddEventListenerOptions::new();
+        passive.set_passive(true);
+        for (name, listener) in &listeners {
+            root.add_event_listener_with_callback_and_add_event_listener_options(
+                name,
+                listener.unchecked_ref(),
+                &passive,
+            )
+            .expect("transcript accepts event listeners");
+        }
+        report(question_is_usable(&root, &card));
+
+        let held = send_wrapper::SendWrapper::new((
+            observer, root, listeners, resized, gesture, scrolled, report,
+        ));
+        on_cleanup(move || {
+            let (observer, root, listeners, _resized, _gesture, _scrolled, report) = held.take();
+            observer.disconnect();
+            for (name, listener) in &listeners {
+                let _ = root.remove_event_listener_with_callback(name, listener.unchecked_ref());
+            }
+            report(false);
+        });
+    });
+}
 
 fn format_answer(questions: &[AskUserQuestion], responses: &[(Vec<usize>, String)]) -> String {
     let mut lines = Vec::new();

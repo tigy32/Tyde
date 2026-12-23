@@ -315,6 +315,8 @@ pub fn seed_state(state: &AppState) {
             agent_ref.clone(),
             if name == "images" {
                 image_messages()
+            } else if name == "question" {
+                (0..6).flat_map(|_| fixture_messages()).collect()
             } else {
                 fixture_messages()
             },
@@ -421,7 +423,8 @@ pub fn seed_state(state: &AppState) {
             state.active_agent.set(None);
             state.show_chat();
         }
-        "chat" | "chat-light" | "disconnected" | "error" | "voice" | "images" | "recovery" => {
+        "chat" | "chat-light" | "disconnected" | "error" | "voice" | "images" | "recovery"
+        | "question" => {
             state.show_chat();
         }
         _ => {
@@ -434,6 +437,9 @@ pub fn seed_state(state: &AppState) {
             .tool_output_mode
             .set(crate::state::ToolOutputMode::Summary);
     }
+    if name == "question" {
+        seed_question(state);
+    }
     if name == "chat-light" {
         state.theme.set("light".to_owned());
     }
@@ -444,6 +450,38 @@ pub fn seed_state(state: &AppState) {
                 .to_owned(),
         }));
     }
+}
+
+fn seed_question(state: &AppState) {
+    let owner = state
+        .active_agent
+        .get_untracked()
+        .expect("fixture agent is selected")
+        .as_agent_ref();
+    crate::dispatch::apply_chat_event(
+        state,
+        &owner,
+        protocol::ChatEvent::ToolRequest(protocol::ToolRequest {
+            tool_call_id: "fixture-question".to_owned(),
+            tool_name: "AskUserQuestion".to_owned(),
+            tool_type: protocol::ToolRequestType::AskUserQuestion {
+                mode: protocol::UserQuestionMode::NonBlocking,
+                questions: vec![protocol::AskUserQuestion {
+                    id: None,
+                    question: "Which refresh errors should appear in chat?".to_owned(),
+                    header: Some("Error handling".to_owned()),
+                    options: ["Stale catalog only", "All refresh errors", "None"]
+                        .map(|label| protocol::AskUserQuestionOption {
+                            label: label.to_owned(),
+                            description: None,
+                        })
+                        .to_vec(),
+                    answer_schema: None,
+                    multi_select: false,
+                }],
+            },
+        }),
+    );
 }
 
 fn fixture_messages() -> Vec<ChatMessageEntry> {

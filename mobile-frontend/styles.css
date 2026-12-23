@@ -2567,6 +2567,23 @@ pre code .syn-comment { color: var(--text-secondary); }
     white-space: nowrap;
 }
 
+.activity-toggle > * {
+    flex-shrink: 0;
+}
+
+.activity-toggle > .activity-question-label {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--text-primary);
+}
+
+.activity-question-answer {
+    color: var(--accent-primary);
+    font-weight: 500;
+}
+
 .activity-toggle::before {
     content: "";
     position: absolute;

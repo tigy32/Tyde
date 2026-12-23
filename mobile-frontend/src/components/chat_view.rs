@@ -480,6 +480,8 @@ pub fn ChatView() -> impl IntoView {
     let content_owner = state.active_agent;
     let stream_paint = Trigger::new();
     let scroll_ref = NodeRef::<leptos::html::Div>::new();
+    let question_viewport = crate::components::tool_card::QuestionViewport::new(scroll_ref);
+    provide_context(question_viewport);
     let user_scrolled_up = RwSignal::new(false);
     let auto_scroll_pending = Rc::new(Cell::new(false));
     let auto_scroll_timer = Rc::new(Cell::new(None::<TimeoutHandle>));
@@ -545,6 +547,7 @@ pub fn ChatView() -> impl IntoView {
                 if active_for_scroll.with_untracked(Option::is_none) {
                     el.set_scroll_top(0);
                 } else {
+                    question_viewport.scrolling_automatically();
                     scroll_chat_to_bottom(&el);
                 }
             },
@@ -585,6 +588,7 @@ pub fn ChatView() -> impl IntoView {
                 target.client_height(),
                 target.scroll_height()
             );
+            question_viewport.scrolling_automatically();
             scroll_chat_to_bottom(&target);
         });
         let observer = match web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()) {
@@ -2502,13 +2506,27 @@ mod wasm_tests {
                 }),
             );
         }
+        state.push_chat_message_entry(
+            &owner,
+            make_message(
+                MessageSender::Assistant {
+                    agent: "Coder".to_owned(),
+                },
+                &"Work continues below the questions.\n\n".repeat(80),
+            ),
+        );
         settle_autoscroll().await;
+        wait_for_drawer_motion(&container).await;
 
         let drawer = element("activity-drawer");
-        // If activity was open from earlier in the test, collapse it to measure State 2 vs State 3.
-        if drawer.class_list().contains("expanded") {
-            click(&element("activity-toggle"));
-        }
+        assert!(
+            container
+                .query_selector("[data-mobile-test='pinned-question-section']")
+                .unwrap()
+                .is_none(),
+            "an offscreen question waits for the reader to open it"
+        );
+        click(&element("activity-toggle"));
         wait_for_drawer_motion(&container).await;
         let section = element("pinned-question-section");
         assert!(section.text_content().unwrap().contains("2 questions"));
@@ -2759,6 +2777,224 @@ mod wasm_tests {
                 .unwrap()
                 .is_none()
         );
+        container.remove();
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_question_is_offered_once_and_keeps_its_answer_between_places() {
+        let container = make_container();
+        for (property, value) in [
+            ("width", "390px"),
+            ("height", "700px"),
+            ("container-type", "size"),
+        ] {
+            container.style().set_property(property, value).unwrap();
+        }
+        let (state, _mount) = mount_active_chat(container.clone());
+        let owner = state.active_agent.get_untracked().unwrap().as_agent_ref();
+        let assistant = |content: &str| {
+            make_message(
+                MessageSender::Assistant {
+                    agent: "Coder".to_owned(),
+                },
+                content,
+            )
+        };
+        state.push_chat_message_entry(&owner, assistant(&"Earlier work.\n\n".repeat(60)));
+        let request = protocol::ToolRequest {
+            tool_call_id: "dock-question".to_owned(),
+            tool_name: "AskUserQuestion".to_owned(),
+            tool_type: protocol::ToolRequestType::AskUserQuestion {
+                mode: protocol::UserQuestionMode::NonBlocking,
+                questions: vec![protocol::AskUserQuestion {
+                    id: None,
+                    question: "Which errors change?".to_owned(),
+                    header: Some("Error handling".to_owned()),
+                    options: ["Stale catalog only", "All errors"]
+                        .map(|label| protocol::AskUserQuestionOption {
+                            label: label.to_owned(),
+                            description: None,
+                        })
+                        .to_vec(),
+                    answer_schema: None,
+                    multi_select: true,
+                }],
+            },
+        };
+        crate::dispatch::apply_chat_event(
+            &state,
+            &owner,
+            protocol::ChatEvent::ToolRequest(request),
+        );
+        settle_autoscroll().await;
+
+        let find = |selector: &str| container.query_selector(selector).unwrap();
+        let scroller = find("[data-mobile-test='chat-messages']")
+            .unwrap()
+            .dyn_into::<HtmlElement>()
+            .unwrap();
+        let bar = || find("[data-mobile-test='activity-toggle']");
+        let docked = || find("[data-mobile-test='pinned-question-body']");
+        let inline = || {
+            find("[data-mobile-test='chat-messages'] [data-mobile-test='tool-card-ask-question']")
+                .expect("the question stays in the transcript")
+        };
+        let options = |form: &web_sys::Element| {
+            let nodes = form
+                .query_selector_all("[data-mobile-test='ask-question-option']")
+                .unwrap();
+            (0..nodes.length())
+                .map(|index| {
+                    nodes
+                        .item(index)
+                        .unwrap()
+                        .dyn_into::<HtmlElement>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let picks = |form: &web_sys::Element| {
+            options(form)
+                .iter()
+                .map(|option| option.get_attribute("aria-pressed").as_deref() == Some("true"))
+                .collect::<Vec<_>>()
+        };
+        let custom = |form: &web_sys::Element| {
+            form.query_selector("[data-mobile-test='ask-question-custom']")
+                .unwrap()
+                .expect("free-text answer")
+        };
+        let typed = |form: &web_sys::Element| {
+            js_sys::Reflect::get(&custom(form), &"value".into())
+                .unwrap()
+                .as_string()
+                .unwrap()
+        };
+        let type_answer = |form: &web_sys::Element, text: &str| {
+            let field = custom(form);
+            js_sys::Reflect::set(&field, &"value".into(), &text.into()).unwrap();
+            let init = web_sys::EventInit::new();
+            init.set_bubbles(true);
+            field
+                .dispatch_event(&web_sys::Event::new_with_event_init_dict("input", &init).unwrap())
+                .unwrap();
+        };
+        // Scroll events run before a frame's callbacks and resize observers
+        // after them, so the second frame has seen both.
+        let scroll_to = |top: i32| {
+            scroller.set_scroll_top(top);
+            async {
+                let settled = js_sys::Function::new_no_args(
+                    "return new Promise(done => requestAnimationFrame(() => \
+                       requestAnimationFrame(() => setTimeout(done))));",
+                )
+                .call0(&wasm_bindgen::JsValue::NULL)
+                .unwrap()
+                .unchecked_into::<js_sys::Promise>();
+                wasm_bindgen_futures::JsFuture::from(settled).await.unwrap();
+                next_tick().await;
+            }
+        };
+
+        assert!(
+            bar().is_none() && docked().is_none(),
+            "a question on screen has no second copy above the composer"
+        );
+        options(&inline())[0].click();
+        type_answer(&inline(), "from chat");
+        next_tick().await;
+
+        // New output may push the question away while the reader is typing in
+        // it, even after they nudged the chat. Only a drag lets go of the field.
+        let field = custom(&inline()).dyn_into::<HtmlElement>().unwrap();
+        let typing = || {
+            web_sys::window()
+                .unwrap()
+                .document()
+                .unwrap()
+                .active_element()
+                .is_some_and(|active| inline().contains(Some(&active)))
+        };
+        let drag = || {
+            scroller
+                .dispatch_event(&web_sys::Event::new("touchmove").unwrap())
+                .unwrap();
+        };
+        field.focus().unwrap();
+        drag();
+        state.push_chat_message_entry(&owner, assistant(&"New output.\n\n".repeat(60)));
+        settle_autoscroll().await;
+        scroll_to(scroller.scroll_height()).await;
+        assert!(bar().is_some(), "new output pushed the question away");
+        assert!(typing(), "automatic scrolling keeps the keyboard open");
+        let card_top = scroller.scroll_top() as f64 + inline().get_bounding_client_rect().top()
+            - scroller.get_bounding_client_rect().top();
+        scroll_to(card_top as i32).await;
+        assert!(bar().is_none() && typing());
+        drag();
+
+        scroll_to(0).await;
+        let trigger = bar().expect("an offscreen question is offered above the composer");
+        let label = trigger.text_content().unwrap();
+        assert!(label.contains("Error handling") && label.contains("Answer"));
+        assert!(docked().is_none(), "scrolling never opens the form");
+        assert!(!typing(), "dragging the question away lets go of its field");
+        trigger.dyn_ref::<HtmlElement>().unwrap().click();
+        wait_for_drawer_motion(&container).await;
+        assert_eq!(
+            scroller.scroll_top(),
+            0,
+            "answering keeps the reader's place"
+        );
+        let form = docked().expect("Answer opens the form above the composer");
+        assert_eq!(picks(&form), [true, false], "picks carry into the dock");
+        assert_eq!(
+            typed(&form),
+            "from chat",
+            "typed text carries into the dock"
+        );
+
+        options(&form)[1].click();
+        type_answer(&form, "from dock");
+        next_tick().await;
+        scroll_to(card_top as i32).await;
+        assert!(
+            bar().is_none() && docked().is_none(),
+            "returning to the question removes the copy above the composer"
+        );
+        assert_eq!(
+            picks(&inline()),
+            [true, true],
+            "picks carry back to the chat"
+        );
+        assert_eq!(typed(&inline()), "from dock", "typed text carries back");
+
+        // The composer covers the end of the scroller: a card mostly behind it
+        // shows only a sliver.
+        scroller
+            .style()
+            .set_property("scroll-padding-bottom", "120px")
+            .unwrap();
+        let below = inline().get_bounding_client_rect().top()
+            - scroller.get_bounding_client_rect().bottom();
+        scroll_to(scroller.scroll_top() + below as i32 + 140).await;
+        assert!(bar().is_some(), "a sliver is not enough to answer from");
+        assert!(docked().is_none(), "the dock does not reopen by itself");
+
+        crate::dispatch::apply_chat_event(
+            &state,
+            &owner,
+            protocol::ChatEvent::ToolExecutionCompleted(protocol::ToolExecutionCompletedData {
+                tool_call_id: "dock-question".to_owned(),
+                outcome: protocol::ToolExecutionOutcome::Succeeded {
+                    result: protocol::ToolExecutionResult::AskUserQuestion {
+                        answers: Vec::new(),
+                    },
+                },
+            }),
+        );
+        next_tick().await;
+        assert!(bar().is_none(), "an answered question does not resurface");
         container.remove();
     }
 

@@ -35,6 +35,7 @@ http://127.0.0.1:4173/?tyde-fixture=onboarding
 http://127.0.0.1:4173/?tyde-fixture=home
 http://127.0.0.1:4173/?tyde-fixture=chat
 http://127.0.0.1:4173/?tyde-fixture=images
+http://127.0.0.1:4173/?tyde-fixture=question
 http://127.0.0.1:4173/?tyde-fixture=chat-light
 http://127.0.0.1:4173/?tyde-fixture=disconnected
 http://127.0.0.1:4173/?tyde-fixture=error

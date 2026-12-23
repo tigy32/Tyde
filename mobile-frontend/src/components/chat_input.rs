@@ -688,6 +688,18 @@ fn active_agent_is_awaiting_user_tracked(state: &AppState) -> bool {
         .with(|awaiting| awaiting.contains(&agent_ref))
 }
 
+/// A pending question already shows its own form, in the transcript or above the
+/// composer, so only other waits (plan approvals) need the composer's notice.
+fn active_agent_has_pending_question_tracked(state: &AppState) -> bool {
+    state.active_agent.get().is_some_and(|active| {
+        state.pending_user_questions.with(|questions| {
+            questions
+                .get(&active.as_agent_ref())
+                .is_some_and(|requests| !requests.is_empty())
+        })
+    })
+}
+
 /// True when the active agent has reported a backend session id, which is
 /// required to fork via "Fork + send".
 fn active_agent_has_session_id_tracked(state: &AppState) -> bool {
@@ -1856,6 +1868,9 @@ pub fn ChatInput() -> impl IntoView {
     let awaiting_state = state.clone();
     let is_awaiting_user =
         Memo::new(move |_| active_agent_is_awaiting_user_tracked(&awaiting_state));
+    let question_state = state.clone();
+    let has_pending_question =
+        Memo::new(move |_| active_agent_has_pending_question_tracked(&question_state));
     // Cancel is offered with an empty draft for a running turn and for a
     // pending question or plan approval alike.
     let can_cancel = Memo::new(move |_| is_running.get() || is_awaiting_user.get());
@@ -2279,7 +2294,7 @@ pub fn ChatInput() -> impl IntoView {
             >
                 {move || composer.announcement.get()}
             </div>
-            <Show when=move || is_awaiting_user.get()>
+            <Show when=move || is_awaiting_user.get() && !has_pending_question.get()>
                 <div class="chat-input-queued-title" role="status" data-mobile-test="chat-awaiting-user">
                     <span>"Needs your answer — respond above, or Cancel to withdraw the request."</span>
                 </div>
@@ -5846,6 +5861,42 @@ mod wasm_tests {
                 local_host_id: host.clone(),
                 agent_id: agent_id.clone(),
             });
+        });
+        let agent_ref = AgentRef {
+            local_host_id: host.clone(),
+            agent_id: agent_id.clone(),
+        };
+        state.pending_user_questions.update(|pending| {
+            pending.insert(
+                agent_ref.clone(),
+                vec![protocol::ToolRequest {
+                    tool_call_id: "pending-question".to_owned(),
+                    tool_name: "AskUserQuestion".to_owned(),
+                    tool_type: protocol::ToolRequestType::AskUserQuestion {
+                        mode: protocol::UserQuestionMode::NonBlocking,
+                        questions: Vec::new(),
+                    },
+                }],
+            );
+        });
+        next_tick().await;
+        assert!(
+            container
+                .query_selector("[data-mobile-test='chat-awaiting-user']")
+                .unwrap()
+                .is_none(),
+            "a question shows its own form, so the composer adds no second notice"
+        );
+        assert_eq!(
+            primary(&container)
+                .text_content()
+                .unwrap_or_default()
+                .trim(),
+            "Cancel",
+            "a pending question stays cancellable"
+        );
+        state.pending_user_questions.update(|pending| {
+            pending.remove(&agent_ref);
         });
         next_tick().await;
 

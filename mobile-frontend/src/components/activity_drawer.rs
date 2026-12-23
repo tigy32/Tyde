@@ -196,9 +196,38 @@ fn activity_snapshot(state: &AppState) -> ActivitySnapshot {
     snapshot
 }
 
+fn question_bar_label(requests: &[protocol::ToolRequest]) -> Option<String> {
+    let count = match requests {
+        [] => return None,
+        [request] => match &request.tool_type {
+            ToolRequestType::AskUserQuestion { questions, .. } => match questions.as_slice() {
+                [question] => {
+                    return Some(
+                        question
+                            .header
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|header| !header.is_empty())
+                            .unwrap_or(&question.question)
+                            .to_owned(),
+                    );
+                }
+                questions => questions.len(),
+            },
+            _ => 1,
+        },
+        requests => requests.len(),
+    };
+    Some(format!(
+        "{count} question{}",
+        if count == 1 { "" } else { "s" }
+    ))
+}
+
 #[component]
 pub fn ActivityDrawer() -> impl IntoView {
     let state = expect_context::<AppState>();
+    let question_viewport = use_context::<crate::components::tool_card::QuestionViewport>();
     let expanded = RwSignal::new(false);
     let toggle_ref = NodeRef::<leptos::html::Button>::new();
     let snapshot = Memo::new({
@@ -224,19 +253,28 @@ pub fn ActivityDrawer() -> impl IntoView {
                 return Vec::new();
             }
             let owner = parent.as_agent_ref();
-            state
-                .pending_user_questions
-                .with(|map| map.get(&owner).cloned().unwrap_or_default())
+            state.pending_user_questions.with(|map| {
+                map.get(&owner)
+                    .into_iter()
+                    .flatten()
+                    .filter(|request| {
+                        !question_viewport.is_some_and(|viewport| {
+                            viewport.contains(&owner, &request.tool_call_id)
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            })
         }
     });
     let has_questions = move || !pending_questions.with(|questions| questions.is_empty());
     let question_open = RwSignal::new(false);
     let active_question_call_id = RwSignal::new(None::<String>);
-    let seen_question_ids = RwSignal::new((None::<ActiveAgentRef>, Vec::<String>::new()));
 
     Effect::new(move |_| {
         active.track();
         expanded.set(false);
+        question_open.set(false);
     });
     Effect::new(move |_| {
         if !has_work() {
@@ -244,33 +282,28 @@ pub fn ActivityDrawer() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let owner = active.get();
-        let questions = pending_questions.get();
-        let ids: Vec<String> = questions
-            .iter()
-            .map(|question| question.tool_call_id.clone())
-            .collect();
+        let ids: Vec<String> = pending_questions.with(|questions| {
+            questions
+                .iter()
+                .map(|question| question.tool_call_id.clone())
+                .collect()
+        });
         if ids.is_empty() {
             question_open.set(false);
-            active_question_call_id.set(None);
-            seen_question_ids.set((owner, Vec::new()));
-            return;
+        } else if !question_open.get_untracked() {
+            expanded.set(false);
         }
-        let (prev_owner, prev_ids) = seen_question_ids.get_untracked();
-        let owner_changed = prev_owner != owner;
-        let has_new = owner_changed || ids.iter().any(|id| !prev_ids.contains(id));
-        if has_new {
-            if !question_open.get_untracked() {
-                expanded.set(false);
-            }
-            question_open.set(true);
-        }
-        seen_question_ids.set((owner, ids.clone()));
         let current = active_question_call_id.get_untracked();
         if current.as_ref().is_none_or(|id| !ids.contains(id)) {
             active_question_call_id.set(ids.first().cloned());
         }
     });
+    let closed_question_label = move || {
+        if question_open.get() {
+            return None;
+        }
+        pending_questions.with(|requests| question_bar_label(requests))
+    };
     let collapse_question = Callback::new(move |()| {
         question_open.set(false);
         expanded.set(false);
@@ -333,10 +366,12 @@ pub fn ActivityDrawer() -> impl IntoView {
                             }
                             aria-controls="mobile-background-activity"
                             aria-label=move || {
-                                if expanded.get() {
-                                    "Collapse background activity"
+                                if let Some(label) = closed_question_label() {
+                                    format!("Answer: {label}")
+                                } else if expanded.get() {
+                                    "Collapse background activity".to_owned()
                                 } else {
-                                    "Expand background activity"
+                                    "Expand background activity".to_owned()
                                 }
                             }
                             on:click=move |_| {
@@ -350,12 +385,10 @@ pub fn ActivityDrawer() -> impl IntoView {
                                 }
                             }
                         >
-                            {move || {
-                                let q = pending_questions.with(|questions| questions.len());
-                                (q > 0 && !question_open.get()).then(|| view! {
-                                    <span>{format!("{q} question{}", if q == 1 { "" } else { "s" })}</span>
-                                })
-                            }}
+                            {move || closed_question_label().map(|label| view! {
+                                <span class="activity-question-label">{label}</span>
+                                <span class="activity-question-answer">"Answer"</span>
+                            })}
                             <Show when=move || has_work()>
                                 <span>{move || snapshot.with(|snapshot| {
                                     let n = snapshot.agents.len();
