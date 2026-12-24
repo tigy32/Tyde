@@ -484,7 +484,7 @@ input, textarea, select {
 
 /* Error messages carry diagnostics (e.g. which protocol version the client
    sent) — wrap instead of ellipsizing so the tail is readable on a phone. */
-.connection-banner-inner.error .status-text {
+.connection-banner-inner:is(.error, .retrying) .status-text {
     flex: 1 1 140px;
     min-width: 0;
     white-space: normal;

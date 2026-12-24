@@ -896,22 +896,13 @@ impl ConnectionManager {
         );
     }
 
-    fn emit_persistent_failure(
-        &self,
-        local_host_id: &LocalHostId,
-        actor_instance_id: u64,
-        error: &ConnectErr,
-    ) {
+    fn emit_retrying(&self, local_host_id: &LocalHostId, actor_instance_id: u64, message: String) {
         if !self.is_current_actor(local_host_id, actor_instance_id) {
             return;
         }
-        log::warn!("mobile host {local_host_id} connection failed; still retrying: {error}");
         self.set_status_and_emit(
             local_host_id.clone(),
-            PairedHostConnectionStatus::Failed {
-                code: error.error_code(),
-                message: error.to_string(),
-            },
+            PairedHostConnectionStatus::Retrying { message },
             None,
         );
     }
@@ -930,10 +921,10 @@ impl ConnectionStage {
     fn timeout_message(self) -> &'static str {
         match self {
             Self::Credentials => {
-                "The mobile service did not finish issuing connection credentials. Check your network and retry."
+                "The mobile service did not finish issuing connection credentials. Check your network."
             }
             Self::Direct => {
-                "The host did not open its authenticated connection. Check that Tyde is running and retry."
+                "The host did not open its authenticated connection. Check that Tyde is running."
             }
             Self::Rtc(stage) => stage.timeout_message(),
         }
@@ -943,6 +934,8 @@ impl ConnectionStage {
 enum ConnectErr {
     Rtc(rtc_transport::Error),
     Io(std::io::Error),
+    /// The host answered the handshake with a typed rejection.
+    Rejected(String),
     Timeout(ConnectionStage),
     WriterDeadline {
         local_submission_id: LocalSubmissionId,
@@ -958,7 +951,11 @@ impl std::fmt::Display for ConnectErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rtc(error) => write!(f, "{error}"),
+            Self::Io(error) if io_error_is_retryable(error) => {
+                write!(f, "The connection to the host could not be completed.")
+            }
             Self::Io(error) => write!(f, "I/O error on Tyde byte stream: {error}"),
+            Self::Rejected(message) => write!(f, "{message}"),
             Self::Timeout(stage) => write!(f, "{}", stage.timeout_message()),
             Self::WriterDeadline {
                 local_submission_id,
@@ -984,16 +981,33 @@ impl ConnectErr {
                     | rtc_transport::Error::NegotiationTimeout { .. }
             ),
             Self::Io(error) => io_error_is_retryable(error),
-            Self::Timeout(_) | Self::WriterDeadline { .. } | Self::Invalidated(_) => true,
+            Self::Rejected(_)
+            | Self::Timeout(_)
+            | Self::WriterDeadline { .. }
+            | Self::Invalidated(_) => true,
             Self::NeedsRepair(_) => false,
             Self::ManagedCredentials(error) => error.retryable,
+        }
+    }
+
+    /// Whether this only ended a transport, as opposed to showing that the
+    /// host or service could not be used.
+    fn is_interruption(&self, phase: FailedPhase) -> bool {
+        match self {
+            #[cfg(target_arch = "wasm32")]
+            Self::Invalidated(ConnectionInvalidation::ForegroundResume { .. }) => true,
+            Self::Invalidated(
+                ConnectionInvalidation::SequenceViolation { .. }
+                | ConnectionInvalidation::ProtocolViolation { .. },
+            ) => false,
+            _ => phase == FailedPhase::Established,
         }
     }
 
     fn error_code(&self) -> MobileAccessErrorCode {
         match self {
             Self::Rtc(_) => MobileAccessErrorCode::TransportFailed,
-            Self::Io(_) => MobileAccessErrorCode::TransportFailed,
+            Self::Io(_) | Self::Rejected(_) => MobileAccessErrorCode::TransportFailed,
             Self::Timeout(_) => MobileAccessErrorCode::TransportFailed,
             Self::WriterDeadline { .. } => MobileAccessErrorCode::TransportFailed,
             Self::Invalidated(ConnectionInvalidation::HeartbeatTimeout { .. }) => {
@@ -1031,9 +1045,9 @@ async fn run_connection_actor(
 ) {
     let local_host_id = record.local_host_id.clone();
     let mut backoff = ReconnectBackoff::default();
-    let mut has_failed = false;
+    let mut last_failure: Option<String> = None;
     loop {
-        if !has_failed {
+        if last_failure.is_none() {
             manager.emit_connecting(&local_host_id, actor_instance_id);
         }
 
@@ -1046,11 +1060,12 @@ async fn run_connection_actor(
         let stream = match connect_outcome {
             ConnectWaitOutcome::Connected(Ok(stream)) => stream,
             ConnectWaitOutcome::Connected(Err(error)) => {
-                if !handle_retryable_connect_failure(
+                if !handle_connection_failure(
                     &manager,
                     &local_host_id,
                     actor_instance_id,
-                    &mut has_failed,
+                    &mut last_failure,
+                    FailedPhase::Connecting,
                     &error,
                 ) {
                     return;
@@ -1069,6 +1084,7 @@ async fn run_connection_actor(
                         log::error!(
                             "mobile_connection_control host={local_host_id} control=Invalidate reason={reason} while=reconnect_backoff"
                         );
+                        backoff.reset();
                         control_tx.send_replace(ConnectionControl::Running);
                     }
                 }
@@ -1084,12 +1100,14 @@ async fn run_connection_actor(
             }
             ConnectWaitOutcome::Control(ConnectionControl::Invalidate(reason)) => {
                 control_tx.send_replace(ConnectionControl::Running);
+                backoff.reset();
                 let error = ConnectErr::Invalidated(reason);
-                if !handle_retryable_connect_failure(
+                if !handle_connection_failure(
                     &manager,
                     &local_host_id,
                     actor_instance_id,
-                    &mut has_failed,
+                    &mut last_failure,
+                    FailedPhase::Connecting,
                     &error,
                 ) {
                     return;
@@ -1108,6 +1126,7 @@ async fn run_connection_actor(
                         log::error!(
                             "mobile_connection_control host={local_host_id} control=Invalidate reason={next_reason} while=reconnect_backoff"
                         );
+                        backoff.reset();
                         control_tx.send_replace(ConnectionControl::Running);
                     }
                 }
@@ -1116,8 +1135,6 @@ async fn run_connection_actor(
             ConnectWaitOutcome::Control(ConnectionControl::Running) => continue,
         };
 
-        backoff.reset();
-        has_failed = false;
         let Some(connection_instance_id) = manager
             .on_connected(&local_host_id, actor_instance_id)
             .await
@@ -1125,8 +1142,10 @@ async fn run_connection_actor(
             return;
         };
 
+        let handshake = RefCell::new(Handshake::Pending);
         let outcome = run_connected_loop(
             ConnectedSessionContext {
+                handshake: &handshake,
                 manager: &manager,
                 local_host_id: &local_host_id,
                 actor_instance_id,
@@ -1139,6 +1158,18 @@ async fn run_connection_actor(
         )
         .await;
         manager.clear_connection_instance_id(&local_host_id, actor_instance_id);
+
+        // Only a bootstrapped session proves the host usable; an opened
+        // transport that ends sooner is another failed attempt.
+        let (phase, rejection) = match handshake.into_inner() {
+            Handshake::Bootstrapped => {
+                backoff.reset();
+                last_failure = None;
+                (FailedPhase::Established, None)
+            }
+            Handshake::Rejected(message) => (FailedPhase::Connecting, Some(message)),
+            Handshake::Pending => (FailedPhase::Connecting, None),
+        };
 
         match outcome {
             ConnectedOutcome::StopRequested => {
@@ -1153,11 +1184,19 @@ async fn run_connection_actor(
                 if matches!(&error, ConnectErr::Invalidated(_)) {
                     control_tx.send_replace(ConnectionControl::Running);
                 }
-                if !handle_retryable_connect_failure(
+                let error = match rejection {
+                    Some(message) => {
+                        log::warn!("mobile_handshake_rejected host={local_host_id} ended={error}");
+                        ConnectErr::Rejected(message)
+                    }
+                    None => error,
+                };
+                if !handle_connection_failure(
                     &manager,
                     &local_host_id,
                     actor_instance_id,
-                    &mut has_failed,
+                    &mut last_failure,
+                    phase,
                     &error,
                 ) {
                     return;
@@ -1176,6 +1215,7 @@ async fn run_connection_actor(
                         log::error!(
                             "mobile_connection_control host={local_host_id} control=Invalidate reason={reason} while=reconnect_backoff"
                         );
+                        backoff.reset();
                         control_tx.send_replace(ConnectionControl::Running);
                     }
                 }
@@ -1184,32 +1224,45 @@ async fn run_connection_actor(
     }
 }
 
-fn handle_retryable_connect_failure(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailedPhase {
+    Connecting,
+    Established,
+}
+
+/// Publishes a failure and returns whether the actor keeps retrying.
+fn handle_connection_failure(
     manager: &ConnectionManager,
     local_host_id: &LocalHostId,
     actor_instance_id: u64,
-    has_failed: &mut bool,
+    last_failure: &mut Option<String>,
+    phase: FailedPhase,
     error: &ConnectErr,
 ) -> bool {
     if !error.is_retryable() {
         manager.emit_final_failure(local_host_id, actor_instance_id, error);
         return false;
     }
-    #[cfg(target_arch = "wasm32")]
-    if matches!(
-        error,
-        ConnectErr::Invalidated(ConnectionInvalidation::ForegroundResume { .. })
-    ) {
-        log::info!("mobile_foreground_reconnect observed_failure={has_failed}");
-        // Suspension requests a fresh transport epoch, not a failure verdict.
-        // An already observed failure remains authoritative until reconnection.
-        if !*has_failed {
-            manager.emit_connecting(local_host_id, actor_instance_id);
+    if let ConnectErr::Io(cause) = error {
+        log::warn!("mobile_connection_retry host={local_host_id} io_error={cause}");
+    } else {
+        log::warn!("mobile_connection_retry host={local_host_id} error={error}");
+    }
+    if error.is_interruption(phase) {
+        // Losing a working transport requests a fresh one; it is not a verdict
+        // on the host. An already observed failure remains authoritative, and
+        // is published again in case this transport had been reported live.
+        match last_failure {
+            Some(message) => {
+                manager.emit_retrying(local_host_id, actor_instance_id, message.clone())
+            }
+            None => manager.emit_connecting(local_host_id, actor_instance_id),
         }
         return true;
     }
-    *has_failed = true;
-    manager.emit_persistent_failure(local_host_id, actor_instance_id, error);
+    let message = error.to_string();
+    *last_failure = Some(message.clone());
+    manager.emit_retrying(local_host_id, actor_instance_id, message);
     true
 }
 
@@ -1374,7 +1427,15 @@ enum WriteAttemptFailure {
     Deadline,
 }
 
+/// How far the host took the Tyde handshake on one transport.
+enum Handshake {
+    Pending,
+    Rejected(String),
+    Bootstrapped,
+}
+
 struct ConnectedSessionContext<'a> {
+    handshake: &'a RefCell<Handshake>,
     manager: &'a ConnectionManager,
     local_host_id: &'a LocalHostId,
     actor_instance_id: u64,
@@ -1543,6 +1604,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + 'static,
 {
     let ConnectedSessionContext {
+        handshake,
         manager,
         local_host_id,
         actor_instance_id,
@@ -1715,6 +1777,19 @@ where
                         )));
                     }
                     Ok(Some(frame)) => {
+                        match frame.envelope.kind {
+                            protocol::FrameKind::HostBootstrap => {
+                                handshake.replace(Handshake::Bootstrapped);
+                            }
+                            protocol::FrameKind::Reject => {
+                                if let Ok(payload) =
+                                    frame.envelope.parse_payload::<protocol::RejectPayload>()
+                                {
+                                    handshake.replace(Handshake::Rejected(payload.message));
+                                }
+                            }
+                            _ => {}
+                        }
                         if frame.binary.is_empty() {
                             let line = match serde_json::to_string(&frame.envelope) {
                                 Ok(line) => line,
@@ -2149,8 +2224,10 @@ mod wasm_tests {
             (first, second, third)
         };
 
+        let handshake = RefCell::new(Handshake::Pending);
         let loop_task = run_connected_loop(
             ConnectedSessionContext {
+                handshake: &handshake,
                 manager: &manager,
                 local_host_id: &host,
                 actor_instance_id: 1,

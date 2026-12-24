@@ -81,8 +81,8 @@ pub(crate) fn NativeCommandErrorRecovery() -> impl IntoView {
         match state.active_host_connection_status() {
             ConnectionStatus::NeedsAction { code, .. } if crate::state::needs_tyggs_sign_in(code) => connection_banner_auth_provider_buttons(),
             ConnectionStatus::NeedsAction { .. } => view! { <HostRepairButton /> }.into_any(),
-            ConnectionStatus::Error(_) | ConnectionStatus::Disconnected | ConnectionStatus::Connecting => view! { <HostReconnectButton /> }.into_any(),
-            ConnectionStatus::Connected | ConnectionStatus::Bootstrapping | ConnectionStatus::UpdateRequired { .. } => ().into_any(),
+            ConnectionStatus::Error(_) | ConnectionStatus::Disconnected => view! { <HostReconnectButton /> }.into_any(),
+            ConnectionStatus::Connected | ConnectionStatus::Connecting | ConnectionStatus::Retrying(_) | ConnectionStatus::Bootstrapping | ConnectionStatus::UpdateRequired { .. } => ().into_any(),
         }
     } } }
 }
@@ -215,6 +215,16 @@ pub fn ConnectionBanner(#[prop(optional)] inline: bool) -> impl IntoView {
                             view! { <ReconnectingHostStatus /> }.into_any()
                         }
                     }
+                    ConnectionStatus::Retrying(message) => view! {
+                        <div class="connection-banner-inner disconnected connection-failure retrying" role="status">
+                            <StatusDot
+                                label="Reconnecting".to_string()
+                                tone=StatusTone::Pending
+                                data_mobile_test="connection-banner-dot-retrying"
+                            />
+                            <span class="status-text">{format!("Reconnecting: {message}")}</span>
+                        </div>
+                    }.into_any(),
                     ConnectionStatus::Disconnected => {
                         // Disconnected is a terminal state: nothing else on screen
                         // is going to fix it, and it survives wherever the user

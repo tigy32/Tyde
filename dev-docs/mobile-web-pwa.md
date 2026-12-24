@@ -51,7 +51,7 @@ conservatively `DeliveryUnknown`.
 
 Writer work has a connection-liveness deadline. An I/O failure or deadline
 cancels the entire connected session, classifies the dequeued and queued work,
-emits the existing typed failure/disconnect status, and reconnects through the
+emits the typed `Connecting` or `Retrying` status, and reconnects through the
 existing `ReconnectBackoff`. Work from the dead connection is dropped and
 is never replayed on the next connection. There is no second retry loop and no
 automatic resend of user intent.

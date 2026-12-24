@@ -38,6 +38,12 @@ pub fn HomeView() -> impl IntoView {
                 PillTone::Warning,
                 "Connecting",
             ),
+            ConnectionStatus::Retrying(_) => (
+                StatusTone::Pending,
+                "Reconnecting",
+                PillTone::Warning,
+                "Reconnecting",
+            ),
             ConnectionStatus::Bootstrapping => (
                 StatusTone::Pending,
                 "Loading host",

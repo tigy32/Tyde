@@ -52,23 +52,23 @@ impl ConnectStage {
     pub fn timeout_message(self) -> &'static str {
         match self {
             Self::RelayAllocation => {
-                "A relay connection could not be established. Check your network and retry."
+                "A relay connection could not be established. Check your network."
             }
             Self::PublishOffer => {
-                "The mobile service did not accept the connection offer. Check your network and retry."
+                "The mobile service did not accept the connection offer. Check your network."
             }
             Self::AwaitHostAnswer => "The host did not answer.",
             Self::AwaitMobileOffer => {
                 "No mobile connection offer arrived before the relay credentials expired."
             }
             Self::CreateAnswer => {
-                "The host could not prepare its relay connection. Check the host's network and retry."
+                "The host could not prepare its relay connection. Check the host's network."
             }
             Self::PublishAnswer => {
-                "The mobile service did not accept the host's connection answer. Check the host's network and retry."
+                "The mobile service did not accept the host's connection answer. Check the host's network."
             }
             Self::OpenChannel => {
-                "The host answered, but the secure data channel did not open. Check both devices' networks and retry."
+                "The host answered, but the secure data channel did not open. Check both devices' networks."
             }
         }
     }

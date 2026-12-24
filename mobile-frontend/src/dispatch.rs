@@ -3526,6 +3526,9 @@ fn apply_host_bootstrap(
     state.agent_loaded.update(|loaded| {
         loaded.retain(|agent_ref| agent_ref.local_host_id != *host);
     });
+    state.agent_load_errors.update(|errors| {
+        errors.retain(|agent_ref, _| agent_ref.local_host_id != *host);
+    });
     state.mcp_servers_by_host.update(|outer| {
         let inner = outer.entry(host.clone()).or_default();
         inner.clear();

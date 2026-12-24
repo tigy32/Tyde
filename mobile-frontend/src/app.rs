@@ -1302,12 +1302,21 @@ pub(crate) fn apply_connection_status(
             });
             apply_disconnect(state, &host, Some(message));
         }
-        PairedHostConnectionStatus::Connecting => {
+        status @ (PairedHostConnectionStatus::Connecting
+        | PairedHostConnectionStatus::Retrying { .. }) => {
             state.host_releases.update(|m| {
                 m.remove(&host);
             });
             state.connection_statuses.update(|m| {
-                m.insert(host.clone(), ConnectionStatus::Connecting);
+                m.insert(host.clone(), status.into());
+            });
+            // Work bound to the lost transport cannot resume on the next one.
+            if state.host_stream_untracked(&host).is_some() {
+                state.disconnect_human_admissions(&host);
+                crate::voice::transport_lost(state, &host);
+            }
+            state.agent_load_errors.update(|m| {
+                m.retain(|k, _| k.local_host_id != host);
             });
             // Transient reconnect: status signal already updated above.
             // Keep all reactive state visible so the UI shows stale-but-
@@ -1366,6 +1375,7 @@ fn apply_disconnect(state: &AppState, host: &LocalHostId, _reason: Option<String
             entry,
             ConnectionStatus::Connected
                 | ConnectionStatus::Connecting
+                | ConnectionStatus::Retrying(_)
                 | ConnectionStatus::Bootstrapping
         ) {
             *entry = ConnectionStatus::Disconnected;
@@ -2070,12 +2080,8 @@ mod wasm_tests {
             loop {
                 let event = statuses.recv().await.unwrap();
                 if event.local_host_id == host
-                    && let PairedHostConnectionStatus::Failed { code, message } = event.status
+                    && let PairedHostConnectionStatus::Retrying { message } = event.status
                 {
-                    ensure!(
-                        (code) == (MobileAccessErrorCode::ServiceUnavailable),
-                        "Connection boundary result changed"
-                    );
                     ensure!(
                         message == "Relay service temporarily unavailable",
                         "Connection DOM boundary assertion failed"
@@ -2090,6 +2096,14 @@ mod wasm_tests {
                     .unwrap()
                     .contains("Relay service temporarily unavailable"),
                 "the first observed failure must replace Connecting, not wait for repeated failures"
+            );
+            ensure!(
+                container
+                    .query_selector("[data-mobile-test='connection-banner-dot-retrying']")
+                    .unwrap()
+                    .is_some()
+                    && container.query_selector("button").unwrap().is_none(),
+                "an automatic retry must not ask the user to reconnect"
             );
             ensure!(
                 container
@@ -2153,6 +2167,114 @@ mod wasm_tests {
             observed?;
             ensure!(state.active_connection_instance_ids.get_untracked()[&host] == previous_instance,
                 "foreground probe must use the existing authenticated channel");
+            // The host side cuts the live transport: the same actor recovers with
+            // cached state on screen and nothing for the user to press.
+            let projects = state.projects.get_untracked();
+            let dropped_stream = state.host_stream_untracked(&host);
+            let reconnect_armed = pause_reconnect.call0(&wasm_bindgen::JsValue::NULL).unwrap();
+            wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(
+                http.call3(
+                    &wasm_bindgen::JsValue::NULL,
+                    &format!("{base}/control").into(),
+                    &"POST".into(),
+                    &"drop".into(),
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(reconnect_armed)).await.unwrap();
+            next_tick().await;
+            ensure!(state.active_host_connection_status() == ConnectionStatus::Connecting,
+                "a dropped transport must report the reconnect already under way");
+            ensure!(container.query_selector("[data-mobile-test='connection-banner-dot-reconnecting']").unwrap().is_some()
+                && container.query_selector("[role='alert']").unwrap().is_none()
+                && container.query_selector("button").unwrap().is_none(),
+                "a dropped transport must reconnect by itself, not show an error and a button");
+            ensure!(state.host_stream_untracked(&host) == dropped_stream
+                && state.projects.get_untracked() == projects,
+                "a dropped transport must keep cached host state on screen");
+            resume_reconnect.call0(&wasm_bindgen::JsValue::NULL).unwrap();
+            while state.active_host_connection_status() != ConnectionStatus::Connected
+                || state.host_stream_untracked(&host) == dropped_stream {
+                lines.recv().await.unwrap();
+            }
+            while statuses.try_recv().is_ok() {}
+            // A host that opens the transport but never bootstraps is failing,
+            // not merely interrupted, so its cause must surface.
+            for mode in ["close-before-bootstrap", "drop"] {
+                wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(
+                    http.call3(
+                        &wasm_bindgen::JsValue::NULL,
+                        &format!("{base}/control").into(),
+                        &"POST".into(),
+                        &mode.into(),
+                    )
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+            }
+            loop {
+                let event = statuses.recv().await.unwrap();
+                if event.local_host_id == host
+                    && matches!(event.status, PairedHostConnectionStatus::Retrying { .. })
+                {
+                    break;
+                }
+            }
+            next_tick().await;
+            ensure!(container.text_content().unwrap().contains("The connection to the host could not be completed.")
+                && container.query_selector("button").unwrap().is_none(),
+                "a transport that ends before bootstrap must name its failure while retrying");
+            // Resuming while the next transport is open but not bootstrapped
+            // abandons it, so it must stop being shown as live.
+            wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(
+                http.call3(
+                    &wasm_bindgen::JsValue::NULL,
+                    &format!("{base}/control").into(),
+                    &"POST".into(),
+                    &"hold-before-bootstrap".into(),
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            loop {
+                let event = statuses.recv().await.unwrap();
+                if event.local_host_id == host
+                    && event.status == PairedHostConnectionStatus::Connected
+                {
+                    break;
+                }
+            }
+            bridge::invalidate_host_connection(&host, bridge::ConnectionInvalidation::ForegroundResume {
+                background_ms: BACKGROUND_RECONNECT_AFTER.as_millis() as u64,
+            }).unwrap();
+            loop {
+                let event = statuses.recv().await.unwrap();
+                if event.local_host_id == host {
+                    ensure!(matches!(event.status, PairedHostConnectionStatus::Retrying { .. }),
+                        "an abandoned transport must republish the failure still being retried");
+                    break;
+                }
+            }
+            wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(
+                http.call3(
+                    &wasm_bindgen::JsValue::NULL,
+                    &format!("{base}/control").into(),
+                    &"POST".into(),
+                    &"ready".into(),
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+            while state.active_host_connection_status() != ConnectionStatus::Connected {
+                lines.recv().await.unwrap();
+            }
+            while statuses.try_recv().is_ok() {}
+            let previous_instance = state.active_connection_instance_ids.get_untracked()[&host];
             let reconnect_armed = pause_reconnect.call0(&wasm_bindgen::JsValue::NULL).unwrap();
             {
                 let _stalled_write = bridge::test_defer_sends();
@@ -2221,15 +2343,16 @@ mod wasm_tests {
             loop {
                 let event = statuses.recv().await.unwrap();
                 if event.local_host_id == host
-                    && let PairedHostConnectionStatus::Failed { message, .. } = event.status {
+                    && let PairedHostConnectionStatus::Retrying { message } = event.status {
                     ensure!(message.contains("Regression protocol boundary violation"),
                         "a genuine protocol violation must retain its diagnostic cause");
                     break;
                 }
             }
             next_tick().await;
-            ensure!(container.query_selector("[role='alert']").unwrap().is_some(),
-                "a genuine protocol violation must still render an error alert");
+            ensure!(container.query_selector("[data-mobile-test='connection-banner-dot-retrying']").unwrap().is_some()
+                && container.text_content().unwrap().contains("Regression protocol boundary violation"),
+                "a genuine protocol violation must still render its cause");
             ensure!(container.query_selector("[data-mobile-test='connection-banner-dot-reconnecting']").unwrap().is_none(),
                 "genuine errors must not be disguised as Connecting");
             let after = IndexedDbHostStore.get(&host).await.unwrap().unwrap();
@@ -2263,9 +2386,11 @@ mod wasm_tests {
                 ).unwrap(),
             )).await.unwrap();
             next_tick().await;
-            ensure!(container.query_selector("[role='alert']").unwrap().is_some()
+            ensure!(container.query_selector("[data-mobile-test='connection-banner-dot-retrying']").unwrap().is_some()
                 && container.text_content().unwrap().contains("Regression protocol boundary violation"),
                 "foreground interruption of a pending retry must preserve the already observed real failure");
+            // The interruption republished that failure; await the next one.
+            while statuses.try_recv().is_ok() {}
             bridge::reconnect_paired_host(&host).await.unwrap();
             wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(
                 http.call3(
@@ -2286,12 +2411,8 @@ mod wasm_tests {
             loop {
                 let event = statuses.recv().await.unwrap();
                 if event.local_host_id == host
-                    && let PairedHostConnectionStatus::Failed { code, message } = event.status
+                    && let PairedHostConnectionStatus::Retrying { message } = event.status
                 {
-                    ensure!(
-                        (code) == (MobileAccessErrorCode::TransportFailed),
-                        "Connection boundary result changed"
-                    );
                     ensure!(
                         message == "The host did not answer.",
                         "The visible failure should be the concise cause, not a retry paragraph"

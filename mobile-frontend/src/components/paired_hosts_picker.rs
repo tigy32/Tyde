@@ -192,6 +192,7 @@ fn ConnectionPill(state: AppState, local_host_id: LocalHostId) -> impl IntoView 
         match status {
             ConnectionStatus::Connected => ("connected", "Online".to_string()),
             ConnectionStatus::Connecting => ("connecting", "Connecting…".to_string()),
+            ConnectionStatus::Retrying(_) => ("connecting", "Reconnecting…".to_string()),
             ConnectionStatus::Bootstrapping => ("connecting", "Loading host…".to_string()),
             ConnectionStatus::Disconnected => ("disconnected", "Offline".to_string()),
             ConnectionStatus::Error(msg) => ("error", format!("Error: {msg}")),
@@ -250,6 +251,7 @@ fn ConnectDisconnectButton(
             status_for_connected(),
             ConnectionStatus::Connected
                 | ConnectionStatus::Connecting
+                | ConnectionStatus::Retrying(_)
                 | ConnectionStatus::Bootstrapping
         )
     };

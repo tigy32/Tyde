@@ -72,6 +72,8 @@ pub enum ConnectionStatus {
     Connecting,
     Bootstrapping,
     Connected,
+    /// The last attempt failed and another follows automatically.
+    Retrying(String),
     Error(String),
     /// The MQTT transport connected, but the Tyde application handshake was
     /// rejected because the host speaks a protocol version this build cannot.
@@ -148,6 +150,7 @@ impl From<PairedHostConnectionStatus> for ConnectionStatus {
             PairedHostConnectionStatus::Connecting => ConnectionStatus::Connecting,
             PairedHostConnectionStatus::Connected => ConnectionStatus::Bootstrapping,
             PairedHostConnectionStatus::Disconnected { .. } => ConnectionStatus::Disconnected,
+            PairedHostConnectionStatus::Retrying { message } => ConnectionStatus::Retrying(message),
             PairedHostConnectionStatus::Failed { code, message } => {
                 connection_failed_status(code, message)
             }
@@ -2300,9 +2303,17 @@ impl AppState {
         matches!(
             self.host_connection_status(host),
             ConnectionStatus::Connecting
+                | ConnectionStatus::Retrying(_)
                 | ConnectionStatus::Bootstrapping
                 | ConnectionStatus::Connected
         )
+    }
+
+    /// Whether `host` is on its way to a fresh snapshot, so nothing can be
+    /// requested from it yet and any retained data is about to be replaced.
+    pub fn host_reconnecting(&self, host: &LocalHostId) -> bool {
+        self.host_can_deliver(host)
+            && self.host_connection_status(host) != ConnectionStatus::Connected
     }
 
     /// True while the active host is connecting/connected but its
@@ -2321,6 +2332,7 @@ impl AppState {
         matches!(
             self.active_host_connection_status(),
             ConnectionStatus::Connecting
+                | ConnectionStatus::Retrying(_)
                 | ConnectionStatus::Bootstrapping
                 | ConnectionStatus::Connected
         )

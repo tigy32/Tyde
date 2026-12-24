@@ -104,10 +104,11 @@ browser fetch. The complete managed credential-and-negotiation attempt is bounde
 by the existing 60-second connection deadline. Returning after a background pause
 can interrupt an attempt that is still obtaining credentials or negotiating.
 
-The first completed connection failure shows its cause alongside Reconnect.
-Automatic retries are unchanged; the failure remains visible while the actor
-retries. Only a successful connection clears it. Reconnect remains available
-while connecting and after an error; it cancels the old attempt and starts fresh.
+Losing a bootstrapped session reports `Connecting` and keeps cached state on
+screen. A failed attempt, including a transport that ends before HostBootstrap,
+reports `Retrying` with its cause until a session succeeds. Neither offers
+Reconnect because the actor is already retrying. `Failed` means the actor has
+stopped, and only then does the UI ask the user to act.
 Request-stage and elapsed-time diagnostics contain no cookies or relay secrets.
 
 The browser regression stalls real HTTP headers and bodies, restores the service,
@@ -250,8 +251,8 @@ same. No credentials are reconstructed, and no pairing or account is reset.
 
 The connection owner now retains typed runtime negotiation progress through
 its unchanged 60-second attempt deadline. If an authenticated offer receives
-no host answer, the actual failure says that the host did not answer and offers
-Reconnect. Missing credentials still use the distinct Re-pair state; silence
+no host answer, the actual failure says that the host did not answer while the
+actor keeps retrying. Missing credentials still use the distinct Re-pair state; silence
 never establishes revocation. Relay allocation,
 publication and channel-open failures name their own stage. This is an explicit
 transport error with automatic retry, not a rejected-access claim or a shorter

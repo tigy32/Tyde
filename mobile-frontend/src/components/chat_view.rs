@@ -934,6 +934,7 @@ fn ensure_conversation_loaded(state_for_auto: &AppState, key: &AgentRef) {
         && state_for_auto
             .host_stream_untracked(&key.local_host_id)
             .is_some()
+        && !state_for_auto.host_reconnecting(&key.local_host_id)
         && !state_for_auto
             .agent_load_requests
             .with_untracked(|loads| loads.contains(key))
@@ -1184,9 +1185,10 @@ fn ConversationContent(
                             .agent_load_errors
                             .with(|errors| errors.get(&key).cloned());
                         let can_deliver = s_body.host_can_deliver(host);
-                        let load_pending = s_body
-                            .agent_load_requests
-                            .with(|loads| loads.contains(&key))
+                        let load_pending = (s_body.host_reconnecting(host)
+                            || s_body
+                                .agent_load_requests
+                                .with(|loads| loads.contains(&key)))
                             && !s_body.agent_loaded.with(|loaded| loaded.contains(&key));
 
                         if let Some(message) = load_error {
@@ -4591,6 +4593,69 @@ mod wasm_tests {
                 .is_none(),
             "empty state must not show while the transcript is loading"
         );
+    }
+
+    /// A chat opened while its host reconnects waits for the new connection
+    /// instead of failing against the lost one and asking for a reconnect.
+    #[wasm_bindgen_test]
+    async fn chat_opened_while_reconnecting_loads_once_connected() {
+        use crate::state::ConnectionStatus;
+        let _sends = crate::bridge::test_capture_sends();
+        let host = LocalHostId("host-reconnecting-load".to_owned());
+        let container = make_container();
+        let state = AppState::new();
+        seed_connected_agent(&state, &host);
+        state.host_streams.update(|streams| {
+            streams.insert(
+                host.clone(),
+                protocol::StreamPath("/host/reconnecting-load".to_owned()),
+            );
+        });
+        let mounted = state.clone();
+        let set = |status| {
+            state
+                .connection_statuses
+                .update(|statuses| drop(statuses.insert(host.clone(), status)))
+        };
+        set(ConnectionStatus::Connecting);
+        let _h = mount_to(container.clone(), move || {
+            provide_context(mounted);
+            view! { <ChatView /> }
+        });
+        for status in [
+            ConnectionStatus::Connecting,
+            ConnectionStatus::Retrying("The host did not answer.".to_owned()),
+        ] {
+            set(status);
+            next_tick().await;
+            assert!(
+                container
+                    .query_selector("[data-mobile-test='chat-loading']")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                container
+                    .query_selector("[data-mobile-test='chat-load-failed-reconnect']")
+                    .unwrap()
+                    .is_none(),
+                "an automatic reconnect must not ask the user to reconnect"
+            );
+        }
+        let loads = || {
+            crate::bridge::test_sent_lines()
+                .iter()
+                .filter(|line| {
+                    serde_json::from_str::<protocol::Envelope>(line)
+                        .is_ok_and(|frame| frame.kind == protocol::FrameKind::LoadAgent)
+                })
+                .count()
+        };
+        assert_eq!(loads(), 0, "a lost transport cannot load a chat");
+        set(ConnectionStatus::Connected);
+        next_tick().await;
+        next_tick().await;
+        assert_eq!(loads(), 1, "the new connection loads the open chat");
     }
 
     /// Once the bootstrap snapshot lands and the conversation is genuinely

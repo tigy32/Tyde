@@ -184,7 +184,9 @@ async fn launch(
         let current = state
             .host_streams
             .with(|streams| streams.get(host).cloned());
-        (current.as_ref() != Some(host_stream)).then_some(())
+        (current.as_ref() != Some(host_stream)
+            || state.host_connection_status(host) != ConnectionStatus::Connected)
+            .then_some(())
     });
     let outcome = tokio::select! {
         outcome = receiver => outcome.map_err(|_| ()),
@@ -248,7 +250,7 @@ pub(crate) async fn bootstrapped_stream(
             {
                 state.host_stream_untracked(host).map(Ok)
             }
-            Some(ConnectionStatus::Error(message)) => {
+            Some(ConnectionStatus::Error(message) | ConnectionStatus::Retrying(message)) => {
                 Some(Err(format!("Could not connect to {label}: {message}")))
             }
             Some(ConnectionStatus::NeedsAction { .. }) => Some(Err(format!(

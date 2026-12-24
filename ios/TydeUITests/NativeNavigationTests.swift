@@ -616,14 +616,15 @@ final class NativeNavigationTests: XCTestCase {
         tap(connect, "Pair must be an enabled, hittable normal confirmation action")
         let connected = app.webViews.staticTexts.matching(NSPredicate(format: "label == %@", "Connected")).firstMatch
         let connectionError = app.webViews.buttons["Reconnect to this host"]
+        let retrying = app.webViews.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Reconnecting: ")).firstMatch
         let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            connected.exists || failed.exists || platformFailure.exists || connectionError.exists
+            connected.exists || failed.exists || platformFailure.exists || connectionError.exists || retrying.exists
                 || app.webViews.buttons["Re-pair"].exists || app.webViews.staticTexts["Update required"].exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 600), .completed,
                        "Pairing must reach authenticated client bootstrap or an actual terminal failure")
         capture(app, "Private normal pairing Home or terminal failure")
-        XCTAssertTrue(connected.exists && !failed.exists && !platformFailure.exists && !connectionError.exists,
+        XCTAssertTrue(connected.exists && !failed.exists && !platformFailure.exists && !connectionError.exists && !retrying.exists,
                       "Pairing requires the production Connected/bootstrap state, not merely tabs or successful input delivery")
         XCTAssertTrue(try nativeTab(app, "home").isSelected, "Successful Pair must open the newly paired host's Home")
         captureSettled(app, "Normal manual pairing Connected Home before selected-record correlation", anchor: connected)

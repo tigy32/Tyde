@@ -13,7 +13,7 @@ use protocol::{
     CustomAgent, CustomAgentId, MOBILE_RTC_PROTOCOL_VERSION, MobileDeviceId, MobilePairingId,
     MobilePeerRole, MobileRtcCredentialsRequest,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 enum ScenarioCommand {
     Configure(String, String),
@@ -28,6 +28,7 @@ struct Scenario {
 struct Fixture {
     relay: Arc<crate::rtc::RelayFixture>,
     scenarios: mpsc::UnboundedSender<ScenarioCommand>,
+    drops: broadcast::Sender<String>,
     host: server::HostHandle,
     store: tempfile::TempDir,
     dev_host_addr: Option<std::net::SocketAddr>,
@@ -96,6 +97,7 @@ pub fn router(relay: Arc<crate::rtc::RelayFixture>) -> Router {
         .with_state(Arc::new(Fixture {
             relay,
             scenarios,
+            drops: broadcast::channel(16).0,
             host,
             store,
             dev_host_addr,
@@ -111,6 +113,11 @@ async fn control(
     Path(id): Path<String>,
     mode: String,
 ) -> StatusCode {
+    // Cut the live transport from the host side; later offers still succeed.
+    if mode == "drop" {
+        fixture.drops.send(id).expect("a live connection to drop");
+        return StatusCode::NO_CONTENT;
+    }
     fixture
         .scenarios
         .send(ScenarioCommand::Configure(id, mode))
@@ -163,7 +170,10 @@ async fn credentials(
             }})),
         )
             .into_response(),
-        "ready" | "ready-after-abandoned-offer" => {
+        "ready"
+        | "ready-after-abandoned-offer"
+        | "close-before-bootstrap"
+        | "hold-before-bootstrap" => {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("push listener");
@@ -179,6 +189,7 @@ async fn credentials(
                 signal.credentials(MobilePeerRole::Mobile, fixture.relay.browser_ice.clone());
             mobile_credentials.pairing_id = MobilePairingId(pairing);
             let (ready, configured) = oneshot::channel();
+            let mut drops = fixture.drops.subscribe();
             tokio::spawn(async move {
                 let flow = async {
                     let host = rtc_transport::connect_with_tls_roots(
@@ -200,6 +211,12 @@ async fn credentials(
                     let (stream, _abandoned) = tokio::join!(host, prepare);
                     let stream = stream.map_err(std::io::Error::other)?;
                     service.abort();
+                    if mode == "close-before-bootstrap" {
+                        return Ok(());
+                    }
+                    if mode == "hold-before-bootstrap" {
+                        std::future::pending::<()>().await;
+                    }
                     assert!(
                         fixture.store.path().exists(),
                         "disposable store remains alive"
@@ -221,8 +238,13 @@ async fn credentials(
                     .await
                     .map_err(std::io::Error::other)
                 };
-                if let Err(error) = flow.await {
-                    eprintln!("reconnect fixture: host connection ended: {error}");
+                let dropped =
+                    async { while drops.recv().await.expect("fixture drop channel") != id {} };
+                tokio::select! {
+                    result = flow => if let Err(error) = result {
+                        eprintln!("reconnect fixture: host connection ended: {error}");
+                    },
+                    () = dropped => eprintln!("reconnect fixture: host transport cut"),
                 }
             });
             configured.await.expect("reconnect offer setup");

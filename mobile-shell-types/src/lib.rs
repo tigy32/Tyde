@@ -70,6 +70,11 @@ pub enum PairedHostConnectionStatus {
     Disconnected {
         reason: String,
     },
+    /// The last attempt failed and the connection owner is already retrying.
+    Retrying {
+        message: String,
+    },
+    /// The connection owner has stopped; only the user can start it again.
     Failed {
         code: MobileAccessErrorCode,
         message: String,
