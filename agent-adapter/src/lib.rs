@@ -108,6 +108,10 @@ exhaustive_capabilities! {
     // presentation text. This does not certify arbitrary block interleaving,
     // structuredContent, or _meta.
     McpOriginalContentFidelity,
+    // Status updates the model writes between tool calls reach the client as
+    // message text. IBM Bob 2.2.0 forwards them as ordinary thought chunks with
+    // nothing to tell them from reasoning.
+    StatusUpdateText,
     // An MCP result with `isError: true` completes as a failure carrying the
     // server's result. Antigravity and Hermes reach MCP servers through Tyde's
     // bridge, which reports every call as a success so the provider keeps the

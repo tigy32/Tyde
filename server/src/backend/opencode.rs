@@ -24,6 +24,7 @@ pub(crate) fn capabilities() -> BackendCapabilities {
     [
         BackendCapability::ListSessions,
         BackendCapability::ResumeSession,
+        BackendCapability::StatusUpdateText,
         BackendCapability::SetWorkspaceRoots,
         BackendCapability::RestartInWorkspace,
         BackendCapability::SetMultipleWorkspaceRoots,

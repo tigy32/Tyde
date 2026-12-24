@@ -2200,6 +2200,7 @@ impl Backend for AntigravityBackend {
         [
             Cap::ListSessions,
             Cap::ResumeSession,
+            Cap::StatusUpdateText,
             Cap::SetWorkspaceRoots,
             Cap::RestartInWorkspace,
             Cap::SetMultipleWorkspaceRoots,

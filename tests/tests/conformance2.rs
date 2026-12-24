@@ -234,7 +234,11 @@ macro_rules! conformance2_scenario {
             provider!(
                 claude,
                 server::backend::claude::ClaudeBackend,
-                Profile::claude()
+                if stringify!($scenario) == "real_progress_updates_are_visible" {
+                    // Haiku never sends status updates on the reasoning channel; Sonnet 5.6 does.
+                    let model = std::env::var("TYDE_CLAUDE_TEST_MODEL").unwrap_or_else(|_| "claude-sonnet-5-6".to_owned());
+                    Profile::new(&[&model], &[("model", &model), ("effort", "low")])
+                } else { Profile::claude() }
             );
             provider!(
                 codex,
@@ -272,6 +276,7 @@ macro_rules! conformance2_scenario {
                     stringify!($scenario),
                     "real_conversation"
                         | "real_full_startup_mcp_catalog"
+                        | "real_progress_updates_are_visible"
                         | "real_immediate_user_question_answer"
                         | "real_user_question"
                         | "real_tyde_agent_spawn"
@@ -2041,6 +2046,147 @@ async fn real_narrative_streams_live<B: Backend>(host: &mut Harness<B>) {
     let follow_up = interrupted_held_request(host, &protected, "protected-forked").await;
     assert_universal_contract(&[follow_up]);
     assert_clean_close(host, &protected).await;
+}
+
+/// Status updates written between tool calls are part of the conversation, so
+/// they belong in message text, live and after a resume. Providers may carry
+/// them on their reasoning channel, which clients fold away or hide.
+async fn real_progress_updates_are_visible<B: Backend>(host: &mut Harness<B>) {
+    let evidence = [
+        (
+            "report.txt",
+            "Incident KESTREL-41: orders are sometimes charged twice.\n\
+             Suspects: the web client retry, the queue worker, the payment gateway.\n\
+             Evidence in reading order: client.log, worker.py, gateway.log, config.ini\n",
+        ),
+        (
+            "client.log",
+            "10:00:01 order=17 submit key=OSPREY-88\n\
+             10:00:09 order=17 submit key=OSPREY-88 (retry after 8s)\n\
+             10:00:31 order=18 submit key=OSPREY-89\n",
+        ),
+        (
+            "worker.py",
+            "LEASE = \"HERON-52\"\n\
+             def handle(job, gateway, store):\n    \
+                 if store.seen(job.key):\n        \
+                     return\n    \
+                 gateway.charge(job.order, job.amount)\n    \
+                 store.mark(job.key)\n",
+        ),
+        (
+            "gateway.log",
+            "10:00:10 charge order=17 worker=w1 ref=PLOVER-63 took=9100ms\n\
+             10:00:16 charge order=17 worker=w2 ref=PLOVER-64 took=300ms\n\
+             10:00:32 charge order=18 worker=w1 ref=PLOVER-65 took=280ms\n",
+        ),
+        (
+            "config.ini",
+            "[queue]\nvisibility_timeout_seconds = 6\nprofile = CURLEW-29\n",
+        ),
+    ];
+    for (name, content) in evidence {
+        std::fs::write(host.workspace().join(name), content).expect("write incident evidence");
+    }
+    let prompt = "Read-only investigation, no edits. Start at report.txt in the current directory \
+        and find out why orders are charged twice. Read report.txt and then each evidence file it \
+        lists with its own separate shell cat command, one tool call per response, in order, never \
+        combining files. Before every tool call after the first, write a 2-3 sentence status \
+        update for me: what you just found (quote the identifier written in capitals with a \
+        number, such as KESTREL-41), what it rules in or out, and what you check next. When done, \
+        explain the cause in two sentences.";
+    let agent = spawn_agent(host, prompt).await;
+    let turn = collect_turn(host, &agent, prompt).await;
+
+    let mut visible = String::new();
+    let mut reads = Vec::new();
+    for event in turn.events() {
+        match event {
+            ChatEvent::StreamDelta(delta) => visible.push_str(&delta.text),
+            ChatEvent::ToolRequest(request) => {
+                let request =
+                    serde_json::to_string(&request.tool_type).expect("serialize tool request");
+                if let Some((name, _)) = evidence
+                    .iter()
+                    .find(|(name, _)| request.contains(name) && !reads.contains(name))
+                {
+                    // Models skip some later updates outright (Grok's own transcript
+                    // is empty there), so only the first is required.
+                    assert!(
+                        reads.len() != 1 || !visible.trim().is_empty(),
+                        "{}: {name} was read with no status text shown since the previous read",
+                        turn.label()
+                    );
+                    reads.push(*name);
+                    visible.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        reads,
+        evidence.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "{}: every evidence file must be read in its own step",
+        turn.label()
+    );
+
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut thought = String::new();
+    for event in turn.events() {
+        match event {
+            ChatEvent::StreamStart(_) => thought.clear(),
+            ChatEvent::StreamReasoningDelta(delta) => thought.push_str(&delta.text),
+            ChatEvent::StreamEnd(end) => {
+                let kept = end
+                    .message
+                    .reasoning
+                    .as_ref()
+                    .map(|reasoning| words(&reasoning.text))
+                    .unwrap_or_default();
+                assert!(
+                    kept.contains(&words(&thought)),
+                    "{}: a finished message dropped reasoning it had streamed",
+                    turn.label()
+                );
+                let content = words(&end.message.content);
+                assert!(
+                    content.is_empty() || !kept.contains(&content),
+                    "{}: message text was also filed as reasoning",
+                    turn.label()
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let session = stored_session(host).await;
+    assert_clean_close(host, &agent).await;
+    let resumed = resume_agent(host, &session.id).await;
+    let replayed = resumed
+        .replayed_history
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::MessageAdded(message)
+                if matches!(message.sender, MessageSender::Assistant { .. }) =>
+            {
+                Some(message.content.as_str())
+            }
+            ChatEvent::StreamEnd(end) => Some(end.message.content.as_str()),
+            _ => None,
+        })
+        .map(words)
+        .collect::<Vec<_>>()
+        .join(" ");
+    for message in turn.assistant_messages() {
+        assert!(
+            replayed.contains(&words(&message.content)),
+            "{}: resumed history lost message text shown live",
+            turn.label()
+        );
+    }
+    assert_universal_contract(&[turn]);
+    assert_clean_close(host, &resumed).await;
 }
 
 async fn real_watched_command_shows_every_interaction<B: Backend>(host: &mut Harness<B>) {
@@ -3844,6 +3990,13 @@ conformance2_scenario!(
         BackendCapability::ForkSession,
         BackendCapability::YieldedCodeCells,
         BackendCapability::Interrupt
+    ]
+);
+conformance2_scenario!(
+    real_progress_updates_are_visible,
+    [
+        BackendCapability::StatusUpdateText,
+        BackendCapability::ResumeSession
     ]
 );
 conformance2_scenario!(

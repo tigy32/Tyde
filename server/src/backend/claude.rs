@@ -1495,6 +1495,11 @@ struct PendingClaudeToolUse {
 struct ClaudeStdoutSummary {
     turn_id: Option<u64>,
     streamed_text: String,
+    /// The next streamed text starts a new paragraph after a status update.
+    text_break_due: bool,
+    /// Text of the thinking block still streaming. Only the block's assistant
+    /// frame says whether it is reasoning or a status update for the user.
+    held_thinking: String,
     streamed_reasoning: String,
     assistant_text: Option<String>,
     result_text: Option<String>,
@@ -2036,10 +2041,12 @@ impl ClaudeStdoutSummary {
         {
             return Some(reasoning.clone());
         }
-        if contains_non_whitespace(&self.streamed_reasoning) {
-            return Some(self.streamed_reasoning.clone());
-        }
-        None
+        let blocks = [&self.streamed_reasoning, &self.held_thinking]
+            .into_iter()
+            .map(|text| text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>();
+        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
     }
 
     fn register_tool_call(&mut self, tool_call: ClaudeToolCall) -> bool {
@@ -11599,7 +11606,12 @@ fn consume_assistant_message(
         .map(|model| model.to_string());
     let next_message_id = extract_claude_message_id(message);
     let next_text = extract_text_from_message(message);
-    let next_reasoning = extract_reasoning_from_message(message);
+    let next_reasoning = extract_reasoning_from_message(message, |index| {
+        !claude_live_block_is_status_update(value, index)
+    });
+    let next_status = extract_reasoning_from_message(message, |index| {
+        claude_live_block_is_status_update(value, index)
+    });
     let next_usage = parse_token_usage(message.get("usage"));
     let next_tool_calls = extract_tool_calls_from_message(message);
     let has_payload = next_text
@@ -11608,6 +11620,7 @@ fn consume_assistant_message(
         || next_reasoning
             .as_deref()
             .is_some_and(|text| !text.trim().is_empty())
+        || next_status.is_some()
         || !next_tool_calls.is_empty();
 
     let starts_new_phase = next_message_id
@@ -11655,13 +11668,32 @@ fn consume_assistant_message(
     }
 
     if let Some(text) = next_text {
+        if summary.text_break_due {
+            // No delta carried this block, so the frame is its only delivery.
+            stream_text(summary, inner, current_message_id, &text);
+            summary.text_break_due = true;
+        }
         summary.assistant_text = Some(text);
         segment.has_content = true;
     }
 
-    if let Some(reasoning) = next_reasoning {
-        summary.result_reasoning = Some(reasoning);
+    if next_reasoning.is_some() || next_status.is_some() {
+        summary.held_thinking.clear();
         segment.has_content = true;
+        maybe_emit_next_stream_start(
+            summary,
+            segment,
+            inner,
+            base_message_id,
+            current_message_id,
+            summary.model.clone(),
+        );
+    }
+    if let Some(reasoning) = next_reasoning {
+        stream_reasoning_block(summary, inner, current_message_id, &reasoning);
+    }
+    if let Some(status) = next_status {
+        stream_status_update(summary, inner, current_message_id, &status);
     }
 
     if let Some(usage) = next_usage {
@@ -11879,6 +11911,7 @@ fn phase_has_pending_output(summary: &ClaudeStdoutSummary, segment: &SegmentStat
         || !segment.pending_tool_uses.is_empty()
         || !summary.tool_calls.is_empty()
         || !summary.streamed_text.trim().is_empty()
+        || !summary.held_thinking.trim().is_empty()
         || !summary.streamed_reasoning.trim().is_empty()
         || summary
             .assistant_text
@@ -11954,6 +11987,8 @@ fn take_phase_emission(summary: &mut ClaudeStdoutSummary) -> Option<ClaudePhaseE
 
 fn reset_phase_state(summary: &mut ClaudeStdoutSummary, segment: &mut SegmentState) {
     summary.streamed_text.clear();
+    summary.text_break_due = false;
+    summary.held_thinking.clear();
     summary.streamed_reasoning.clear();
     summary.assistant_text = None;
     summary.result_text = None;
@@ -12077,6 +12112,7 @@ fn close_current_phase_with_turn_usage(
             has_content = segment.has_content,
             pending_tool_uses = segment.pending_tool_uses.len(),
             has_streamed_text = !summary.streamed_text.is_empty(),
+            has_held_thinking = !summary.held_thinking.is_empty(),
             has_streamed_reasoning = !summary.streamed_reasoning.is_empty(),
             has_assistant_text = summary.assistant_text.is_some(),
             has_result_text = summary.result_text.is_some(),
@@ -12368,9 +12404,8 @@ fn consume_stream_event(
                         current_message_id,
                         summary.model.clone(),
                     );
-                    summary.streamed_text.push_str(text);
+                    stream_text(summary, inner, current_message_id, text);
                     segment.has_content = true;
-                    inner.emit_stream_delta(current_message_id, text);
                 }
             } else if is_reasoning_marker(block_type) {
                 if let Some(text) = extract_reasoning_text(block) {
@@ -12382,9 +12417,8 @@ fn consume_stream_event(
                         current_message_id,
                         summary.model.clone(),
                     );
-                    append_reasoning_text(summary, &text, false);
+                    summary.held_thinking.push_str(&text);
                     segment.has_content = true;
-                    inner.emit_stream_reasoning_delta(current_message_id, &text);
                 }
             } else if block_type == "tool_use"
                 && let Some(tool_call) = extract_tool_call_from_block(block)
@@ -12441,9 +12475,8 @@ fn consume_stream_event(
                             current_message_id,
                             summary.model.clone(),
                         );
-                        summary.streamed_text.push_str(text);
+                        stream_text(summary, inner, current_message_id, text);
                         segment.has_content = true;
-                        inner.emit_stream_delta(current_message_id, text);
                     }
                 }
                 _ if is_reasoning_marker(delta_type) => {
@@ -12456,9 +12489,8 @@ fn consume_stream_event(
                             current_message_id,
                             summary.model.clone(),
                         );
-                        append_reasoning_text(summary, &text, false);
+                        summary.held_thinking.push_str(&text);
                         segment.has_content = true;
-                        inner.emit_stream_reasoning_delta(current_message_id, &text);
                     }
                 }
                 "input_json_delta" => {
@@ -12498,27 +12530,79 @@ fn consume_stream_event(
                     current_message_id,
                     summary.model.clone(),
                 );
-                append_reasoning_text(summary, &text, false);
+                summary.held_thinking.push_str(&text);
                 segment.has_content = true;
-                inner.emit_stream_reasoning_delta(current_message_id, &text);
             }
         }
         _ => {}
     }
 }
 
-fn append_reasoning_text(
+fn stream_text(
     summary: &mut ClaudeStdoutSummary,
+    inner: &ClaudeInner,
+    current_message_id: &str,
     text: &str,
-    separate_with_newline: bool,
 ) {
-    if !contains_non_whitespace(text) {
-        return;
+    if std::mem::take(&mut summary.text_break_due) {
+        summary.streamed_text.push_str("\n\n");
+        inner.emit_stream_delta(current_message_id, "\n\n");
     }
-    if separate_with_newline && !summary.streamed_reasoning.is_empty() {
-        summary.streamed_reasoning.push('\n');
+    summary.streamed_text.push_str(text);
+    inner.emit_stream_delta(current_message_id, text);
+}
+
+fn stream_status_update(
+    summary: &mut ClaudeStdoutSummary,
+    inner: &ClaudeInner,
+    current_message_id: &str,
+    status: &str,
+) {
+    // Sub-agent text arrives only as whole frames, never as deltas, so text
+    // written before this update has not been streamed yet.
+    if summary.streamed_text.is_empty()
+        && let Some(text) = summary.assistant_text.clone()
+    {
+        stream_text(summary, inner, current_message_id, &text);
     }
-    summary.streamed_reasoning.push_str(text);
+    summary.text_break_due = !summary.streamed_text.is_empty();
+    stream_text(summary, inner, current_message_id, status.trim());
+    summary.text_break_due = true;
+}
+
+fn stream_reasoning_block(
+    summary: &mut ClaudeStdoutSummary,
+    inner: &ClaudeInner,
+    current_message_id: &str,
+    reasoning: &str,
+) {
+    let separator = if summary.streamed_reasoning.is_empty() {
+        ""
+    } else {
+        "\n\n"
+    };
+    let block = format!("{separator}{}", reasoning.trim());
+    summary.streamed_reasoning.push_str(&block);
+    inner.emit_stream_reasoning_delta(current_message_id, &block);
+}
+
+/// Claude returns text written between tool calls as a thinking block. Live
+/// assistant frames list those blocks in `narration_block_indexes`.
+fn claude_live_block_is_status_update(frame: &Value, index: usize) -> bool {
+    frame
+        .get("narration_block_indexes")
+        .and_then(Value::as_array)
+        .is_some_and(|indexes| {
+            indexes
+                .iter()
+                .any(|listed| listed.as_u64() == Some(index as u64))
+        })
+}
+
+/// Saved transcripts hold one block per row and mark a status update's row
+/// with `staysIfReplyIsCut` instead of listing indexes.
+fn claude_saved_row_is_status_update(row: &Value) -> bool {
+    row.get("staysIfReplyIsCut").and_then(Value::as_bool) == Some(true)
 }
 
 fn extract_text_from_message(message: &Value) -> Option<String> {
@@ -12560,15 +12644,18 @@ fn extract_text_from_message(message: &Value) -> Option<String> {
     }
 }
 
-fn extract_reasoning_from_message(message: &Value) -> Option<String> {
+fn extract_reasoning_from_message(
+    message: &Value,
+    include: impl Fn(usize) -> bool,
+) -> Option<String> {
     let blocks = message.get("content")?.as_array()?;
     let mut out = String::new();
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
         let block_type = block
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if !is_reasoning_marker(block_type) {
+        if !is_reasoning_marker(block_type) || !include(index) {
             continue;
         }
         if let Some(text) = extract_reasoning_text(block) {
@@ -12612,7 +12699,7 @@ fn extract_reasoning_from_result(value: &Value) -> Option<String> {
     }
 
     if let Some(message) = value.get("message")
-        && let Some(reasoning) = extract_reasoning_from_message(message)
+        && let Some(reasoning) = extract_reasoning_from_message(message, |_| true)
         && contains_non_whitespace(&reasoning)
     {
         return Some(reasoning);
@@ -15020,9 +15107,18 @@ fn parse_claude_session_replay(contents: &str) -> ClaudeSessionReplay {
 
         let message_value = Value::Object(message.clone());
         let content_value = message.get("content").cloned().unwrap_or(Value::Null);
-        let text = extract_text_from_message(&message_value).unwrap_or_default();
+        let is_status_update = claude_saved_row_is_status_update(&value);
+        let status = extract_reasoning_from_message(&message_value, |_| is_status_update);
+        let text = [
+            status.as_deref().map(str::trim),
+            extract_text_from_message(&message_value).as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
         let images = extract_images_from_content(&content_value);
-        let reasoning_text = extract_reasoning_from_message(&message_value);
+        let reasoning_text = extract_reasoning_from_message(&message_value, |_| !is_status_update);
         let reasoning = reasoning_text
             .clone()
             .map(|text| json!({ "text": text }))
@@ -16951,6 +17047,7 @@ impl Backend for ClaudeBackend {
     fn capabilities() -> tyde_agent_adapter::BackendCapabilities {
         [
             tyde_agent_adapter::BackendCapability::ResumeSession,
+            tyde_agent_adapter::BackendCapability::StatusUpdateText,
             tyde_agent_adapter::BackendCapability::SetWorkspaceRoots,
             tyde_agent_adapter::BackendCapability::RestartInWorkspace,
             tyde_agent_adapter::BackendCapability::SetMultipleWorkspaceRoots,

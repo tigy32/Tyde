@@ -2640,3 +2640,23 @@ therefore led to a state wait that could never complete. Genuine notifications
 now flow in order to the existing raw-response/tool/rollout ownership handlers,
 without guessed membership or withheld completions. Server lifecycle remains
 exclusively driven by `TypingStatusChanged`; accounting isolation is unchanged.
+
+## Status updates between tool calls
+
+`real_progress_updates_are_visible` has the agent read five incident files in
+order and write a status update before each read. The first update must stream
+before its tool card, a finished message must keep the reasoning it streamed
+without repeating message text there, and a resume must replay the same text.
+Later updates are not required because Grok sometimes writes none.
+
+Claude Opus and Sonnet 5.5 and later return text written between tool calls as
+thinking blocks. Claude Code 2.1.354 lists them in `narration_block_indexes` on
+the live assistant frame and sets `staysIfReplyIsCut` on the saved row; the two
+matched on every block in six captured sessions. Stream deltas carry no marker,
+so the adapter holds each thinking block until its assistant frame arrives and
+reasoning appears one block at a time. The case runs on Sonnet 5.6 because Haiku
+does not produce these blocks.
+
+Only backends declaring `StatusUpdateText` are eligible. IBM Bob 2.2.0 sends the
+same updates as unlabelled `agent_thought_chunk`s, so it does not declare it.
+Kiro's run needs a signed-in CLI and fails without one.

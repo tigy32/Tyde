@@ -24388,6 +24388,7 @@ impl Backend for CodexBackend {
         [
             tyde_agent_adapter::BackendCapability::NativeSkillContentCollisions,
             tyde_agent_adapter::BackendCapability::ResumeSession,
+            tyde_agent_adapter::BackendCapability::StatusUpdateText,
             tyde_agent_adapter::BackendCapability::SetWorkspaceRoots,
             tyde_agent_adapter::BackendCapability::RestartInWorkspace,
             tyde_agent_adapter::BackendCapability::SetMultipleWorkspaceRoots,

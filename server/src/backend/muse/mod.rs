@@ -259,6 +259,7 @@ impl Backend for MuseBackend {
         [
             BackendCapability::ListSessions,
             BackendCapability::ResumeSession,
+            BackendCapability::StatusUpdateText,
             BackendCapability::ForkSession,
             BackendCapability::ImageInput,
             BackendCapability::Interrupt,
