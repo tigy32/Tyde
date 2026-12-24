@@ -357,7 +357,7 @@ fn tokens_per_second(sample: &ResponseSample) -> Option<f64> {
     let usage = sample.usage.as_ref()?;
     let generation_ms = sample.generation_ms.filter(|ms| *ms > 0)?;
     (sample.streamed && sample.outcome == Outcome::Completed)
-        .then(|| usage.output_tokens as f64 * 1_000.0 / generation_ms as f64)
+        .then_some(usage.output_tokens as f64 * 1_000.0 / generation_ms as f64)
 }
 
 fn day_of(ms: u64) -> String {
