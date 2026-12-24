@@ -91,19 +91,6 @@ pub fn AgentsView() -> impl IntoView {
     let show_workbenches = RwSignal::new(restore_bool_pref(STORAGE_SHOW_WORKBENCHES, false));
     let search = RwSignal::new(String::new());
     let collapsed_parents: RwSignal<HashSet<AgentId>> = RwSignal::new(HashSet::new());
-    let selected_project = RwSignal::new(None::<(ActiveProjectRef, bool)>);
-    let open_project = Callback::new(move |selection| selected_project.set(Some(selection)));
-    let close_project = Callback::new(move |()| selected_project.set(None));
-    let active_host = state.active_local_host_id;
-    Effect::new(move |_| {
-        active_host.track();
-        selected_project.set(None);
-    });
-    let selected_board = Memo::new(move |_| {
-        selected_project
-            .get()
-            .filter(|(target, _)| Some(&target.local_host_id) == active_host.get().as_ref())
-    });
     let selected_swarm = RwSignal::new(None::<(LocalHostId, SwarmId)>);
     let open_swarm = Callback::new(move |target: (LocalHostId, SwarmId)| {
         selected_swarm.set(Some(target));
@@ -129,12 +116,7 @@ pub fn AgentsView() -> impl IntoView {
     let rail_state = state.clone();
     let rail_owned = Signal::derive(move || crate::native::activity_rail_owned(&rail_state));
     view! {
-        {move || selected_board.get().map(|(target, filter_open)| view! {
-            <super::project_board::ProjectBoard target=target sidebar_back=close_project filter_open />
-        })}
-        <div class="view agents-view" data-mobile-test="agents-view"
-            hidden=move || selected_board.get().is_some()
-            inert=move || selected_board.get().is_some().then_some("")>
+        <div class="view agents-view" data-mobile-test="agents-view">
             <div class="shell-header tws-header">
             <header class="view-header">
                 <h1 class="view-title">{move || if segment.get() == AgentsSegment::Swarms { "Swarms" } else { "Agents" }}</h1>
@@ -201,7 +183,7 @@ pub fn AgentsView() -> impl IntoView {
                     }
                     view! {
                         <AgentRestorationNotice />
-                        {render_agents_body(&state, hide_sub_agents, show_workbenches, collapsed_parents, open_swarm, open_project, search)}
+                        {render_agents_body(&state, hide_sub_agents, show_workbenches, collapsed_parents, open_swarm, search)}
                         <Show when=move || !has_swarms.get()>
                             <LegacyTeams />
                         </Show>
@@ -567,7 +549,6 @@ fn render_agents_body(
     show_workbenches: RwSignal<bool>,
     collapsed_parents: RwSignal<HashSet<AgentId>>,
     open_swarm: Callback<(LocalHostId, SwarmId)>,
-    open_project: Callback<(ActiveProjectRef, bool)>,
     search: RwSignal<String>,
 ) -> AnyView {
     let state = state.clone();
@@ -679,13 +660,14 @@ fn render_agents_body(
                                             .sum::<usize>();
                                     let label = section.label;
                                     let aria_label = format!("{label} agents");
-                                    let filter_label = format!("Filter {label} lanes");
-                                    let filter_target = section.target.clone();
                                     let heading = match section.target {
-                                        Some(target) => view! {
-                                            <button type="button" class="agent-project-name agent-project-link"
-                                                on:click=move |_| open_project.run((target.clone(), false))>{label}</button>
-                                        }.into_any(),
+                                        Some(target) => {
+                                            let state = state.clone();
+                                            view! {
+                                                <button type="button" class="agent-project-name agent-project-link"
+                                                    on:click=move |_| state.open_project_board(target.clone())>{label}</button>
+                                            }.into_any()
+                                        }
                                         None => view! { <span class="agent-project-name">{label}</span> }.into_any(),
                                     };
                                     let swarm_rows = section.swarms.into_iter().map(|swarm| {
@@ -724,12 +706,6 @@ fn render_agents_body(
                                             <h2 class="agent-project-heading" data-mobile-test="agent-project-heading">
                                                 {heading}
                                                 <span class="agent-project-count">{agent_count.to_string()}</span>
-                                                {filter_target.map(|target| view! {
-                                                    <button type="button" class="agents-filter-toggle"
-                                                        aria-label=filter_label on:click=move |_| open_project.run((target.clone(), true))>
-                                                        <FilterIcon />
-                                                    </button>
-                                                })}
                                             </h2>
                                             {swarm_rows}
                                             {rows}

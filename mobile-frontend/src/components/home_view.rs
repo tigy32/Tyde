@@ -164,10 +164,9 @@ pub fn HomeView() -> impl IntoView {
                                 {projects.into_iter().map(|info| {
                                     let state = state.clone();
                                     view! { <button class="home-project-row" on:click=move |_| {
-                                        state.active_tab.set(MobileTab::Home);
-                                        state.board_project.set(Some(ActiveProjectRef {
+                                        state.open_project_board(ActiveProjectRef {
                                             local_host_id: info.local_host_id.clone(), project_id: info.project.id.clone()
-                                        }));
+                                        });
                                     }>{info.project.name}</button> }
                                 }).collect_view()}
                             </div>

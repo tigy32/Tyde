@@ -1449,6 +1449,18 @@ impl AppState {
         }
     }
 
+    pub(crate) fn open_project_board(&self, target: ActiveProjectRef) {
+        batch(|| {
+            // A chat left open on Home would otherwise cover the board.
+            if self.chat_origin_tab.get_untracked() == MobileTab::Home {
+                self.native_chat_destination.set(None);
+                self.viewing_chat.set(false);
+            }
+            self.board_project.set(Some(target));
+            self.active_tab.set(MobileTab::Home);
+        });
+    }
+
     pub(crate) fn active_board_project(&self) -> Option<ActiveProjectRef> {
         let host = self.active_local_host_id.get();
         self.board_project

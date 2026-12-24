@@ -3546,14 +3546,17 @@ mod wasm_tests {
                 "The plain project name has a touch-sized target")?;
             project_heading.dyn_into::<HtmlElement>().unwrap().click();
             next_tick().await;
-            let board = ".native-agents-pane [data-mobile-test='project-board']";
-            let done_lane = ".native-agents-pane section[aria-label='Done']";
-            check(find(done_lane)?.get_bounding_client_rect().height() > 0.0
+            let board = "[data-mobile-test='project-board']";
+            let done_lane = "section[aria-label='Done']";
+            check(state.active_tab.get_untracked() == MobileTab::Home
+                && container.query_selector_all(board).unwrap().length() == 1
+                && find(done_lane)?.get_bounding_client_rect().height() > 0.0
                 && find(board)?.text_content().unwrap().contains("Sidebar task")
+                && (find(board)?.get_bounding_client_rect().width() - workspace.get_bounding_client_rect().width()).abs() < 1.0
                 && agents.get_bounding_client_rect().height() == 0.0
                 && find("[data-mobile-test='chat-input']")?.is_same_node(Some(&composer))
                 && composer.value() == "Retained draft",
-                "Tapping the project opens its lanes in the sidebar without replacing the draft")?;
+                "Tapping a project in Agents flips to its full Home board and keeps the draft")?;
             find("[data-mobile-test='board-filter-toggle']")?.dyn_into::<HtmlElement>().unwrap().click();
             next_tick().await;
             let popover = find("[data-mobile-test='board-filter-popover']")?;
@@ -3561,27 +3564,48 @@ mod wasm_tests {
             let done = options.item(1).unwrap().dyn_into::<web_sys::HtmlInputElement>().unwrap();
             check(options.length() == 2 && done.checked()
                 && options.item(0).unwrap().dyn_into::<web_sys::HtmlInputElement>().unwrap().checked()
-                && popover.get_bounding_client_rect().right() <= pane.get_bounding_client_rect().right(),
-                "The lane checklist opens inside the sidebar with every lane checked")?;
+                && popover.get_bounding_client_rect().right() <= workspace.get_bounding_client_rect().right(),
+                "The lane checklist opens on screen with every lane checked")?;
             done.click();
             next_tick().await;
             check(container.query_selector(done_lane).unwrap().is_none()
                 && find(board)?.text_content().unwrap().contains("Sidebar task")
                 && find("[data-mobile-test='board-total-count']")?.text_content().as_deref() == Some("1"),
                 "Hiding a lane leaves other cards and the total count intact")?;
-            find("[aria-label='Back to agents']")?.dyn_into::<HtmlElement>().unwrap().click();
+            navigate(NativeIntent::Agents)?;
             next_tick().await;
-            find("[aria-label='Filter Sidebar project lanes']")?.dyn_into::<HtmlElement>().unwrap().click();
+            check(agents.get_bounding_client_rect().height() > 0.0,
+                "Returning to Agents shows the agent list rather than a board")?;
+            state.board_project.set(None);
+            state.chat_origin_tab.set(MobileTab::Home);
             next_tick().await;
-            check(container.query_selector(done_lane).unwrap().is_none(),
-                "Reopening from the filter shortcut keeps the project's lane selection")?;
-            let popover = find("[data-mobile-test='board-filter-popover']")?;
-            popover.query_selector("label:last-child input").unwrap().unwrap()
+            find("[data-mobile-test='agent-project-heading'] button")?.dyn_into::<HtmlElement>().unwrap().click();
+            next_tick().await;
+            check(!crate::native::chat_visible(&state)
+                && find(board)?.get_bounding_client_rect().height() > 0.0
+                && container.query_selector(done_lane).unwrap().is_none(),
+                "Reopening shows the board over a chat started from Home and keeps its lane selection")?;
+            navigate(NativeIntent::CompactWidth)?;
+            navigate(NativeIntent::Agents)?;
+            next_tick().await;
+            check(agents.get_bounding_client_rect().height() > 0.0
+                && find("[data-mobile-test='chat-input']")?.is_same_node(Some(&composer))
+                && composer.value() == "Retained draft",
+                "Returning to Agents on a phone shows the list, not the chat left on Home, and keeps its draft")?;
+            navigate(NativeIntent::RegularLandscape)?;
+            navigate(NativeIntent::Home)?;
+            next_tick().await;
+            find("[data-mobile-test='board-filter-toggle']")?.dyn_into::<HtmlElement>().unwrap().click();
+            next_tick().await;
+            find("[data-mobile-test='board-filter-popover'] label:last-child input")?
                 .dyn_into::<web_sys::HtmlInputElement>().unwrap().click();
             next_tick().await;
             check(find(done_lane)?.get_bounding_client_rect().height() > 0.0,
                 "Checking a hidden lane immediately restores it")?;
-            find("[aria-label='Back to agents']")?.dyn_into::<HtmlElement>().unwrap().click();
+            state.board_project.set(None);
+            state.chat_origin_tab.set(MobileTab::Agents);
+            state.viewing_chat.set(true);
+            navigate(NativeIntent::Agents)?;
             state.agents.set(vec![]);
             state.projects.set(vec![]);
             state.native_chat_header_owner.set(None);

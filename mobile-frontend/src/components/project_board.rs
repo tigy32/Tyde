@@ -23,11 +23,7 @@ fn send(
 }
 
 #[component]
-pub fn ProjectBoard(
-    target: ActiveProjectRef,
-    #[prop(optional)] sidebar_back: Option<Callback<()>>,
-    #[prop(optional)] filter_open: bool,
-) -> impl IntoView {
+pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
     let state = use_context::<AppState>().unwrap();
     let error = RwSignal::new(None::<String>);
     let moving = RwSignal::new(None::<(BoardCardId, u64)>);
@@ -85,16 +81,9 @@ pub fn ProjectBoard(
                 .unwrap_or_else(|| "Project unavailable".into())
         })
     };
-    let sidebar = sidebar_back.is_some();
-    if let Some(back) = sidebar_back {
-        crate::native::track_agents_detail_back(Signal::derive(|| "Back to agents".into()), back);
-    }
-    let rail_state = state.clone();
-    let agents_rail = move || crate::native::agents_detail_rail_owned(&rail_state);
     let back_state = state.clone();
-    let go_back =
-        sidebar_back.unwrap_or_else(|| Callback::new(move |()| back_state.board_project.set(None)));
-    let filter_menu = RwSignal::new(filter_open);
+    let go_back = Callback::new(move |_| back_state.board_project.set(None));
+    let filter_menu = RwSignal::new(false);
     let preferences = state.hidden_board_lanes;
     let filter_target = target.clone();
     let hidden = Memo::new(move |_| {
@@ -164,23 +153,14 @@ pub fn ProjectBoard(
     let content_state = state.clone();
     let content_target = target.clone();
     view! {
-        <div class="view mobile-project-page" class:sidebar-project-board=sidebar data-mobile-test="project-board">
+        <div class="view mobile-project-page" data-mobile-test="project-board">
             <div class="shell-header tws-header">
-                <header class="board-toolbar" class:view-header=move || !sidebar && !shell_toolbar.get()>
-                    <Show when=move || sidebar && !agents_rail()>
-                        <button type="button" class="agents-filter-toggle" aria-label="Back to agents"
-                            on:click=move |_| go_back.run(())>
-                            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none"
-                                stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="m15 5-7 7 7 7" />
-                            </svg>
-                        </button>
-                    </Show>
-                    <Show when=move || !sidebar && !shell_toolbar.get()>
+                <header class="board-toolbar" class:view-header=move || !shell_toolbar.get()>
+                    <Show when=move || !shell_toolbar.get()>
                         <Button label="Back" variant=ButtonVariant::Ghost size=ButtonSize::Compact
-                            on_click=Callback::new(move |_| go_back.run(())) />
+                            on_click=go_back />
                     </Show>
-                    <h1 class="board-title" class:view-title=move || !sidebar && !shell_toolbar.get()>{title}</h1>
+                    <h1 class="board-title" class:view-title=move || !shell_toolbar.get()>{title}</h1>
                     <Show when=move || board.get().is_some_and(|snapshot| !snapshot.lanes.is_empty())>
                         <span class="board-count" data-mobile-test="board-total-count">
                             {move || board.get().map(|snapshot| snapshot.cards.len())}
@@ -200,11 +180,11 @@ pub fn ProjectBoard(
                             }).collect_view())}
                         </FilterPopover>
                     </Show>
-                    <Show when=move || !sidebar && !shell_toolbar.get()>
+                    <Show when=move || !shell_toolbar.get()>
                         <Button label="New agent" variant=ButtonVariant::Primary size=ButtonSize::Compact on_click=new_chat />
                     </Show>
                 </header>
-                {(!sidebar).then(|| view! { <super::ConnectionBanner inline=true /> })}
+                <super::ConnectionBanner inline=true />
                 {move || error_text().map(|message| view! {
                     <div class="board-error" role="alert"><span>{message}</span>
                         <Show when=can_dismiss><Button label="Dismiss" variant=ButtonVariant::Ghost on_click=dismiss /></Show>
