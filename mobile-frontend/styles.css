@@ -2308,6 +2308,12 @@ pre code .syn-comment { color: var(--text-secondary); }
     color: var(--accent-error);
 }
 
+.ask-question-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+}
+
 .ask-question-body {
     display: flex;
     flex-direction: column;
@@ -2366,10 +2372,48 @@ pre code .syn-comment { color: var(--text-secondary); }
     font-size: 12px;
 }
 
-.ask-question-custom {
+/* The hidden copy sizes the row, so the field grows without a layout-collapsing
+   measurement that would jump the surrounding scroller on every keystroke. */
+.ask-question-field {
+    /* The shell keeps a focused field between the header and composer, and can
+       only show the line being typed if the field fits there. */
+    --answer-max-height: calc(100cqh - var(--tws-clear-top) - var(--tws-clear-bottom));
+    display: grid;
+}
+
+.activity-drawer .ask-question-field {
+    --answer-max-height: none;
+}
+
+.ask-question-field::after,
+.ask-question-field .ask-question-custom {
+    grid-area: 1 / 1;
+    box-sizing: border-box;
     width: 100%;
-    padding: var(--space-2);
+    min-width: 0;
+    min-height: 44px;
+    max-height: var(--answer-max-height);
+    margin: 0;
+    padding: 10px var(--space-2);
     border: 1px solid var(--border-control);
+    font: inherit;
+    font-size: var(--text-input);
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+}
+
+/* iOS insets textarea text by a further 3px per side. */
+.ask-question-field::after {
+    content: attr(data-value) " ";
+    visibility: hidden;
+    overflow: hidden;
+    padding-inline: calc(var(--space-2) + 3px);
+}
+
+.ask-question-field .ask-question-custom {
+    height: 100%;
+    resize: none;
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
     color: var(--text-primary);
@@ -2789,14 +2833,19 @@ pre code .syn-comment { color: var(--text-secondary); }
 }
 
 .activity-drawer .pinned-question-body {
+    display: flex;
+    flex-direction: column;
     max-height: min(260px, 28cqh);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding: 10px 12px 12px;
+}
+
+/* An open keyboard leaves a short shell: use what the header and composer leave. */
+.activity-drawer:not(.expanded) .pinned-question-body {
+    max-height: min(260px, max(28cqh, 100cqh - 230px));
 }
 
 @container tws (min-height: 600px) {
-    .activity-drawer .pinned-question-body {
+    .activity-drawer .pinned-question-body,
+    .activity-drawer:not(.expanded) .pinned-question-body {
         max-height: min(360px, 44cqh);
     }
 }
@@ -5788,11 +5837,24 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
     max-height: min(340px, 22cqh);
 }
 
+/* Submit sits below the scroller, so it never covers the line being typed. */
+.activity-drawer .pinned-question-body .ask-question-body {
+    flex: 0 1 auto;
+    gap: 0;
+    min-height: 0;
+    margin: 0;
+}
+
+.activity-drawer .pinned-question-body .ask-question-list {
+    min-height: 0;
+    padding: 10px 12px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
 .activity-drawer .pinned-question-body .ask-question-actions {
-    position: sticky;
-    bottom: 0;
-    z-index: 1;
-    background: var(--surface-float);
+    flex: none;
+    padding: 4px 12px 12px;
 }
 
 /* UIKit reserves system bars; the shared shell alone measures the inner viewport. */

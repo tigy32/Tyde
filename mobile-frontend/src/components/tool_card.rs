@@ -1533,7 +1533,7 @@ pub(crate) fn AskUserQuestionCard(
 
     view! {
         <div class="ask-question-body" data-mobile-test="ask-question-body">
-            {question_views}
+            <div class="ask-question-list">{question_views}</div>
             <div class="ask-question-actions">
                 <button
                     type="button"
@@ -1682,25 +1682,23 @@ fn render_question(
             <div class="ask-question-options" class:multi=multi_select>
                 {option_views}
             </div>
-            {if structured {
-                view! { <textarea class="ask-question-custom" data-mobile-test="ask-question-custom" rows="2" placeholder="Or type your own answer"
+            <div class="ask-question-field" data-value=move || custom.get()>
+                <textarea class="ask-question-custom" data-mobile-test="ask-question-custom" rows="1" placeholder="Or type your own answer"
                     prop:value=move || custom.get()
                     prop:disabled=move || answered || submitted.get().is_some() || sending.get()
-                    on:input=on_custom_input /> }.into_any()
-            } else {
-                view! { <input class="ask-question-custom" data-mobile-test="ask-question-custom" r#type="text" placeholder="Or type your own answer"
-                    prop:value=move || custom.get()
-                    prop:disabled=move || answered || submitted.get().is_some() || sending.get()
-                    on:input=on_custom_input /> }.into_any()
-            }}
-            {structured.then(|| view! {
-                <textarea class="ask-question-custom ask-question-note" data-mobile-test="ask-question-note" rows="2" placeholder="Optional note" aria-label="Optional note"
-                    prop:value=move || note.get()
-                    prop:disabled=move || answered || submitted.get().is_some() || sending.get()
-                    on:input=move |ev| {
-                        if !answered && submitted.get_untracked().is_none() && !sending.get_untracked() { note.set(event_target_value(&ev)); }
-                    }
+                    on:input=on_custom_input
                 />
+            </div>
+            {structured.then(|| view! {
+                <div class="ask-question-field" data-value=move || note.get()>
+                    <textarea class="ask-question-custom ask-question-note" data-mobile-test="ask-question-note" rows="1" placeholder="Optional note" aria-label="Optional note"
+                        prop:value=move || note.get()
+                        prop:disabled=move || answered || submitted.get().is_some() || sending.get()
+                        on:input=move |ev| {
+                            if !answered && submitted.get_untracked().is_none() && !sending.get_untracked() { note.set(event_target_value(&ev)); }
+                        }
+                    />
+                </div>
                 <div role="status">{validation_message}</div>
             })}
         </div>
@@ -2227,7 +2225,7 @@ mod wasm_tests {
     };
     use wasm_bindgen::JsCast;
     use wasm_bindgen_test::*;
-    use web_sys::{HtmlButtonElement, HtmlElement, HtmlInputElement};
+    use web_sys::{HtmlButtonElement, HtmlElement, HtmlTextAreaElement};
 
     wasm_bindgen_test_configure!(run_in_browser);
 
@@ -2456,12 +2454,12 @@ mod wasm_tests {
             .unwrap()
     }
 
-    fn custom_input(container: &HtmlElement) -> HtmlInputElement {
+    fn custom_input(container: &HtmlElement) -> HtmlTextAreaElement {
         container
             .query_selector("[data-mobile-test='ask-question-custom']")
             .unwrap()
             .expect("custom input")
-            .dyn_into::<HtmlInputElement>()
+            .dyn_into::<HtmlTextAreaElement>()
             .unwrap()
     }
 

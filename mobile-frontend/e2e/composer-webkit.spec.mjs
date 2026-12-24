@@ -520,11 +520,44 @@ test('a question is answered in one place and keeps the reader where they scroll
     .map(animation=>animation.finished)));
   await page.screenshot({path:testInfo.outputPath('question-open.png')});
 
+  // A long answer is readable whole, and typing at its end stays visible above
+  // Submit in the short shell an open iPhone keyboard leaves.
+  const field=dock.locator(answer);
+  const metrics=()=>field.evaluate(element=>({hidden:element.scrollHeight-element.clientHeight,height:element.clientHeight}));
+  const short=(await metrics()).height;
+  await field.fill('I would surface every refresh error once per session. '.repeat(8)+'\n\nLast line');
+  expect((await metrics()).height).toBeGreaterThan(short*3);
+  expect((await metrics()).hidden).toBeLessThanOrEqual(0);
+  const size=page.viewportSize();
+  await page.setViewportSize({width:size.width,height:430});
+  await field.fill(Array.from({length:14},(_,line)=>`Line ${line}`).join('\n')+'\nLast line');
+  await field.press('Control+End');
+  await page.keyboard.type(' typed');
+  await expect(field).toHaveValue(/Last line typed$/);
+  await expect.poll(()=>dock.evaluate(element=>{
+    const text=element.querySelector('[data-mobile-test=ask-question-custom]').getBoundingClientRect();
+    const submit=element.querySelector('[data-mobile-test=ask-question-submit]').getBoundingClientRect();
+    return text.bottom-12<=submit.top&&submit.bottom<=element.getBoundingClientRect().bottom;
+  })).toBe(true);
+  await field.blur();
+  expect((await metrics()).hidden).toBeLessThanOrEqual(0);
+  await page.screenshot({path:testInfo.outputPath('question-long.png')});
+  await page.setViewportSize(size);
+
   await dock.locator(answer).fill('from bar');
   await drag(-1);
   await expect(bar).toHaveCount(0);
   await expect(dock).toHaveCount(0);
   await expect(inline.locator(answer)).toHaveValue('from bar');
+
+  // The line being typed never continues underneath the floating composer.
+  await inline.locator(answer).press('Control+End');
+  for(let line=0;line<14;line++) await page.keyboard.press('Enter');
+  await page.keyboard.type('last');
+  await expect.poll(()=>inline.locator(answer).evaluate(element=>
+    element.getBoundingClientRect().bottom<=document.querySelector('[data-mobile-test=chat-input-capsule]').getBoundingClientRect().top)).toBe(true);
+  // The shell holds a focused field on screen, so let go before scrolling away.
+  await inline.locator(answer).blur();
 
   // Fully inside the scroller, but behind the glass composer.
   await chat.evaluate(element=>{
