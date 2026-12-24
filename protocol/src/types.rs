@@ -10423,7 +10423,7 @@ impl ToolExecutionNormalizationFailure {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolExecutionCompletedData {
     pub tool_call_id: String,
     pub outcome: ToolExecutionOutcome,

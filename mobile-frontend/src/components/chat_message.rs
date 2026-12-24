@@ -1,6 +1,7 @@
 use leptos::prelude::*;
 
-use crate::state::{AgentRef, ChatMessageEntry};
+use crate::components::tool_card::{ToolCardDisclosures, ToolCardView};
+use crate::state::{AgentRef, AppState, ChatRowId, StreamingState, ToolRequestEntry};
 
 pub(crate) fn render_message_images(images: Vec<protocol::ImageData>) -> impl IntoView {
     view! { <super::image_viewer::ImageGallery images=images /> }
@@ -145,28 +146,115 @@ pub fn ContextCompactionMarkerView(
 /// The per-request token usage shown by default on a mobile chat row, or `None`
 /// when the backend didn't report it (no fake-zero figure). Mirrors the desktop
 /// footer default.
-fn request_scope(message: &protocol::ChatMessage) -> Option<protocol::TokenUsage> {
-    message
-        .token_usage
-        .as_ref()
-        .and_then(|usage| usage.request.known_usage().cloned())
+fn request_scope(usage: &protocol::MessageTokenUsage) -> Option<protocol::TokenUsage> {
+    usage.request.known_usage().cloned()
 }
 
 /// The turn + cumulative scopes, shown only inside the expandable details so
 /// the wider cumulative figure never dominates the row by default. Only scopes
 /// the backend actually reported are returned; unavailable/absent scopes are
 /// omitted (never a fake zero).
-fn detail_scopes(message: &protocol::ChatMessage) -> Vec<(&'static str, protocol::TokenUsage)> {
-    let Some(usage) = message.token_usage.as_ref() else {
-        return Vec::new();
-    };
+fn detail_scopes(usage: &protocol::MessageTokenUsage) -> Vec<(&'static str, protocol::TokenUsage)> {
     [("Turn", &usage.turn), ("Cumulative", &usage.cumulative)]
         .into_iter()
         .filter_map(|(label, scope)| scope.known_usage().map(|u| (label, u.clone())))
         .collect()
 }
 
-/// Renders one message in the transcript.
+/// `(css class, test id, display name)` for a message's author.
+fn sender_identity(sender: &protocol::MessageSender) -> (&'static str, &'static str, String) {
+    match sender {
+        protocol::MessageSender::User => ("user", "chat-message-user", "You".to_string()),
+        protocol::MessageSender::Assistant { agent } => {
+            ("assistant", "chat-message-assistant", agent.clone())
+        }
+        protocol::MessageSender::Agent { agent } => {
+            ("agent", "chat-message-agent", format!("{agent} · Agent"))
+        }
+        protocol::MessageSender::System => ("system", "chat-message-system", "System".to_string()),
+        protocol::MessageSender::Warning => {
+            ("system", "chat-message-warning", "Warning".to_string())
+        }
+        protocol::MessageSender::Error => ("error", "chat-message-error", "Error".to_string()),
+    }
+}
+
+fn streaming_body(streaming: StreamingState, stream_paint: Trigger) -> impl IntoView {
+    let StreamingState {
+        agent_name,
+        model,
+        text,
+        reasoning,
+        ..
+    } = streaming;
+    let has_reasoning = {
+        let reasoning = reasoning.clone();
+        move || reasoning.with(|text| !text.is_empty())
+    };
+    view! {
+        <div class="message-header">
+            <span class="sender-name">{agent_name}</span>
+            {model.filter(|model| !model.is_empty()).map(|model| view! {
+                <span class="model-badge">{model}</span>
+            })}
+        </div>
+        <Show when=has_reasoning>
+            <div class="reasoning-block">
+                <div class="reasoning-label">"Thinking..."</div>
+                <div class="reasoning-text">{
+                    let reasoning = reasoning.clone();
+                    move || reasoning.get()
+                }</div>
+            </div>
+        </Show>
+        <super::chat_view::StreamingMarkdown text=text paint=stream_paint />
+    }
+}
+
+/// Everything above the tool cards in a completed row. Only the model can
+/// change after the message is complete, so it alone is read reactively.
+fn completed_body(
+    message: protocol::ChatMessage,
+    sender_name: String,
+    model: Memo<Option<String>>,
+) -> impl IntoView {
+    let content = if matches!(message.sender, protocol::MessageSender::Assistant { .. }) {
+        crate::markdown::render_chat_markdown(&message.content, &message.inline_images)
+    } else {
+        crate::markdown::render_markdown(&message.content)
+    };
+    let images = message.images.unwrap_or_default();
+    let reasoning = message
+        .reasoning
+        .map(|reasoning| reasoning.text)
+        .filter(|text| !text.trim().is_empty());
+    view! {
+        <div class="message-header">
+            <span class="sender-name">{sender_name}</span>
+            {move || model.get().filter(|model| !model.is_empty()).map(|model| view! {
+                <span class="model-badge" data-mobile-test="chat-message-model">{model}</span>
+            })}
+        </div>
+
+        {reasoning.map(|text| view! {
+            <details class="reasoning-block" data-mobile-test="chat-message-reasoning">
+                <summary class="reasoning-label">"Reasoning"</summary>
+                <div class="reasoning-text">{text}</div>
+            </details>
+        })}
+
+        <div class="message-content" data-mobile-test="chat-message-content" inner_html=content></div>
+
+        {(!images.is_empty()).then(|| render_message_images(images))}
+    }
+}
+
+/// One message in the transcript, from its first streamed token onwards.
+///
+/// The row stays mounted for as long as `row_id` is in the transcript and
+/// re-renders only the parts whose data changed, so whatever the reader opened
+/// or scrolled inside it survives unrelated events, tool results, late token
+/// usage, and the reply completing.
 ///
 /// `data-mobile-test` exposes the sender role for tests
 /// (`chat-message-user`, `chat-message-assistant`, etc) so a regression
@@ -181,121 +269,136 @@ fn detail_scopes(message: &protocol::ChatMessage) -> Vec<(&'static str, protocol
 /// Tool cards need the owning host to resolve child agents (see
 /// [`crate::components::tool_card::ToolCardView`]).
 #[component]
-pub fn ChatMessageView(owner_agent_ref: AgentRef, entry: ChatMessageEntry) -> impl IntoView {
-    let (sender_class, sender_test, sender_name): (&'static str, &'static str, String) =
-        match &entry.message.sender {
-            protocol::MessageSender::User => ("user", "chat-message-user", "You".to_string()),
-            protocol::MessageSender::Assistant { agent } => {
-                ("assistant", "chat-message-assistant", agent.clone())
-            }
-            protocol::MessageSender::Agent { agent } => {
-                ("agent", "chat-message-agent", format!("{agent} · Agent"))
-            }
-            protocol::MessageSender::System => {
-                ("system", "chat-message-system", "System".to_string())
-            }
-            protocol::MessageSender::Warning => {
-                ("system", "chat-message-warning", "Warning".to_string())
-            }
-            protocol::MessageSender::Error => ("error", "chat-message-error", "Error".to_string()),
-        };
-
-    let native_label = crate::native::is_native().then(|| match &entry.message.sender {
-        protocol::MessageSender::Assistant { .. } => "Assistant message".to_owned(),
-        _ => format!("Message from {sender_name}"),
-    });
-    let content = if matches!(
-        entry.message.sender,
-        protocol::MessageSender::Assistant { .. }
-    ) {
-        crate::markdown::render_chat_markdown(&entry.message.content, &entry.message.inline_images)
-    } else {
-        crate::markdown::render_markdown(&entry.message.content)
+pub fn ChatMessageView(
+    owner_agent_ref: AgentRef,
+    row_id: ChatRowId,
+    #[prop(optional)] stream_paint: Trigger,
+) -> impl IntoView {
+    let state = expect_context::<AppState>();
+    let owner = StoredValue::new(owner_agent_ref);
+    let state = StoredValue::new(state);
+    let streaming = move || {
+        state.with_value(|state| {
+            state.streaming_text.with(|streams| {
+                owner.with_value(|owner| {
+                    streams
+                        .get(owner)
+                        .filter(|streaming| streaming.row_id == row_id)
+                        .cloned()
+                })
+            })
+        })
     };
-    let images = entry.message.images.clone().unwrap_or_default();
-    let has_reasoning = entry
-        .message
-        .reasoning
-        .as_ref()
-        .is_some_and(|r| !r.text.trim().is_empty());
-    let reasoning_text = entry
-        .message
-        .reasoning
-        .as_ref()
-        .map(|r| r.text.clone())
-        .unwrap_or_default();
 
-    let model_info = entry
-        .message
-        .model_info
-        .as_ref()
-        .map(|m| m.model.clone())
-        .unwrap_or_default();
+    // `None` while the reply is still streaming.
+    let sender = Memo::new(move |_| {
+        state.with_value(|state| {
+            owner.with_value(|owner| {
+                state.with_chat_row(owner, row_id, |entry| {
+                    sender_identity(&entry.message.sender)
+                })
+            })
+        })
+    });
+    let model = Memo::new(move |_| {
+        state
+            .with_value(|state| {
+                owner.with_value(|owner| {
+                    state.with_chat_row(owner, row_id, |entry| {
+                        entry
+                            .message
+                            .model_info
+                            .as_ref()
+                            .map(|info| info.model.clone())
+                    })
+                })
+            })
+            .flatten()
+    });
+    let token_usage = Memo::new(move |_| {
+        state
+            .with_value(|state| {
+                owner.with_value(|owner| {
+                    state.with_chat_row(owner, row_id, |entry| entry.message.token_usage.clone())
+                })
+            })
+            .flatten()
+    });
+    let expanded = RwSignal::new(false);
 
-    let request_usage = request_scope(&entry.message);
-    let detail_scopes = detail_scopes(&entry.message);
+    // The same signal before and after completion.
+    let tools = untrack(|| {
+        state
+            .with_value(|state| {
+                owner.with_value(|owner| {
+                    state.with_chat_row(owner, row_id, |entry| entry.tool_requests.clone())
+                })
+            })
+            .or_else(|| streaming().map(|streaming| streaming.tool_requests))
+    });
+    if tools.is_none() {
+        log::error!("transcript row {row_id:?} was mounted without a message or a stream");
+    }
 
-    let tool_requests = entry.tool_requests;
+    let body = move || match sender.get() {
+        Some((_, _, sender_name)) => untrack(|| {
+            state.with_value(|state| {
+                owner.with_value(|owner| {
+                    state.with_chat_row(owner, row_id, |entry| entry.message.clone())
+                })
+            })
+        })
+        .map(|message| completed_body(message, sender_name, model).into_any()),
+        None => {
+            untrack(streaming).map(|streaming| streaming_body(streaming, stream_paint).into_any())
+        }
+    };
 
     view! {
-        <div class=format!("chat-message {sender_class}") data-mobile-test=sender_test
-            role=crate::native::is_native().then_some("article") aria-label=native_label>
-            <div class="message-header">
-                <span class="sender-name">{sender_name}</span>
-                {
-                    let mi = model_info.clone();
-                    let mi2 = model_info.clone();
-                    view! {
-                        <Show when=move || !mi.is_empty()>
-                            <span class="model-badge" data-mobile-test="chat-message-model">{mi2.clone()}</span>
-                        </Show>
-                    }
-                }
-            </div>
+        <div
+            class=move || sender.with(|sender| match sender {
+                Some((class, _, _)) => format!("chat-message {class}"),
+                None => "chat-message assistant streaming".to_owned(),
+            })
+            data-mobile-test=move || sender.with(|sender| match sender {
+                Some((_, test, _)) => (*test).to_owned(),
+                None => "chat-streaming".to_owned(),
+            })
+            role=move || {
+                (crate::native::is_native() && sender.with(Option::is_some))
+                    .then(|| "article".to_owned())
+            }
+            aria-label=move || {
+                sender.with(|sender| {
+                    let (class, _, name) = sender.as_ref()?;
+                    crate::native::is_native().then(|| match *class {
+                        "assistant" => "Assistant message".to_owned(),
+                        _ => format!("Message from {name}"),
+                    })
+                })
+            }
+        >
+            {body}
 
-            <Show when=move || has_reasoning>
-                <details class="reasoning-block" data-mobile-test="chat-message-reasoning">
-                    <summary class="reasoning-label">"Reasoning"</summary>
-                    <div class="reasoning-text">{reasoning_text.clone()}</div>
-                </details>
-            </Show>
-
-            <div class="message-content" data-mobile-test="chat-message-content" inner_html=content></div>
-
-            {(!images.is_empty()).then(|| render_message_images(images))}
-
-            // Tool requests
-            {if tool_requests.is_empty() {
-                view! { <div></div> }.into_any()
-            } else {
-                view! {
-                    <div class="tool-cards" data-mobile-test="chat-message-tool-cards">
-                        {tool_requests.into_iter().map(|t| {
-                            let owner_agent_ref = owner_agent_ref.clone();
-                            view! {
-                                <crate::components::tool_card::ToolCardView
-                                    owner_agent_ref=owner_agent_ref
-                                    entry=t
-                                />
-                            }
-                        }).collect::<Vec<_>>()}
-                    </div>
-                }.into_any()
-            }}
+            {tools.map(|tools| view! { <MessageToolCards owner_agent_ref=owner.get_value() tools=tools /> })}
 
             // Token usage — the request scope shows by default; the wider turn +
             // cumulative scopes sit behind an explicit tap-to-expand so they can
             // never dominate the row. Collapsed details are not rendered at all,
             // so the default row is genuinely request-only.
-            {(request_usage.is_some() || !detail_scopes.is_empty()).then(|| {
-                let expanded = RwSignal::new(false);
+            {move || token_usage.get().and_then(|usage| {
+                let request_usage = request_scope(&usage);
+                let detail_scopes = detail_scopes(&usage);
+                if request_usage.is_none() && detail_scopes.is_empty() {
+                    return None;
+                }
                 let summary_label = match &request_usage {
                     Some(u) => format!("Request: in:{} out:{}", u.prompt_tokens(), u.output_tokens),
                     None => "Tokens".to_owned(),
                 };
                 let has_details = !detail_scopes.is_empty();
                 let detail_data = detail_scopes;
-                view! {
+                Some(view! {
                     <div class="token-usage" data-mobile-test="chat-message-tokens">
                         {if has_details {
                             let summary_label = summary_label.clone();
@@ -349,15 +452,48 @@ pub fn ChatMessageView(owner_agent_ref: AgentRef, entry: ChatMessageEntry) -> im
                             })
                         }}
                     </div>
-                }
+                })
             })}
         </div>
+    }
+}
+
+#[component]
+fn MessageToolCards(
+    owner_agent_ref: AgentRef,
+    tools: ArcRwSignal<Vec<ToolRequestEntry>>,
+) -> impl IntoView {
+    let tools = RwSignal::from(tools);
+    let owner = StoredValue::new(owner_agent_ref);
+    view! {
+        <Show when=move || tools.with(|tools| !tools.is_empty())>
+            <div class="tool-cards" data-mobile-test="chat-message-tool-cards">
+                // Tool calls are only ever appended to a message, so a card's
+                // position identifies it; its content is read reactively.
+                <For
+                    each=move || 0..tools.with(Vec::len)
+                    key=|index| *index
+                    children=move |index| {
+                        let entry = Memo::new(move |_| tools.with(|tools| tools.get(index).cloned()));
+                        let disclosures = ToolCardDisclosures::default();
+                        move || entry.get().map(|entry| view! {
+                            <ToolCardView
+                                owner_agent_ref=owner.get_value()
+                                entry=entry
+                                disclosures=disclosures
+                            />
+                        })
+                    }
+                />
+            </div>
+        </Show>
     }
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
 mod wasm_tests {
     use super::*;
+    use crate::state::ChatMessageEntry;
     use leptos::mount::mount_to;
     use protocol::{
         ChatMessage, MessageSender, MessageTokenUsage, TokenUsage, TokenUsageUnavailableReason,
@@ -412,25 +548,22 @@ mod wasm_tests {
     }
 
     fn assistant_entry(token_usage: Option<MessageTokenUsage>) -> ChatMessageEntry {
-        ChatMessageEntry {
-            message: ChatMessage {
-                inline_images: Vec::new(),
-                origin: None,
-                message_id: None,
-                timestamp: 0,
-                sender: MessageSender::Assistant {
-                    agent: "codex".to_owned(),
-                },
-                content: "hello".to_owned(),
-                reasoning: None,
-                tool_calls: Vec::new(),
-                model_info: None,
-                token_usage,
-                context_breakdown: None,
-                images: None,
+        ChatMessageEntry::new(ChatMessage {
+            inline_images: Vec::new(),
+            origin: None,
+            message_id: None,
+            timestamp: 0,
+            sender: MessageSender::Assistant {
+                agent: "codex".to_owned(),
             },
-            tool_requests: Vec::new(),
-        }
+            content: "hello".to_owned(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            model_info: None,
+            token_usage,
+            context_breakdown: None,
+            images: None,
+        })
     }
 
     fn owner_ref() -> AgentRef {
@@ -443,7 +576,10 @@ mod wasm_tests {
     fn mount(entry: ChatMessageEntry) -> HtmlElement {
         let container = make_container();
         mount_to(container.clone(), move || {
-            view! { <ChatMessageView owner_agent_ref=owner_ref() entry=entry.clone() /> }
+            let state = AppState::new();
+            state.push_chat_message_entry(&owner_ref(), entry.clone());
+            provide_context(state);
+            view! { <ChatMessageView owner_agent_ref=owner_ref() row_id=entry.row_id /> }
         })
         .forget();
         container

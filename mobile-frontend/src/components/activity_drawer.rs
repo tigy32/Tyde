@@ -163,11 +163,11 @@ fn activity_snapshot(state: &AppState) -> ActivitySnapshot {
                     .or_else(|| {
                         state.chat_messages.with(|messages| {
                             messages.get(&owner).and_then(|messages| {
-                                messages
-                                    .iter()
-                                    .rev()
-                                    .flat_map(|message| &message.tool_requests)
-                                    .find_map(command_name)
+                                messages.iter().rev().find_map(|message| {
+                                    message
+                                        .tool_requests
+                                        .with(|tools| tools.iter().find_map(command_name))
+                                })
                             })
                         })
                     })

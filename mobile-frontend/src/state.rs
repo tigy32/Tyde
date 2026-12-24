@@ -727,10 +727,33 @@ impl AgentInfo {
 
 // ── Chat types ─────────────────────────────────────────────────────────
 
+/// Identity of one transcript row for as long as it is on screen. A reply takes
+/// its id when it starts streaming and keeps it once complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ChatRowId(u64);
+
+impl ChatRowId {
+    pub fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ChatMessageEntry {
+    pub row_id: ChatRowId,
     pub message: ChatMessage,
-    pub tool_requests: Vec<ToolRequestEntry>,
+    pub tool_requests: ArcRwSignal<Vec<ToolRequestEntry>>,
+}
+
+impl ChatMessageEntry {
+    pub fn new(message: ChatMessage) -> Self {
+        Self {
+            row_id: ChatRowId::next(),
+            message,
+            tool_requests: ArcRwSignal::new(Vec::new()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -765,7 +788,7 @@ pub struct SessionHistoryState {
     pub pending_request: Option<PendingSessionHistoryRequest>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ToolRequestEntry {
     pub tool_name: String,
     pub request: ToolRequest,
@@ -774,6 +797,7 @@ pub struct ToolRequestEntry {
 
 #[derive(Clone, Debug)]
 pub struct StreamingState {
+    pub row_id: ChatRowId,
     pub agent_name: String,
     pub model: Option<String>,
     pub text: ArcRwSignal<String>,
@@ -1777,6 +1801,23 @@ impl AppState {
                 });
         });
         true
+    }
+
+    /// Read one completed transcript row, tracking the transcript it lives in.
+    pub fn with_chat_row<T>(
+        &self,
+        agent_ref: &AgentRef,
+        row_id: ChatRowId,
+        read: impl FnOnce(&ChatMessageEntry) -> T,
+    ) -> Option<T> {
+        self.chat_messages.with(|messages| {
+            messages
+                .get(agent_ref)?
+                .iter()
+                .rev()
+                .find(|entry| entry.row_id == row_id)
+                .map(read)
+        })
     }
 
     pub fn push_chat_message_entry(&self, agent_ref: &AgentRef, entry: ChatMessageEntry) {

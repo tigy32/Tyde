@@ -41,6 +41,19 @@ fn completion_normalization_failure(
     }
 }
 
+/// Sections of a tool card the reader can open before the call completes.
+#[derive(Clone, Copy, Default)]
+pub struct ToolCardDisclosures {
+    message: RwSignal<bool>,
+    typed_request: RwSignal<bool>,
+}
+
+fn record_disclosure(open: RwSignal<bool>) -> impl Fn(web_sys::Event) {
+    move |event| {
+        open.set(event_target::<web_sys::HtmlDetailsElement>(&event).open());
+    }
+}
+
 /// Renders a single tool request inside an assistant message.
 ///
 /// Carries semantic state through the `data-mobile-test` selector
@@ -66,8 +79,15 @@ fn completion_normalization_failure(
 /// from it means a card silently re-points at a different host's agent — showing
 /// another agent's name and status, and navigating to the wrong agent — purely
 /// because the user looked elsewhere. Stream ownership travels with the row.
+///
+/// A card is rebuilt when its result arrives; `disclosures` lets the row that
+/// owns it carry what the reader opened while it was running across that.
 #[component]
-pub fn ToolCardView(owner_agent_ref: AgentRef, entry: ToolRequestEntry) -> impl IntoView {
+pub fn ToolCardView(
+    owner_agent_ref: AgentRef,
+    entry: ToolRequestEntry,
+    #[prop(optional)] disclosures: ToolCardDisclosures,
+) -> impl IntoView {
     let state = expect_context::<AppState>();
     let tool_output_mode = state.tool_output_mode;
 
@@ -238,6 +258,7 @@ pub fn ToolCardView(owner_agent_ref: AgentRef, entry: ToolRequestEntry) -> impl 
                         mismatch=mismatch
                         normalization_failed=normalization_failed
                         typed_request=typed_request
+                        disclosures=disclosures
                     />
                 </div>
             }
@@ -830,6 +851,7 @@ fn SendAgentMessageCard(
     mismatch: bool,
     normalization_failed: bool,
     typed_request: String,
+    disclosures: ToolCardDisclosures,
 ) -> impl IntoView {
     let state = expect_context::<AppState>();
     let mode = state.tool_output_mode;
@@ -885,6 +907,8 @@ fn SendAgentMessageCard(
                         <details
                             class="send-agent-message-disclosure"
                             data-mobile-test="send-message-disclosure"
+                            prop:open=move || disclosures.message.get()
+                            on:toggle=record_disclosure(disclosures.message)
                         >
                             <summary>"Message"</summary>
                             <div
@@ -935,6 +959,8 @@ fn SendAgentMessageCard(
                         <details
                             class="tool-result"
                             data-mobile-test="send-message-typed-request"
+                            prop:open=move || disclosures.typed_request.get()
+                            on:toggle=record_disclosure(disclosures.typed_request)
                         >
                             <summary>"Typed request"</summary>
                             <pre class="tool-output">{typed_request.clone()}</pre>

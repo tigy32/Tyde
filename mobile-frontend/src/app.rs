@@ -3092,16 +3092,14 @@ mod wasm_tests {
                 let owner = crate::state::AgentRef { local_host_id: host_id.clone(), agent_id: protocol::AgentId(id.into()) };
                 state.agent_loaded.update(|loaded| { loaded.insert(owner.clone()); });
                 for index in 0..12 {
-                    state.push_chat_message_entry(&owner, crate::state::ChatMessageEntry {
-                        message: protocol::ChatMessage {
+                    state.push_chat_message_entry(&owner, crate::state::ChatMessageEntry::new(protocol::ChatMessage {
                             inline_images: Vec::new(),
                             origin: None, message_id: None, timestamp: index,
                             sender: protocol::MessageSender::User,
                             content: format!("Live parent destination {id} row {index}\nA second line\nA third line"),
                             reasoning: None, tool_calls: Vec::new(), model_info: None,
                             token_usage: None, context_breakdown: None, images: None,
-                        }, tool_requests: Vec::new(),
-                    });
+                        }));
                 }
             }
             let other_host = LocalHostId("different-navigation-host".into());
@@ -3978,16 +3976,14 @@ mod wasm_tests {
             let agent_ref = crate::state::AgentRef { local_host_id: host_id.clone(), agent_id: current.agent_id.clone() };
             state.agent_loaded.update(|loaded| { loaded.insert(agent_ref.clone()); });
             for index in 0..30 {
-                state.push_chat_message_entry(&agent_ref, crate::state::ChatMessageEntry {
-                    message: protocol::ChatMessage {
+                state.push_chat_message_entry(&agent_ref, crate::state::ChatMessageEntry::new(protocol::ChatMessage {
                         inline_images: Vec::new(),
                         origin: None, message_id: None, timestamp: index,
                         sender: protocol::MessageSender::User,
                         content: format!("Retained transcript row {index}\nA second line\nA third line"),
                         reasoning: None, tool_calls: Vec::new(), model_info: None,
                         token_usage: None, context_breakdown: None, images: None,
-                    }, tool_requests: Vec::new(),
-                });
+                    }));
             }
             next_tick().await;
             let scroller = find("[data-mobile-test='chat-messages']")?.dyn_into::<HtmlElement>().unwrap();
@@ -5763,23 +5759,20 @@ mod wasm_tests {
         });
         state.push_chat_message_entry(
             &agent_ref,
-            crate::state::ChatMessageEntry {
-                message: protocol::ChatMessage {
-                    inline_images: Vec::new(),
-                    origin: None,
-                    message_id: None,
-                    timestamp: 0,
-                    sender: protocol::MessageSender::User,
-                    content: "Preserve this transcript".to_owned(),
-                    reasoning: None,
-                    tool_calls: Vec::new(),
-                    model_info: None,
-                    token_usage: None,
-                    context_breakdown: None,
-                    images: None,
-                },
-                tool_requests: Vec::new(),
-            },
+            crate::state::ChatMessageEntry::new(protocol::ChatMessage {
+                inline_images: Vec::new(),
+                origin: None,
+                message_id: None,
+                timestamp: 0,
+                sender: protocol::MessageSender::User,
+                content: "Preserve this transcript".to_owned(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                model_info: None,
+                token_usage: None,
+                context_breakdown: None,
+                images: None,
+            }),
         );
         let entry = state
             .chat_messages

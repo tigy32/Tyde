@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use leptos::prelude::{GetUntracked, Set, Update, WithUntracked};
+use leptos::prelude::{GetUntracked, Set, Update, WithUntracked, Write};
 
 use protocol::MobileAccessErrorCode;
 use protocol::types::{AgentCompactNotifyPayload, AgentCompactStatus};
@@ -1823,29 +1823,26 @@ fn apply_agent_error(state: &AppState, agent_ref: &AgentRef, payload: &AgentErro
         });
         settle_fatal_agent_ui(state, agent_ref);
     }
-    let entry = ChatMessageEntry {
-        message: protocol::ChatMessage {
-            inline_images: Vec::new(),
-            origin: None,
-            message_id: None,
-            // `unix_time_ms`, not `js_sys::Date::now`: this reducer is now
-            // reached by native tests, and a wasm-bindgen import aborts the
-            // process off-wasm with "cannot call wasm-bindgen imported
-            // functions on non-wasm targets". The helper is the file's existing
-            // cfg-aware clock and returns the same wall-clock milliseconds on
-            // wasm, so production timestamps are unchanged.
-            timestamp: unix_time_ms(),
-            sender: protocol::MessageSender::Error,
-            content: payload.message.clone(),
-            reasoning: None,
-            tool_calls: Vec::new(),
-            model_info: None,
-            token_usage: None,
-            context_breakdown: None,
-            images: None,
-        },
-        tool_requests: Vec::new(),
-    };
+    let entry = ChatMessageEntry::new(protocol::ChatMessage {
+        inline_images: Vec::new(),
+        origin: None,
+        message_id: None,
+        // `unix_time_ms`, not `js_sys::Date::now`: this reducer is now
+        // reached by native tests, and a wasm-bindgen import aborts the
+        // process off-wasm with "cannot call wasm-bindgen imported
+        // functions on non-wasm targets". The helper is the file's existing
+        // cfg-aware clock and returns the same wall-clock milliseconds on
+        // wasm, so production timestamps are unchanged.
+        timestamp: unix_time_ms(),
+        sender: protocol::MessageSender::Error,
+        content: payload.message.clone(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        model_info: None,
+        token_usage: None,
+        context_breakdown: None,
+        images: None,
+    });
     state.chat_messages.update(|map| {
         map.entry(agent_ref.clone()).or_default().push(entry);
     });
@@ -2209,23 +2206,20 @@ fn surface_load_agent_error(state: &AppState, host: &LocalHostId, payload: &Comm
     state.agent_load_errors.update(|map| {
         map.insert(agent_ref.clone(), message.clone());
     });
-    let entry = ChatMessageEntry {
-        message: protocol::ChatMessage {
-            inline_images: Vec::new(),
-            origin: None,
-            message_id: None,
-            timestamp: js_sys::Date::now() as u64,
-            sender: protocol::MessageSender::Error,
-            content: message,
-            reasoning: None,
-            tool_calls: Vec::new(),
-            model_info: None,
-            token_usage: None,
-            context_breakdown: None,
-            images: None,
-        },
-        tool_requests: Vec::new(),
-    };
+    let entry = ChatMessageEntry::new(protocol::ChatMessage {
+        inline_images: Vec::new(),
+        origin: None,
+        message_id: None,
+        timestamp: js_sys::Date::now() as u64,
+        sender: protocol::MessageSender::Error,
+        content: message,
+        reasoning: None,
+        tool_calls: Vec::new(),
+        model_info: None,
+        token_usage: None,
+        context_breakdown: None,
+        images: None,
+    });
     state.push_chat_message_entry(&agent_ref, entry);
 }
 
@@ -2551,13 +2545,7 @@ pub fn apply_chat_event(state: &AppState, agent_ref: &AgentRef, event: ChatEvent
             });
         }
         ChatEvent::MessageAdded(message) => {
-            state.push_chat_message_entry(
-                &agent_ref,
-                ChatMessageEntry {
-                    message,
-                    tool_requests: Vec::new(),
-                },
-            );
+            state.push_chat_message_entry(&agent_ref, ChatMessageEntry::new(message));
         }
         ChatEvent::MessageMetadataUpdated(data) => {
             log::trace!(
@@ -2576,6 +2564,7 @@ pub fn apply_chat_event(state: &AppState, agent_ref: &AgentRef, event: ChatEvent
                 map.insert(
                     agent_ref.clone(),
                     StreamingState {
+                        row_id: crate::state::ChatRowId::next(),
                         agent_name: data.agent,
                         model: data.model,
                         text: leptos::prelude::ArcRwSignal::new(String::new()),
@@ -2607,20 +2596,15 @@ pub fn apply_chat_event(state: &AppState, agent_ref: &AgentRef, event: ChatEvent
             let streaming = state
                 .streaming_text
                 .with_untracked(|map| map.get(&agent_ref).cloned());
-            let tool_requests = streaming
-                .as_ref()
-                .map(|streaming| streaming.tool_requests.get_untracked())
-                .unwrap_or_default();
+            let mut entry = ChatMessageEntry::new(data.message);
+            if let Some(streaming) = streaming {
+                entry.row_id = streaming.row_id;
+                entry.tool_requests = streaming.tool_requests;
+            }
             state.streaming_text.update(|map| {
                 map.remove(&agent_ref);
             });
-            state.push_chat_message_entry(
-                &agent_ref,
-                ChatMessageEntry {
-                    message: data.message,
-                    tool_requests,
-                },
-            );
+            state.push_chat_message_entry(&agent_ref, entry);
         }
         ChatEvent::ToolRequest(request) => {
             let tool_call_id = request.tool_call_id.clone();
@@ -2663,13 +2647,15 @@ pub fn apply_chat_event(state: &AppState, agent_ref: &AgentRef, event: ChatEvent
                     .update(|tools| tools.push(tool_entry));
                 return;
             }
-            state.chat_messages.update(|messages| {
-                if let Some(agent_messages) = messages.get_mut(&agent_ref)
-                    && let Some(last) = agent_messages.last_mut()
-                {
-                    last.tool_requests.push(tool_entry);
-                }
+            let last_tools = state.chat_messages.with_untracked(|messages| {
+                messages
+                    .get(&agent_ref)
+                    .and_then(|messages| messages.last())
+                    .map(|last| last.tool_requests.clone())
             });
+            if let Some(last_tools) = last_tools {
+                last_tools.update(|tools| tools.push(tool_entry));
+            }
         }
         ChatEvent::ToolProgress(progress) => {
             let completed = state.completed_tool_calls.with_untracked(|map| {
@@ -2725,20 +2711,28 @@ pub fn apply_chat_event(state: &AppState, agent_ref: &AgentRef, event: ChatEvent
                     return;
                 }
             }
-            state.chat_messages.update(|messages| {
-                if let Some(agent_messages) = messages.get_mut(&agent_ref) {
-                    for message in agent_messages.iter_mut().rev() {
-                        if let Some(tool) = message
-                            .tool_requests
-                            .iter_mut()
-                            .find(|tool| tool.request.tool_call_id == call_id)
-                        {
-                            tool.result = Some(data);
-                            return;
-                        }
-                    }
-                }
+            let owning_tools = state.chat_messages.with_untracked(|messages| {
+                messages.get(&agent_ref)?.iter().rev().find_map(|message| {
+                    message
+                        .tool_requests
+                        .with_untracked(|tools| {
+                            tools
+                                .iter()
+                                .any(|tool| tool.request.tool_call_id == call_id)
+                        })
+                        .then(|| message.tool_requests.clone())
+                })
             });
+            if let Some(owning_tools) = owning_tools {
+                owning_tools.update(|tools| {
+                    if let Some(tool) = tools
+                        .iter_mut()
+                        .find(|tool| tool.request.tool_call_id == call_id)
+                    {
+                        tool.result = Some(data);
+                    }
+                });
+            }
         }
         ChatEvent::GoalCapabilities(capabilities) => {
             state.goal_capabilities.update(|goals| {
@@ -2894,8 +2888,8 @@ fn apply_session_history(
 
     let prepended_message_count = replay.rows.len();
     if !replay.rows.is_empty() {
-        for row in &mut replay.rows {
-            for tool in &mut row.tool_requests {
+        for row in &replay.rows {
+            for tool in row.tool_requests.write().iter_mut() {
                 if tool.result.is_none() {
                     tool.result = state.completed_tool_results.with_untracked(|map| {
                         map.get(&(agent_ref.clone(), tool.request.tool_call_id.clone()))
@@ -3031,10 +3025,7 @@ impl MobileHistoryReplay {
     fn apply(&mut self, event: ChatEvent, host: &LocalHostId, agent_ref: &AgentRef) {
         match event {
             ChatEvent::MessageAdded(message) => {
-                self.push_entry(ChatMessageEntry {
-                    message,
-                    tool_requests: Vec::new(),
-                });
+                self.push_entry(ChatMessageEntry::new(message));
             }
             ChatEvent::MessageMetadataUpdated(data) => {
                 let Some(index) = self.message_index.get(&data.message_id).copied() else {
@@ -3054,10 +3045,7 @@ impl MobileHistoryReplay {
                 }
             }
             ChatEvent::StreamEnd(data) => {
-                self.push_entry(ChatMessageEntry {
-                    message: data.message,
-                    tool_requests: Vec::new(),
-                });
+                self.push_entry(ChatMessageEntry::new(data.message));
             }
             ChatEvent::ToolRequest(request) => {
                 let tool_call_id = request.tool_call_id.clone();
@@ -3072,8 +3060,8 @@ impl MobileHistoryReplay {
                     result: None,
                 };
                 let last_index = self.rows.len().saturating_sub(1);
-                if let Some(last) = self.rows.last_mut() {
-                    last.tool_requests.push(tool_entry);
+                if let Some(last) = self.rows.last() {
+                    last.tool_requests.write().push(tool_entry);
                     self.tool_index.insert(tool_call_id, last_index);
                 } else {
                     log::error!(
@@ -3089,11 +3077,12 @@ impl MobileHistoryReplay {
                 let Some(index) = self.tool_index.get(&data.tool_call_id).copied() else {
                     return;
                 };
-                let Some(row) = self.rows.get_mut(index) else {
+                let Some(row) = self.rows.get(index) else {
                     return;
                 };
                 if let Some(tool) = row
                     .tool_requests
+                    .write()
                     .iter_mut()
                     .find(|tool| tool.request.tool_call_id == data.tool_call_id)
                 {
@@ -3143,10 +3132,6 @@ impl MobileHistoryReplay {
         let index = self.rows.len();
         if let Some(message_id) = entry.message.message_id.clone() {
             self.message_index.entry(message_id).or_insert(index);
-        }
-        for tool in &entry.tool_requests {
-            self.tool_index
-                .insert(tool.request.tool_call_id.clone(), index);
         }
         self.rows.push(entry);
     }

@@ -901,6 +901,7 @@ mod wasm_tests {
             streams.insert(
                 active.as_agent_ref(),
                 StreamingState {
+                    row_id: crate::state::ChatRowId::next(),
                     agent_name: "Agent".to_owned(),
                     model: Some("haiku".to_owned()),
                     text: ArcRwSignal::new("partial answer still arriving".to_owned()),

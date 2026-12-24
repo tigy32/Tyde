@@ -658,35 +658,32 @@ pub fn handle_control(state: &AppState, host: &LocalHostId, envelope: &Envelope)
                     };
                     state.push_chat_message_entry(
                         &agent_ref,
-                        crate::state::ChatMessageEntry {
-                            message: protocol::ChatMessage {
-                                inline_images: Vec::new(),
-                                origin: None,
-                                message_id: payload.message_id,
-                                timestamp: js_sys::Date::now() as u64,
-                                sender: match payload.speaker {
-                                    protocol::VoiceTranscriptSpeaker::User => {
-                                        protocol::MessageSender::User
+                        crate::state::ChatMessageEntry::new(protocol::ChatMessage {
+                            inline_images: Vec::new(),
+                            origin: None,
+                            message_id: payload.message_id,
+                            timestamp: js_sys::Date::now() as u64,
+                            sender: match payload.speaker {
+                                protocol::VoiceTranscriptSpeaker::User => {
+                                    protocol::MessageSender::User
+                                }
+                                protocol::VoiceTranscriptSpeaker::Assistant => {
+                                    protocol::MessageSender::Assistant {
+                                        agent: "Nova Sonic".into(),
                                     }
-                                    protocol::VoiceTranscriptSpeaker::Assistant => {
-                                        protocol::MessageSender::Assistant {
-                                            agent: "Nova Sonic".into(),
-                                        }
-                                    }
-                                    protocol::VoiceTranscriptSpeaker::Progress => {
-                                        protocol::MessageSender::System
-                                    }
-                                },
-                                content: payload.text,
-                                reasoning: None,
-                                tool_calls: Vec::new(),
-                                model_info: None,
-                                token_usage: None,
-                                context_breakdown: None,
-                                images: None,
+                                }
+                                protocol::VoiceTranscriptSpeaker::Progress => {
+                                    protocol::MessageSender::System
+                                }
                             },
-                            tool_requests: Vec::new(),
-                        },
+                            content: payload.text,
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                            model_info: None,
+                            token_usage: None,
+                            context_breakdown: None,
+                            images: None,
+                        }),
                     );
                 }
             }

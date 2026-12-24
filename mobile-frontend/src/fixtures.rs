@@ -486,8 +486,7 @@ fn seed_question(state: &AppState) {
 
 fn fixture_messages() -> Vec<ChatMessageEntry> {
     vec![
-        ChatMessageEntry {
-            message: ChatMessage {
+        ChatMessageEntry::new(ChatMessage {
                 inline_images: Vec::new(),
                 origin: None,
                 message_id: Some(ChatMessageId("fixture-user".to_owned())),
@@ -500,11 +499,8 @@ fn fixture_messages() -> Vec<ChatMessageEntry> {
                 token_usage: None,
                 context_breakdown: None,
                 images: None,
-            },
-            tool_requests: Vec::new(),
-        },
-        ChatMessageEntry {
-            message: ChatMessage {
+            }),
+        ChatMessageEntry::new(ChatMessage {
                 inline_images: Vec::new(),
                 origin: None,
                 message_id: Some(ChatMessageId("fixture-assistant".to_owned())),
@@ -522,9 +518,7 @@ fn fixture_messages() -> Vec<ChatMessageEntry> {
                 token_usage: None,
                 context_breakdown: None,
                 images: None,
-            },
-            tool_requests: Vec::new(),
-        },
+            }),
     ]
 }
 
@@ -545,25 +539,28 @@ fn image_messages() -> Vec<ChatMessageEntry> {
     let mut output = fixture_messages().remove(1);
     output.message.message_id = Some(ChatMessageId("fixture-generated-images".to_owned()));
     output.message.content = "Two landscape studies".to_owned();
-    output.tool_requests.push(crate::state::ToolRequestEntry {
-        tool_name: "generate_image".to_owned(),
-        request: protocol::ToolRequest {
-            tool_call_id: "fixture-image-output".to_owned(),
+    output
+        .tool_requests
+        .write()
+        .push(crate::state::ToolRequestEntry {
             tool_name: "generate_image".to_owned(),
-            tool_type: protocol::ToolRequestType::GenerateImage {
-                prompt: Some("Two landscape studies".to_owned()),
-            },
-        },
-        result: Some(protocol::ToolExecutionCompletedData {
-            tool_call_id: "fixture-image-output".to_owned(),
-            outcome: protocol::ToolExecutionOutcome::Succeeded {
-                result: protocol::ToolExecutionResult::NativeContent {
-                    text: "Generated landscapes".to_owned(),
-                    images,
+            request: protocol::ToolRequest {
+                tool_call_id: "fixture-image-output".to_owned(),
+                tool_name: "generate_image".to_owned(),
+                tool_type: protocol::ToolRequestType::GenerateImage {
+                    prompt: Some("Two landscape studies".to_owned()),
                 },
             },
-        }),
-    });
+            result: Some(protocol::ToolExecutionCompletedData {
+                tool_call_id: "fixture-image-output".to_owned(),
+                outcome: protocol::ToolExecutionOutcome::Succeeded {
+                    result: protocol::ToolExecutionResult::NativeContent {
+                        text: "Generated landscapes".to_owned(),
+                        images,
+                    },
+                },
+            }),
+        });
     messages.push(output);
     messages
 }

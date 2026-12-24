@@ -1,7 +1,9 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use leptos::prelude::*;
+use leptos::tachys::reactive_graph::{OwnedView, OwnedViewState};
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
 
@@ -11,8 +13,8 @@ use crate::components::chat_message::{ChatMessageView, ContextCompactionMarkerVi
 use crate::components::pending_submissions::AgentPendingSubmissions;
 use crate::components::ui::{Button, ButtonSize, ButtonVariant, EmptyState, Spinner};
 use crate::state::{
-    ActiveAgentRef, AgentRef, AppState, BackDestination, ChatMessageEntry, LocalHostId,
-    PendingSessionHistoryRequest, PositionedCompactionMarker,
+    ActiveAgentRef, AgentRef, AppState, BackDestination, ChatRowId, LocalHostId,
+    PendingSessionHistoryRequest, SessionHistoryState,
 };
 
 #[component]
@@ -79,45 +81,111 @@ fn AgentHandoffView(owner_agent_ref: AgentRef, handoff: protocol::AgentHandoff) 
 const CHAT_STICKY_BOTTOM_THRESHOLD_PX: i32 = 80;
 const SESSION_HISTORY_PAGE_LIMIT: u32 = 50;
 
-#[derive(Clone)]
+/// One transcript row, in display order. Rows between messages are placed by
+/// the message they follow, which stays put when earlier history is loaded.
+#[derive(Clone, PartialEq, Eq)]
 enum MobileTimelineRow {
-    Message(Box<ChatMessageEntry>),
+    Message(ChatRowId),
     ContextCompaction(protocol::ContextCompactionTimelineEvent),
-    RestartRecovery(protocol::RestartRecoveryPhase),
-    AgentHandoff(protocol::AgentHandoff),
+    RestartRecovery {
+        after: Option<ChatRowId>,
+        nth: usize,
+        text: String,
+    },
+    AgentHandoff {
+        after: Option<ChatRowId>,
+        nth: usize,
+        handoff: protocol::AgentHandoff,
+    },
 }
 
-fn merge_timeline_rows(
-    messages: Vec<ChatMessageEntry>,
-    markers: Vec<PositionedCompactionMarker>,
-    notices: Vec<crate::state::PositionedRestartNotice>,
-    handoffs: Vec<crate::state::PositionedAgentHandoff>,
-) -> Vec<MobileTimelineRow> {
-    let mut rows = Vec::with_capacity(messages.len().saturating_add(markers.len()));
-    for message_index in 0..=messages.len() {
-        rows.extend(
-            handoffs
-                .iter()
-                .filter(|handoff| handoff.message_index == message_index)
-                .map(|handoff| MobileTimelineRow::AgentHandoff(handoff.handoff.clone())),
-        );
-        rows.extend(
-            notices
-                .iter()
-                .filter(|notice| notice.message_index == message_index)
-                .map(|notice| MobileTimelineRow::RestartRecovery(notice.phase.clone())),
-        );
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum MobileTimelineKey {
+    Message(ChatRowId),
+    ContextCompaction(protocol::CompactionObservationId),
+    RestartRecovery(Option<ChatRowId>, usize, String),
+    AgentHandoff(Option<ChatRowId>, usize, protocol::AgentId),
+}
 
-        rows.extend(
-            markers
-                .iter()
-                .filter(|marker| marker.message_index == message_index)
-                .map(|marker| MobileTimelineRow::ContextCompaction(marker.event.clone())),
-        );
-        if let Some(message) = messages.get(message_index) {
-            rows.push(MobileTimelineRow::Message(Box::new(message.clone())));
+impl MobileTimelineRow {
+    fn key(&self) -> MobileTimelineKey {
+        match self {
+            Self::Message(row_id) => MobileTimelineKey::Message(*row_id),
+            Self::ContextCompaction(event) => {
+                MobileTimelineKey::ContextCompaction(event.marker_id.clone())
+            }
+            Self::RestartRecovery { after, nth, text } => {
+                MobileTimelineKey::RestartRecovery(*after, *nth, text.clone())
+            }
+            Self::AgentHandoff {
+                after,
+                nth,
+                handoff,
+            } => MobileTimelineKey::AgentHandoff(*after, *nth, handoff.agent_id.clone()),
         }
     }
+}
+
+fn timeline_rows(state: &AppState, key: &AgentRef) -> Vec<MobileTimelineRow> {
+    let messages: Vec<ChatRowId> = state.chat_messages.with(|m| {
+        m.get(key)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.row_id)
+            .collect()
+    });
+    let mut rows = Vec::with_capacity(messages.len() + 1);
+    state.agent_handoffs.with(|handoffs| {
+        state.restart_notices.with(|notices| {
+            state.compaction_markers.with(|markers| {
+                let handoffs = handoffs.get(key).map_or(&[][..], Vec::as_slice);
+                let notices = notices.get(key).map_or(&[][..], Vec::as_slice);
+                let markers = markers.get(key).map_or(&[][..], Vec::as_slice);
+                let mut after = None;
+                for message_index in 0..=messages.len() {
+                    rows.extend(
+                        handoffs
+                            .iter()
+                            .filter(|handoff| handoff.message_index == message_index)
+                            .enumerate()
+                            .map(|(nth, handoff)| MobileTimelineRow::AgentHandoff {
+                                after,
+                                nth,
+                                handoff: handoff.handoff.clone(),
+                            }),
+                    );
+                    rows.extend(
+                        notices
+                            .iter()
+                            .filter(|notice| notice.message_index == message_index)
+                            .enumerate()
+                            .map(|(nth, notice)| MobileTimelineRow::RestartRecovery {
+                                after,
+                                nth,
+                                text: notice.phase.notice_text(),
+                            }),
+                    );
+                    rows.extend(
+                        markers
+                            .iter()
+                            .filter(|marker| marker.message_index == message_index)
+                            .map(|marker| {
+                                MobileTimelineRow::ContextCompaction(marker.event.clone())
+                            }),
+                    );
+                    if let Some(row_id) = messages.get(message_index).copied() {
+                        rows.push(MobileTimelineRow::Message(row_id));
+                        after = Some(row_id);
+                    }
+                }
+            })
+        })
+    });
+    rows.extend(state.streaming_text.with(|streams| {
+        streams
+            .get(key)
+            .map(|streaming| MobileTimelineRow::Message(streaming.row_id))
+    }));
     rows
 }
 
@@ -972,7 +1040,7 @@ fn ensure_conversation_loaded(state_for_auto: &AppState, key: &AgentRef) {
 }
 
 #[component]
-fn StreamingMarkdown(text: ArcRwSignal<String>, paint: Trigger) -> impl IntoView {
+pub(super) fn StreamingMarkdown(text: ArcRwSignal<String>, paint: Trigger) -> impl IntoView {
     // Render the initial body immediately. Coalesce later deltas and autoscroll
     // on the same frame without copying the accumulated response per delta.
     let pending = StoredValue::new(None::<AnimationFrameRequestHandle>);
@@ -1017,7 +1085,8 @@ fn ConversationContent(
 ) -> impl IntoView {
     let state = expect_context::<AppState>();
     let s_body = state.clone();
-    let s_compaction = state.clone();
+    let phase = Memo::new(move |_| conversation_phase(&s_body, owner.get()));
+    let s_compaction = state;
     let compaction_label = move || {
         let active = owner.get()?;
         let ar = AgentRef {
@@ -1044,381 +1113,437 @@ fn ConversationContent(
 
     view! {
                 <div class="shell-flow">
-                {move || {
-                    let active = owner.get();
-                    let Some(ar) = active else {
-                        // No active agent: invite the user to send the first
-                        // message. The composer below is still live and will
-                        // spawn a new chat on send.
-                        return view! {
-                            <NewChatOptions />
-                            <EmptyState
-                                title="Start a new chat"
-                                body="Type below to spawn a new agent on your host. Your conversation history stays in sync with desktop."
-                                icon="\u{1F4AC}"
-                                data_mobile_test="chat-empty-new"
+                {move || match phase.get() {
+                    ConversationPhase::NewChat => view! {
+                        <NewChatOptions />
+                        <EmptyState
+                            title="Start a new chat"
+                            body="Type below to spawn a new agent on your host. Your conversation history stays in sync with desktop."
+                            icon="\u{1F4AC}"
+                            data_mobile_test="chat-empty-new"
+                        />
+                    }.into_any(),
+                    ConversationPhase::Unavailable => view! {
+                        <p role="status" data-mobile-test="recovered-conversation-unavailable">"This conversation is unavailable. Your draft is preserved."</p>
+                    }.into_any(),
+                    ConversationPhase::LoadFailed { host, message } => view! {
+                        <ChatLoadFailed host=host message=message />
+                    }.into_any(),
+                    ConversationPhase::Loading => view! {
+                        <div class="chat-loading" data-mobile-test="chat-loading">
+                            <Spinner
+                                large=true
+                                aria_label="Loading conversation".to_string()
+                                data_mobile_test="chat-loading-spinner"
                             />
-                        }.into_any();
-                    };
-
-                    let key = ar.as_agent_ref();
-                    if matches!(s_body.active_host_connection_status(), crate::state::ConnectionStatus::Connected)
-                        && !s_body.agents.with(|agents| agents.iter().any(|agent| agent.agent_ref() == key)) {
-                        return view! { <p role="status" data-mobile-test="recovered-conversation-unavailable">"This conversation is unavailable. Your draft is preserved."</p> }.into_any();
-                    }
-                    let messages = s_body.chat_messages.with(|m| {
-                        m.get(&key).cloned().unwrap_or_default()
-                    });
-                    let markers = s_body.compaction_markers.with(|m| {
-                        m.get(&key).cloned().unwrap_or_default()
-                    });
-                    let prior_history = s_body.session_history.with(|m| m.get(&key).cloned());
-                    let notices = s_body.restart_notices.with(|m| m.get(&key).cloned().unwrap_or_default());
-                    let handoffs = s_body.agent_handoffs.with(|m| m.get(&key).cloned().unwrap_or_default());
-                    let shown = merge_timeline_rows(messages.clone(), markers.clone(), notices, handoffs);
-                    let load_state = s_body.clone();
-                    let load_key = key.clone();
-                    let load_stream = s_body.agents.with(|agents| {
-                        agents
-                            .iter()
-                            .find(|agent| agent.local_host_id == key.local_host_id && agent.agent_id == key.agent_id)
-                            .map(|agent| agent.instance_stream.clone())
-                    });
-                    let on_load_previous = move |_| {
-                        let Some(history) = load_state
-                            .session_history
-                            .with_untracked(|m| m.get(&load_key).cloned())
-                        else {
-                            return;
-                        };
-                        if history.pending_request.is_some() {
-                            return;
-                        }
-                        let Some(stream) = load_stream.clone() else {
-                            log::error!(
-                                "load_previous_history: active agent stream missing host={} agent_id={}",
-                                load_key.local_host_id,
-                                load_key.agent_id
-                            );
-                            return;
-                        };
-                        let request_id = load_state.next_history_page_request_id();
-                        let pending_request = PendingSessionHistoryRequest {
-                            request_id: request_id.clone(),
-                            before_seq: history.oldest_seq,
-                        };
-                        load_state.session_history.update(|map| {
-                            if let Some(history) = map.get_mut(&load_key) {
-                                history.pending_request = Some(pending_request);
-                            }
-                        });
-                        let state_for_error = load_state.clone();
-                        let key_for_send = load_key.clone();
-                        spawn_local(async move {
-                            let payload = protocol::FetchSessionHistoryPayload {
-                                agent_id: key_for_send.agent_id.clone(),
-                                request_id: request_id.clone(),
-                                before_seq: history.oldest_seq,
-                                limit: SESSION_HISTORY_PAGE_LIMIT,
-                            };
-                            if let Err(error) = crate::send::send_frame(
-                                &key_for_send.local_host_id,
-                                stream,
-                                protocol::FrameKind::FetchSessionHistory,
-                                &payload,
-                            )
-                            .await
-                            {
-                                log::error!("failed to send fetch_session_history: {error}");
-                                state_for_error.session_history.update(|map| {
-                                    if let Some(history) = map.get_mut(&key_for_send)
-                                        && history
-                                            .pending_request
-                                            .as_ref()
-                                            .is_some_and(|pending| {
-                                                pending.request_id == request_id
-                                            })
-                                    {
-                                        history.pending_request = None;
-                                    }
-                                });
-                            }
-                        });
-                    };
-                    let streaming = s_body.streaming_text.with(|m| m.get(&key).cloned());
-                    let task_list = s_body.task_lists.with(|m| m.get(&key).cloned());
-                    let goal = s_body.native_goals.with(|m| m.get(&key).cloned());
-                    let goal_capabilities = s_body.goal_capabilities.with(|m| m.get(&key).cloned());
-                    let goal_owner = key.clone();
-                    let goal_state = s_body.clone();
-                    let transient = s_body.transient_events.with(|m| m.get(&key).cloned().unwrap_or_default());
-
-                    let no_content = shown.is_empty()
-                        && prior_history.is_none()
-                        && streaming.is_none()
-                        && task_list.is_none()
-                        && goal.is_none()
-                        && transient.is_empty();
-
-                    if no_content {
-                        // Distinguish "still fetching the transcript" from
-                        // "loaded and genuinely empty". A load latches into
-                        // `agent_load_requests` the moment it's sent and only
-                        // lands in `agent_loaded` once the bootstrap snapshot
-                        // arrives; the gap is where a blank flash would
-                        // otherwise read as an empty conversation.
-                        //
-                        // The spinner needs a *terminal* state, or it spins
-                        // forever: `agent_loaded` is only ever written by a
-                        // successful `AgentBootstrap`, so every failure mode —
-                        // a rejected send, a dropped connection, a server
-                        // `CommandError` — leaves the latch set and the
-                        // transcript empty.
-                        //
-                        // Liveness is asked of **this agent's own host**, taken
-                        // from the key. Reading `active_local_host_id` instead
-                        // would infer the agent's host from wherever the user is
-                        // currently pointing — a different question, and one that
-                        // can have a different answer.
-                        let host = &key.local_host_id;
-                        let load_error = s_body
-                            .agent_load_errors
-                            .with(|errors| errors.get(&key).cloned());
-                        let can_deliver = s_body.host_can_deliver(host);
-                        let load_pending = (s_body.host_reconnecting(host)
-                            || s_body
-                                .agent_load_requests
-                                .with(|loads| loads.contains(&key)))
-                            && !s_body.agent_loaded.with(|loaded| loaded.contains(&key));
-
-                        if let Some(message) = load_error {
-                            return view! {
-                                <ChatLoadFailed host=host.clone() message=message />
-                            }.into_any();
-                        }
-                        // A disconnect drops every server snapshot for this host,
-                        // including the transcript and the load latch. Without
-                        // this branch the emptied chat renders as "Conversation is
-                        // empty", which is a lie: it is not empty, we simply no
-                        // longer know what is in it. Say what actually happened,
-                        // and offer the only thing that fixes it.
-                        if !can_deliver {
-                            return view! {
-                                <ChatLoadFailed
-                                    host=host.clone()
-                                    message="The connection to this host dropped, so this conversation could not be loaded.".to_owned()
-                                />
-                            }.into_any();
-                        }
-                        // KNOWN RESIDUAL: a host that stays `Connected` and simply
-                        // never answers `LoadAgent` — and never errors — leaves
-                        // this spinner running with no time bound. Every
-                        // *transport* path out is now covered (rejected send,
-                        // dropped connection, typed `CommandError`); what remains
-                        // needs a genuine server fault.
-                        //
-                        // Deliberately not "fixed" with a timeout here. Any
-                        // duration would be invented: too short and a slow link
-                        // shows a false failure, too long and it is theatre. The
-                        // honest fix is a server-side answer — an ack, or a
-                        // protocol-level deadline — and it is not this change.
-                        // Left visible rather than papered over.
-                        if load_pending {
-                            return view! {
-                                <div class="chat-loading" data-mobile-test="chat-loading">
-                                    <Spinner
-                                        large=true
-                                        aria_label="Loading conversation".to_string()
-                                        data_mobile_test="chat-loading-spinner"
-                                    />
-                                </div>
-                            }.into_any();
-                        }
-                        return view! {
-                            <EmptyState
-                                title="Conversation is empty"
-                                body="Send a message to get started — your turn streams in real time."
-                                icon="\u{1F4AC}"
-                                data_mobile_test="chat-empty"
-                            />
-                        }.into_any();
-                    }
-
-                    view! {
-                        <div class="chat-transcript" data-mobile-test="chat-transcript">
-                            {prior_history.clone().map(|history| {
-                                let loading = history.pending_request.is_some();
-                                view! {
-                                <div class="chat-history-collapsed" data-mobile-test="chat-history-collapsed">
-                                    <button
-                                        type="button"
-                                        class="chat-history-load-previous"
-                                        data-mobile-test="chat-load-previous"
-                                        disabled=loading
-                                        on:click=on_load_previous
-                                    >
-                                        {if loading {
-                                            "Loading earlier messages…".to_owned()
-                                        } else if history.message_count == 1 {
-                                            "Load earlier messages (1 message)".to_owned()
-                                        } else if history.message_count > 1 {
-                                            format!(
-                                                "Load earlier messages ({} messages)",
-                                                history.message_count
-                                            )
-                                        } else {
-                                            "Load earlier messages".to_owned()
-                                        }}
-                                    </button>
-                                    <p class="chat-history-collapsed-note">
-                                        "Earlier messages are available on demand."
-                                    </p>
-                                </div>
-                                }
-                            })}
-
-                            {goal.map(|goal| render_native_goal(&goal_state, &goal_owner, goal, goal_capabilities))}
-
-                            // Task list
-                            {task_list.map(|tl| {
-                                view! {
-                                    <div class="task-list-card" data-mobile-test="chat-task-list">
-                                        {tl.tasks.into_iter().map(|task| {
-                                            let status_icon = match task.status {
-                                                protocol::TaskStatus::Pending => "\u{25CB}",
-                                                protocol::TaskStatus::InProgress => "\u{25D4}",
-                                                protocol::TaskStatus::Completed => "\u{2713}",
-                                                protocol::TaskStatus::Failed => "\u{2717}",
-                                            };
-                                            view! {
-                                                <div class="task-item">
-                                                    <span class="task-status">{status_icon}</span>
-                                                    <span class="task-content">{task.description}</span>
-                                                </div>
-                                            }
-                                        }).collect::<Vec<_>>()}
-                                    </div>
-                                }
-                            })}
-
-                            // Messages
-                            //
-                            // `key` is this chat's map key: the agent whose stream
-                            // produced these rows, on the host that owns it. Tool
-                            // cards need that ownership to resolve child agents, and
-                            // it must travel with the row — not be read back from
-                            // `active_agent`, which is navigation state that moves the
-                            // moment the user opens another chat.
-                            {shown.into_iter().map(|row| {
-                                match row {
-                                    MobileTimelineRow::Message(entry) => {
-                                        let owner_agent_ref = key.clone();
-                                        view! {
-                                            <ChatMessageView owner_agent_ref=owner_agent_ref entry=*entry />
-                                        }.into_any()
-                                    }
-                                    MobileTimelineRow::AgentHandoff(handoff) => view! { <AgentHandoffView owner_agent_ref=key.clone() handoff=handoff /> }.into_any(),
-                                    MobileTimelineRow::RestartRecovery(phase) => view! { <div class="chat-card chat-card-system">{phase.notice_text()}</div> }.into_any(),
-                                        MobileTimelineRow::ContextCompaction(event) => view! {
-                                        <ContextCompactionMarkerView event=event />
-                                    }.into_any(),
-                                }
-                            }).collect::<Vec<_>>()}
-
-                            // Streaming message
-                            {streaming.map(|s| {
-                                // Same ownership rule as the completed rows above:
-                                // the in-flight tool cards belong to the stream that
-                                // is producing them, not to whatever chat the user
-                                // happens to be looking at by the time they resolve.
-                                let streaming_key = key.clone();
-                                let text = s.text;
-                                let reasoning = s.reasoning;
-                                let tool_requests = s.tool_requests;
-                                let model = s.model.unwrap_or_default();
-                                let agent_name = s.agent_name;
-                                view! {
-                                    <div class="chat-message assistant streaming" data-mobile-test="chat-streaming">
-                                        <div class="message-header">
-                                            <span class="sender-name">{agent_name}</span>
-                                            {
-                                                let m1 = model.clone();
-                                                let m2 = model.clone();
-                                                view! {
-                                                    <Show when=move || !m1.is_empty()>
-                                                        <span class="model-badge">{m2.clone()}</span>
-                                                    </Show>
-                                                }
-                                            }
-                                        </div>
-                                        {
-                                            let r_check = reasoning.clone();
-                                            let r_render = reasoning.clone();
-                                            view! {
-                                                <Show when=move || !r_check.get().is_empty()
-                                                    fallback=|| ()
-                                                >
-                                                    {
-                                                        let r = r_render.clone();
-                                                        view! {
-                                                            <div class="reasoning-block">
-                                                                <div class="reasoning-label">"Thinking..."</div>
-                                                                <div class="reasoning-text">{move || r.get()}</div>
-                                                            </div>
-                                                        }
-                                                    }
-                                                </Show>
-                                            }
-                                        }
-                                        <StreamingMarkdown text=text paint=stream_paint />
-                                        {move || {
-                                            let tools = tool_requests.get();
-                                            if tools.is_empty() {
-                                                return view! { <div></div> }.into_any();
-                                            }
-                                            view! {
-                                                <div class="tool-cards">
-                                                    {tools.into_iter().map(|t| {
-                                                        let owner_agent_ref = streaming_key.clone();
-                                                        view! {
-                                                            <crate::components::tool_card::ToolCardView
-                                                                owner_agent_ref=owner_agent_ref
-                                                                entry=t
-                                                            />
-                                                        }
-                                                    }).collect::<Vec<_>>()}
-                                                </div>
-                                            }.into_any()
-                                        }}
-                                    </div>
-                                }
-                            })}
-
-                            // Transient events
-                            {transient.into_iter().map(|event| {
-                                match event {
-                                    crate::state::TransientEvent::GoalCompleted(goal) => view! { <div class="task-list-card" data-mobile-test="goal-completed">{format!("Goal completed: {}", goal.objective)}</div> }.into_any(),
-                                    crate::state::TransientEvent::OperationCancelled { message } => {
-                                        view! {
-                                            <div class="transient-event cancelled" data-mobile-test="chat-transient-cancelled" role="status">
-                                                <span>"Operation cancelled: "{message}</span>
-                                            </div>
-                                        }.into_any()
-                                    }
-                                    crate::state::TransientEvent::RetryAttempt { attempt, max_retries, error, .. } => {
-                                        view! {
-                                            <div class="transient-event retry" data-mobile-test="chat-transient-retry" role="status">
-                                                <span>"Retry "{attempt}"/"{max_retries}": "{error}</span>
-                                            </div>
-                                        }.into_any()
-                                    }
-                                }
-                            }).collect::<Vec<_>>()}
                         </div>
-                    }.into_any()
+                    }.into_any(),
+                    ConversationPhase::Empty => view! {
+                        <EmptyState
+                            title="Conversation is empty"
+                            body="Send a message to get started — your turn streams in real time."
+                            icon="\u{1F4AC}"
+                            data_mobile_test="chat-empty"
+                        />
+                    }.into_any(),
+                    ConversationPhase::Transcript(key) => view! {
+                        <Transcript owner_agent_ref=key stream_paint=stream_paint />
+                    }.into_any(),
                 }}
                 {move || compaction_label().map(|label| view! { <div class="chat-working-status" role="status">{label}</div> })}
                 </div>
+    }
+}
+
+/// What the conversation surface shows. Events that leave this unchanged never
+/// touch the mounted transcript.
+#[derive(Clone, PartialEq)]
+enum ConversationPhase {
+    NewChat,
+    Unavailable,
+    LoadFailed { host: LocalHostId, message: String },
+    Loading,
+    Empty,
+    Transcript(AgentRef),
+}
+
+fn conversation_phase(state: &AppState, active: Option<ActiveAgentRef>) -> ConversationPhase {
+    let Some(active) = active else {
+        // No active agent: invite the user to send the first
+        // message. The composer below is still live and will
+        // spawn a new chat on send.
+        return ConversationPhase::NewChat;
+    };
+    let key = active.as_agent_ref();
+    if matches!(
+        state.active_host_connection_status(),
+        crate::state::ConnectionStatus::Connected
+    ) && !state
+        .agents
+        .with(|agents| agents.iter().any(|agent| agent.agent_ref() == key))
+    {
+        return ConversationPhase::Unavailable;
+    }
+
+    fn has_rows<T: Send + Sync + 'static>(
+        map: RwSignal<HashMap<AgentRef, Vec<T>>>,
+        key: &AgentRef,
+    ) -> bool {
+        map.with(|m| m.get(key).is_some_and(|rows| !rows.is_empty()))
+    }
+    if has_rows(state.chat_messages, &key)
+        || has_rows(state.compaction_markers, &key)
+        || has_rows(state.restart_notices, &key)
+        || has_rows(state.agent_handoffs, &key)
+        || has_rows(state.transient_events, &key)
+        || state.session_history.with(|m| m.contains_key(&key))
+        || state.streaming_text.with(|m| m.contains_key(&key))
+        || state.task_lists.with(|m| m.contains_key(&key))
+        || state.native_goals.with(|m| m.contains_key(&key))
+    {
+        return ConversationPhase::Transcript(key);
+    }
+
+    // Distinguish "still fetching the transcript" from
+    // "loaded and genuinely empty". A load latches into
+    // `agent_load_requests` the moment it's sent and only
+    // lands in `agent_loaded` once the bootstrap snapshot
+    // arrives; the gap is where a blank flash would
+    // otherwise read as an empty conversation.
+    //
+    // The spinner needs a *terminal* state, or it spins
+    // forever: `agent_loaded` is only ever written by a
+    // successful `AgentBootstrap`, so every failure mode —
+    // a rejected send, a dropped connection, a server
+    // `CommandError` — leaves the latch set and the
+    // transcript empty.
+    //
+    // Liveness is asked of **this agent's own host**, taken
+    // from the key. Reading `active_local_host_id` instead
+    // would infer the agent's host from wherever the user is
+    // currently pointing — a different question, and one that
+    // can have a different answer.
+    let host = key.local_host_id.clone();
+    if let Some(message) = state
+        .agent_load_errors
+        .with(|errors| errors.get(&key).cloned())
+    {
+        return ConversationPhase::LoadFailed { host, message };
+    }
+    // A disconnect drops every server snapshot for this host,
+    // including the transcript and the load latch. Without
+    // this branch the emptied chat renders as "Conversation is
+    // empty", which is a lie: it is not empty, we simply no
+    // longer know what is in it. Say what actually happened,
+    // and offer the only thing that fixes it.
+    if !state.host_can_deliver(&host) {
+        return ConversationPhase::LoadFailed {
+            host,
+            message:
+                "The connection to this host dropped, so this conversation could not be loaded."
+                    .to_owned(),
+        };
+    }
+    // KNOWN RESIDUAL: a host that stays `Connected` and simply
+    // never answers `LoadAgent` — and never errors — leaves
+    // this spinner running with no time bound. Every
+    // *transport* path out is now covered (rejected send,
+    // dropped connection, typed `CommandError`); what remains
+    // needs a genuine server fault.
+    //
+    // Deliberately not "fixed" with a timeout here. Any
+    // duration would be invented: too short and a slow link
+    // shows a false failure, too long and it is theatre. The
+    // honest fix is a server-side answer — an ack, or a
+    // protocol-level deadline — and it is not this change.
+    // Left visible rather than papered over.
+    let load_pending = (state.host_reconnecting(&host)
+        || state.agent_load_requests.with(|loads| loads.contains(&key)))
+        && !state.agent_loaded.with(|loaded| loaded.contains(&key));
+    if load_pending {
+        ConversationPhase::Loading
+    } else {
+        ConversationPhase::Empty
+    }
+}
+
+// A batch prepend through <For> moves even the retained nodes, resetting
+// nested scroll offsets and losing keyboard focus. Transcript edits never
+// reorder surviving rows, so insert only new ones, working back from `end`.
+fn mount_transcript_rows<V: Render + 'static>(
+    end: web_sys::Element,
+    rows: impl Fn() -> Vec<MobileTimelineRow> + 'static,
+    render: impl Fn(MobileTimelineRow) -> V + 'static,
+) {
+    type Mounted<S> = HashMap<MobileTimelineKey, OwnedViewState<S>>;
+    let Some(parent) = end.parent_element() else {
+        log::error!("cannot mount chat rows outside a transcript");
+        return;
+    };
+    let owner = Owner::new();
+    let effect = RenderEffect::new(move |previous: Option<Mounted<V::State>>| {
+        let rows = rows();
+        let mut previous = previous.unwrap_or_default();
+        let mut mounted = Mounted::<V::State>::with_capacity(rows.len());
+        let mut before = None;
+        for row in rows.into_iter().rev() {
+            let key = row.key();
+            let state = if let Some(kept) = previous.remove(&key) {
+                kept
+            } else {
+                let scope = owner.child();
+                let mut state = untrack(|| scope.with(|| OwnedView::new(render(row)).build()));
+                if let Some(next) = &before {
+                    if !mounted[next].insert_before_this(&mut state) {
+                        log::error!("cannot insert chat history before a detached row");
+                        mounted.extend(previous);
+                        return mounted;
+                    }
+                } else {
+                    state.mount(&parent, Some(&end));
+                }
+                state
+            };
+            mounted.insert(key.clone(), state);
+            before = Some(key);
+        }
+        for mut removed in previous.into_values() {
+            removed.unmount();
+        }
+        mounted
+    });
+    // Opening another chat reuses the surrounding elements, so the rows have to
+    // leave the document with their owner, before their signals are disposed.
+    let effect = LocalStorage::wrap(effect);
+    on_cleanup(move || {
+        for mut row in effect
+            .take_value()
+            .into_iter()
+            .flat_map(HashMap::into_values)
+        {
+            row.unmount();
+        }
+    });
+}
+
+/// The mounted transcript of one agent. Every section subscribes to its own
+/// data and message rows are keyed by [`ChatRowId`], so an event re-renders only
+/// what it changed and never closes something the reader opened elsewhere.
+#[component]
+fn Transcript(owner_agent_ref: AgentRef, stream_paint: Trigger) -> impl IntoView {
+    let state = expect_context::<AppState>();
+    let key = owner_agent_ref;
+    let prior_history: Memo<Option<SessionHistoryState>> = Memo::new({
+        let session_history = state.session_history;
+        let key = key.clone();
+        move |_| session_history.with(|m| m.get(&key).cloned())
+    });
+    let goal = Memo::new({
+        let state = state.clone();
+        let key = key.clone();
+        move |_| {
+            let goal = state.native_goals.with(|m| m.get(&key).cloned())?;
+            Some((goal, state.goal_capabilities.with(|m| m.get(&key).cloned())))
+        }
+    });
+    let rows = Memo::new({
+        let state = state.clone();
+        let key = key.clone();
+        move |_| timeline_rows(&state, &key)
+    });
+    let task_lists = state.task_lists;
+    let task_key = key.clone();
+    let transient_events = state.transient_events;
+    let transient_key = key.clone();
+    let goal_state = state.clone();
+    let goal_owner = key.clone();
+
+    let load_state = state;
+    let load_key = key.clone();
+    let on_load_previous = move |_| {
+        let Some(history) = prior_history.get_untracked() else {
+            return;
+        };
+        if history.pending_request.is_some() {
+            return;
+        }
+        let stream = load_state.agents.with_untracked(|agents| {
+            agents
+                .iter()
+                .find(|agent| agent.agent_ref() == load_key)
+                .map(|agent| agent.instance_stream.clone())
+        });
+        let Some(stream) = stream else {
+            log::error!(
+                "load_previous_history: active agent stream missing host={} agent_id={}",
+                load_key.local_host_id,
+                load_key.agent_id
+            );
+            return;
+        };
+        let request_id = load_state.next_history_page_request_id();
+        let pending_request = PendingSessionHistoryRequest {
+            request_id: request_id.clone(),
+            before_seq: history.oldest_seq,
+        };
+        load_state.session_history.update(|map| {
+            if let Some(history) = map.get_mut(&load_key) {
+                history.pending_request = Some(pending_request);
+            }
+        });
+        let state_for_error = load_state.clone();
+        let key_for_send = load_key.clone();
+        spawn_local(async move {
+            let payload = protocol::FetchSessionHistoryPayload {
+                agent_id: key_for_send.agent_id.clone(),
+                request_id: request_id.clone(),
+                before_seq: history.oldest_seq,
+                limit: SESSION_HISTORY_PAGE_LIMIT,
+            };
+            if let Err(error) = crate::send::send_frame(
+                &key_for_send.local_host_id,
+                stream,
+                protocol::FrameKind::FetchSessionHistory,
+                &payload,
+            )
+            .await
+            {
+                log::error!("failed to send fetch_session_history: {error}");
+                state_for_error.session_history.update(|map| {
+                    if let Some(history) = map.get_mut(&key_for_send)
+                        && history
+                            .pending_request
+                            .as_ref()
+                            .is_some_and(|pending| pending.request_id == request_id)
+                    {
+                        history.pending_request = None;
+                    }
+                });
+            }
+        });
+    };
+
+    let rows_end = NodeRef::<leptos::html::Span>::new();
+    let key = StoredValue::new(key);
+    rows_end.on_load(move |end| {
+        mount_transcript_rows(
+            end.into(),
+            move || rows.get(),
+            move |row| match row {
+                MobileTimelineRow::Message(row_id) => view! {
+                    <ChatMessageView
+                        owner_agent_ref=key.get_value()
+                        row_id=row_id
+                        stream_paint=stream_paint
+                    />
+                }
+                .into_any(),
+                MobileTimelineRow::AgentHandoff { handoff, .. } => view! {
+                    <AgentHandoffView owner_agent_ref=key.get_value() handoff=handoff />
+                }
+                .into_any(),
+                MobileTimelineRow::RestartRecovery { text, .. } => view! {
+                    <div class="chat-card chat-card-system">{text}</div>
+                }
+                .into_any(),
+                MobileTimelineRow::ContextCompaction(event) => view! {
+                    <ContextCompactionMarkerView event=event />
+                }
+                .into_any(),
+            },
+        );
+    });
+
+    view! {
+        <div class="chat-transcript" data-mobile-test="chat-transcript">
+            {move || prior_history.get().map(|history| {
+                let loading = history.pending_request.is_some();
+                view! {
+                <div class="chat-history-collapsed" data-mobile-test="chat-history-collapsed">
+                    <button
+                        type="button"
+                        class="chat-history-load-previous"
+                        data-mobile-test="chat-load-previous"
+                        disabled=loading
+                        on:click=on_load_previous.clone()
+                    >
+                        {if loading {
+                            "Loading earlier messages…".to_owned()
+                        } else if history.message_count == 1 {
+                            "Load earlier messages (1 message)".to_owned()
+                        } else if history.message_count > 1 {
+                            format!(
+                                "Load earlier messages ({} messages)",
+                                history.message_count
+                            )
+                        } else {
+                            "Load earlier messages".to_owned()
+                        }}
+                    </button>
+                    <p class="chat-history-collapsed-note">
+                        "Earlier messages are available on demand."
+                    </p>
+                </div>
+                }
+            })}
+
+            {move || goal.get().map(|(goal, capabilities)| {
+                render_native_goal(&goal_state, &goal_owner, goal, capabilities)
+            })}
+
+            // Task list
+            {move || task_lists.with(|m| m.get(&task_key).cloned()).map(|tl| {
+                view! {
+                    <div class="task-list-card" data-mobile-test="chat-task-list">
+                        {tl.tasks.into_iter().map(|task| {
+                            let status_icon = match task.status {
+                                protocol::TaskStatus::Pending => "\u{25CB}",
+                                protocol::TaskStatus::InProgress => "\u{25D4}",
+                                protocol::TaskStatus::Completed => "\u{2713}",
+                                protocol::TaskStatus::Failed => "\u{2717}",
+                            };
+                            view! {
+                                <div class="task-item">
+                                    <span class="task-status">{status_icon}</span>
+                                    <span class="task-content">{task.description}</span>
+                                </div>
+                            }
+                        }).collect::<Vec<_>>()}
+                    </div>
+                }
+            })}
+
+            // Messages
+            //
+            // `key` is this chat's map key: the agent whose stream
+            // produced these rows, on the host that owns it. Tool
+            // cards need that ownership to resolve child agents, and
+            // it must travel with the row — not be read back from
+            // `active_agent`, which is navigation state that moves the
+            // moment the user opens another chat.
+            <span hidden=true node_ref=rows_end></span>
+
+            // Transient events
+            {move || transient_events.with(|m| m.get(&transient_key).cloned().unwrap_or_default()).into_iter().map(|event| {
+                match event {
+                    crate::state::TransientEvent::GoalCompleted(goal) => view! { <div class="task-list-card" data-mobile-test="goal-completed">{format!("Goal completed: {}", goal.objective)}</div> }.into_any(),
+                    crate::state::TransientEvent::OperationCancelled { message } => {
+                        view! {
+                            <div class="transient-event cancelled" data-mobile-test="chat-transient-cancelled" role="status">
+                                <span>"Operation cancelled: "{message}</span>
+                            </div>
+                        }.into_any()
+                    }
+                    crate::state::TransientEvent::RetryAttempt { attempt, max_retries, error, .. } => {
+                        view! {
+                            <div class="transient-event retry" data-mobile-test="chat-transient-retry" role="status">
+                                <span>"Retry "{attempt}"/"{max_retries}": "{error}</span>
+                            </div>
+                        }.into_any()
+                    }
+                }
+            }).collect::<Vec<_>>()}
+        </div>
     }
 }
 
@@ -1482,7 +1607,9 @@ fn NativeParentConversation() -> impl IntoView {
 
 fn track_active_chat_content(state: &AppState, key: &AgentRef, stream_paint: Trigger) {
     state.chat_messages.with(|m| {
-        let _ = m.get(key).map_or(0, Vec::len);
+        for entry in m.get(key).into_iter().flatten() {
+            entry.tool_requests.track();
+        }
     });
     state.compaction_markers.with(|m| {
         let _ = m.get(key).map_or(0, Vec::len);
@@ -1519,7 +1646,7 @@ fn render_native_goal(
     owner: &crate::state::AgentRef,
     goal: protocol::NativeGoal,
     capabilities: Option<protocol::GoalCapabilities>,
-) -> impl IntoView {
+) -> impl IntoView + use<> {
     let status = match goal.status {
         protocol::GoalStatus::Active => "Active",
         protocol::GoalStatus::Paused => "Paused",
@@ -1633,23 +1760,20 @@ mod wasm_tests {
     }
 
     fn make_message(sender: MessageSender, content: &str) -> ChatMessageEntry {
-        ChatMessageEntry {
-            message: ChatMessage {
-                inline_images: Vec::new(),
-                origin: None,
-                message_id: None,
-                timestamp: 0,
-                sender,
-                content: content.to_owned(),
-                reasoning: None,
-                tool_calls: Vec::new(),
-                model_info: None,
-                token_usage: None,
-                context_breakdown: None,
-                images: None,
-            },
-            tool_requests: Vec::new(),
-        }
+        ChatMessageEntry::new(ChatMessage {
+            inline_images: Vec::new(),
+            origin: None,
+            message_id: None,
+            timestamp: 0,
+            sender,
+            content: content.to_owned(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            model_info: None,
+            token_usage: None,
+            context_breakdown: None,
+            images: None,
+        })
     }
 
     async fn settle_autoscroll() {
@@ -3169,6 +3293,278 @@ mod wasm_tests {
         container.remove();
     }
 
+    /// Everything a reader can open stays open, and an output box keeps its
+    /// scroll offset, while the conversation carries on around it.
+    #[wasm_bindgen_test]
+    async fn opened_sections_survive_every_later_event() {
+        crate::components::test_styles::ensure_styles_loaded();
+        let container = make_container();
+        let (state, _mount) = mount_active_chat(container.clone());
+        state
+            .tool_output_mode
+            .set(crate::state::ToolOutputMode::Summary);
+        let owner = state.active_agent.get_untracked().unwrap().as_agent_ref();
+        let host = owner.local_host_id.clone();
+        crate::dispatch::reset_inbound_seq_for_host(&host);
+        let seq = Cell::new(0_u64);
+        let send = |event: protocol::ChatEvent| {
+            let envelope = protocol::Envelope::from_payload(
+                StreamPath("stream/1".to_owned()),
+                protocol::FrameKind::ChatEvent,
+                seq.replace(seq.get() + 1),
+                &event,
+            )
+            .unwrap();
+            crate::dispatch::dispatch_envelope(&state, &host, envelope);
+        };
+        let assistant = || MessageSender::Assistant {
+            agent: "Coder".to_owned(),
+        };
+        let usage = |tokens: u64| protocol::TokenUsage {
+            input_tokens: tokens,
+            output_tokens: tokens,
+            ..Default::default()
+        };
+        let tool = |id: &str, tool_type: protocol::ToolRequestType| {
+            protocol::ChatEvent::ToolRequest(protocol::ToolRequest {
+                tool_call_id: id.to_owned(),
+                tool_name: id.to_owned(),
+                tool_type,
+            })
+        };
+        let completed = |id: &str, result: protocol::ToolExecutionResult| {
+            protocol::ChatEvent::ToolExecutionCompleted(protocol::ToolExecutionCompletedData {
+                tool_call_id: id.to_owned(),
+                outcome: protocol::ToolExecutionOutcome::Succeeded { result },
+            })
+        };
+        let run = |command: &str| protocol::ToolRequestType::RunCommand {
+            command: command.to_owned(),
+            working_directory: String::new(),
+        };
+        let output = || protocol::ToolExecutionResult::NativeContent {
+            text: "output line\n".repeat(200),
+            images: Vec::new(),
+        };
+        let find = |selector: &str| container.query_selector(selector).unwrap();
+        let open = |selector: &str| {
+            let summary = find(&format!("{selector} > summary"))
+                .unwrap_or_else(|| panic!("nothing to open at {selector}"));
+            summary.dyn_into::<HtmlElement>().unwrap().click();
+        };
+        const MESSAGE: &str = "[data-mobile-test='send-message-disclosure']";
+        const RESULT: &str = "[data-mobile-test='tool-card-result']";
+        const REASONING: &str = "[data-mobile-test='chat-message-reasoning']";
+
+        // Opened while the reply is still streaming.
+        send(protocol::ChatEvent::StreamStart(
+            protocol::StreamStartData {
+                agent: "Coder".to_owned(),
+                model: None,
+            },
+        ));
+        send(tool("finished", run("cat log")));
+        send(completed("finished", output()));
+        send(tool(
+            "notify",
+            protocol::ToolRequestType::TydeSendAgentMessage {
+                agent_id: AgentId("agent-2".to_owned()),
+                message: "Please take a look".to_owned(),
+                interrupt: false,
+            },
+        ));
+        settle_autoscroll().await;
+        open(MESSAGE);
+        open(RESULT);
+        settle_autoscroll().await;
+        let output_box = find(&format!("{RESULT} pre")).expect("opened tool output");
+        output_box.set_scroll_top(120);
+        assert_eq!(output_box.scroll_top(), 120);
+
+        let mut expected = vec![MESSAGE, RESULT];
+        let assert_intact = |expected: &[&str], after: &str| {
+            for selector in expected {
+                let details = find(selector)
+                    .unwrap_or_else(|| panic!("{selector} disappeared after {after}"))
+                    .dyn_into::<web_sys::HtmlDetailsElement>()
+                    .unwrap();
+                assert!(details.open(), "{selector} closed after {after}");
+            }
+            assert_eq!(
+                find(&format!("{RESULT} pre")).unwrap().scroll_top(),
+                120,
+                "tool output lost its place after {after}"
+            );
+        };
+
+        send(completed(
+            "notify",
+            protocol::ToolExecutionResult::TydeSendAgentMessage,
+        ));
+        settle_autoscroll().await;
+        assert_intact(&expected, "its own tool call completing");
+
+        let mut reply = make_message(assistant(), "The reply").message;
+        reply.message_id = Some(protocol::ChatMessageId("reply".to_owned()));
+        reply.reasoning = Some(protocol::ReasoningData {
+            text: "Considering the options".to_owned(),
+            tokens: None,
+            signature: None,
+            blob: None,
+        });
+        reply.token_usage = Some(protocol::MessageTokenUsage::request_and_turn_known(
+            usage(10),
+            usage(20),
+        ));
+        send(protocol::ChatEvent::StreamEnd(protocol::StreamEndData {
+            message: reply,
+        }));
+        settle_autoscroll().await;
+        assert_intact(&expected, "the reply completing");
+
+        open(REASONING);
+        expected.push(REASONING);
+        find("[data-mobile-test='chat-message-token-toggle']")
+            .unwrap()
+            .dyn_into::<HtmlElement>()
+            .unwrap()
+            .click();
+        settle_autoscroll().await;
+
+        let elsewhere = AgentRef {
+            local_host_id: host.clone(),
+            agent_id: AgentId("agent-2".to_owned()),
+        };
+        let history_request = state.next_history_page_request_id();
+        let steps: Vec<(&str, Box<dyn Fn() + '_>)> = vec![
+            (
+                "late token usage",
+                Box::new(|| {
+                    send(protocol::ChatEvent::MessageMetadataUpdated(
+                        protocol::MessageMetadataUpdateData {
+                            message_id: protocol::ChatMessageId("reply".to_owned()),
+                            model_info: Some(protocol::ModelInfo {
+                                model: "late-model".to_owned(),
+                            }),
+                            token_usage: Some(protocol::MessageTokenUsage::request_and_turn_known(
+                                usage(30),
+                                usage(40),
+                            )),
+                            context_breakdown: None,
+                        },
+                    ))
+                }),
+            ),
+            (
+                "another tool call",
+                Box::new(|| send(tool("later", run("ls")))),
+            ),
+            (
+                "that call's result",
+                Box::new(|| send(completed("later", output()))),
+            ),
+            (
+                "a task update",
+                Box::new(|| {
+                    send(protocol::ChatEvent::TaskUpdate(protocol::TaskList {
+                        title: "Tasks".to_owned(),
+                        tasks: Vec::new(),
+                    }))
+                }),
+            ),
+            (
+                "a new streamed reply",
+                Box::new(|| {
+                    send(protocol::ChatEvent::StreamStart(
+                        protocol::StreamStartData {
+                            agent: "Coder".to_owned(),
+                            model: None,
+                        },
+                    ));
+                    send(protocol::ChatEvent::StreamDelta(
+                        protocol::StreamTextDeltaData {
+                            text: "Next".to_owned(),
+                        },
+                    ));
+                }),
+            ),
+            (
+                "a new message",
+                Box::new(|| {
+                    send(protocol::ChatEvent::MessageAdded(
+                        make_message(MessageSender::User, "Follow-up").message,
+                    ))
+                }),
+            ),
+            (
+                "another agent's message",
+                Box::new(|| {
+                    state.push_chat_message_entry(
+                        &elsewhere,
+                        make_message(MessageSender::User, "Elsewhere"),
+                    )
+                }),
+            ),
+            (
+                "earlier history loading",
+                Box::new(|| {
+                    state.session_history.update(|map| {
+                        map.insert(
+                            owner.clone(),
+                            SessionHistoryState {
+                                message_count: 1,
+                                oldest_seq: None,
+                                has_more_before: true,
+                                pending_request: Some(PendingSessionHistoryRequest {
+                                    request_id: history_request.clone(),
+                                    before_seq: None,
+                                }),
+                            },
+                        );
+                    });
+                    let envelope = protocol::Envelope::from_payload(
+                        StreamPath("stream/1".to_owned()),
+                        protocol::FrameKind::SessionHistory,
+                        seq.replace(seq.get() + 1),
+                        &protocol::SessionHistoryPayload {
+                            agent_id: owner.agent_id.clone(),
+                            request_id: history_request.clone(),
+                            request_before_seq: None,
+                            events: vec![protocol::ChatEvent::MessageAdded(
+                                make_message(MessageSender::User, "Earlier question").message,
+                            )],
+                            has_more_before: false,
+                            oldest_seq: Some(1),
+                        },
+                    )
+                    .unwrap();
+                    crate::dispatch::dispatch_envelope(&state, &host, envelope);
+                }),
+            ),
+        ];
+        for (after, step) in &steps {
+            step();
+            settle_autoscroll().await;
+            assert_intact(&expected, after);
+            assert!(
+                find("[data-mobile-test='chat-message-token-details']").is_some(),
+                "token details closed after {after}"
+            );
+        }
+
+        let text = container.text_content().unwrap();
+        for updated in ["late-model", "in:30", "in:40"] {
+            assert!(text.contains(updated), "missing {updated}");
+        }
+        let order: Vec<_> = ["Earlier question", "The reply", "Follow-up", "Next"]
+            .iter()
+            .map(|part| text.find(part).unwrap_or_else(|| panic!("missing {part}")))
+            .collect();
+        assert!(order.is_sorted(), "transcript out of order: {order:?}");
+        drop(steps);
+        container.remove();
+    }
+
     #[wasm_bindgen_test]
     async fn active_stream_shows_reasoning_and_highlights_code_like_completed_replies() {
         const CODE: &str = "fn draw() {\n    let tag = \"<img src=x> & λ\";\n}\n";
@@ -3210,6 +3606,7 @@ mod wasm_tests {
             streams.insert(
                 agent_ref,
                 StreamingState {
+                    row_id: crate::state::ChatRowId::next(),
                     agent_name: "codex".to_owned(),
                     model: Some("gpt-test".to_owned()),
                     text: text.clone(),
@@ -3882,13 +4279,13 @@ mod wasm_tests {
             let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1200' height='900'><rect width='1200' height='900' fill='{fill}'/></svg>");
             protocol::ImageData { media_type: "image/svg+xml".to_owned(), data: web_sys::window().unwrap().btoa(&svg).unwrap() }
         }).collect::<Vec<_>>();
-        let mut output = make_message(
+        let output = make_message(
             MessageSender::Assistant {
                 agent: "Coder".to_owned(),
             },
             "Your images",
         );
-        output.tool_requests.push(ToolRequestEntry {
+        output.tool_requests.write().push(ToolRequestEntry {
             tool_name: "generate_image".to_owned(),
             request: ToolRequest {
                 tool_call_id: "generated-images".to_owned(),
@@ -5686,6 +6083,13 @@ mod wasm_tests {
         );
         open_button().expect("typed Open agent action").click();
         next_tick().await;
+        assert!(
+            !container
+                .text_content()
+                .unwrap()
+                .contains("Open agent in Approved project"),
+            "opening another chat must take the previous one's rows off screen"
+        );
         assert!(
             container
                 .text_content()
