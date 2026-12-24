@@ -265,6 +265,7 @@ impl Backend for MuseBackend {
             BackendCapability::Interrupt,
             BackendCapability::BackgroundTasks,
             BackendCapability::InterruptCancelsOwnedBackgroundCommands,
+            BackendCapability::InterruptPreservesNativeChildren,
             BackendCapability::CancelsBackgroundTasks,
             BackendCapability::SessionSettings,
             BackendCapability::StartupMcpServers,

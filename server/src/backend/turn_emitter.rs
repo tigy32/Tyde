@@ -322,11 +322,18 @@ impl TurnEmitter {
     }
 
     pub fn cancel_pending_foreground_tools(&self, message: &str) {
+        self.cancel_pending_foreground_tools_except(message, &[]);
+    }
+
+    pub(crate) fn cancel_pending_foreground_tools_except(&self, message: &str, spared: &[String]) {
         let mut state = self.lock();
         let pending = state
             .open_tool_requests
             .iter()
-            .filter(|(_, request)| request.execution_mode == ToolExecutionMode::Foreground)
+            .filter(|(tool_call_id, request)| {
+                request.execution_mode == ToolExecutionMode::Foreground
+                    && !spared.contains(tool_call_id)
+            })
             .map(|(tool_call_id, _)| tool_call_id.clone())
             .collect::<Vec<_>>();
         for tool_call_id in pending {

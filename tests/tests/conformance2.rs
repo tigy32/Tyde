@@ -284,8 +284,8 @@ macro_rules! conformance2_scenario {
                     Profile::new(&[], &[])
                 } else {
                     Profile::new(
-                        &["gemini-3.8-flash"],
-                        &[("model", "gemini-3.8-flash"), ("reasoning_effort", "low")],
+                        &["gemini-4-hydrogen"],
+                        &[("model", "gemini-4-hydrogen"), ("reasoning_effort", "low")],
                     )
                 }
             );
@@ -12002,6 +12002,436 @@ async fn real_native_child_followup_after_parent_interrupt<B: Backend>(host: &mu
             .len(),
         1,
         "duplicate launch metadata must not retry a rejected registration"
+    );
+}
+
+conformance2_scenario!(
+    real_interrupt_spares_awaited_native_child,
+    [BackendCapability::InterruptPreservesNativeChildren]
+);
+conformance2_scenario!(
+    real_interrupt_spares_background_native_child,
+    [
+        BackendCapability::InterruptPreservesNativeChildren,
+        BackendCapability::BackgroundSubagents
+    ]
+);
+
+const CHILD_STARTED_FIFO: &str = "spared-child-started.fifo";
+const CHILD_RELEASE_FIFO: &str = "spared-child-release.fifo";
+const PARENT_HOLD_FIFO: &str = "spared-parent-hold.fifo";
+const CHILD_PROOF_FILE: &str = "spared-child-proof.txt";
+
+async fn real_interrupt_spares_awaited_native_child<B: Backend>(host: &mut Harness<B>) {
+    let payload = unique_payload();
+    let task = spared_child_task(host.workspace(), &payload);
+    let prompt = match host.backend() {
+        BackendKind::Claude => format!(
+            "Use the Agent tool exactly once with run_in_background false. Its prompt must be the \
+             entire BEGIN CHILD TASK block verbatim; do not perform that block yourself. Use no \
+             other tool. Wait for its result, then reply PARENT_DONE. BEGIN CHILD TASK\n{task}\n\
+             END CHILD TASK"
+        ),
+        BackendKind::Hermes => format!(
+            "Use Hermes's native delegate_task exactly once with one task in its tasks list. The \
+             task goal must be the entire BEGIN CHILD TASK block verbatim; do not perform that \
+             block yourself. It returns immediately. Then, in this same turn, run exactly `head \
+             -n 1 {}` as one foreground terminal command and wait for it to exit. BEGIN CHILD \
+             TASK\n{task}\nEND CHILD TASK",
+            host.workspace().join(PARENT_HOLD_FIFO).display()
+        ),
+        backend => native_relay_child_prompt(backend, &task, "PARENT_DONE"),
+    };
+    interrupt_spares_native_child(host, &prompt, &payload).await;
+}
+
+async fn real_interrupt_spares_background_native_child<B: Backend>(host: &mut Harness<B>) {
+    let payload = unique_payload();
+    let task = spared_child_task(host.workspace(), &payload);
+    let launch = match host.backend() {
+        BackendKind::Claude => "Use the Agent tool exactly once with run_in_background true.",
+        BackendKind::Codex => {
+            "Use Codex's native collaboration spawn_agent tool directly exactly once. Do not use \
+             the wait tool."
+        }
+        BackendKind::Hermes => {
+            "Use Hermes's native delegate_task exactly once with one task in its tasks list."
+        }
+        _ => "Start exactly one native background subagent.",
+    };
+    let prompt = format!(
+        "{launch} The child's task must be the entire BEGIN CHILD TASK block verbatim; do not \
+         perform that block yourself, and do not wait for the child. As soon as it is launched, \
+         and in this same turn, run exactly `head -n 1 {}` as one foreground shell command and \
+         wait for it to exit. Use no other tool. BEGIN CHILD TASK\n{task}\nEND CHILD TASK",
+        host.workspace().join(PARENT_HOLD_FIFO).display()
+    );
+    interrupt_spares_native_child(host, &prompt, &payload).await;
+}
+
+fn spared_child_task(workspace: &Path, payload: &str) -> String {
+    format!(
+        "Run exactly this one shell command in the foreground and wait for it to exit: echo \
+         started > {}; head -n 1 {}; echo {payload} > {}\nIt blocks until someone else releases \
+         it; that is expected, so never cancel it, put it in the background or run it twice. After \
+         it exits, reply with exactly {payload}.",
+        workspace.join(CHILD_STARTED_FIFO).display(),
+        workspace.join(CHILD_RELEASE_FIFO).display(),
+        workspace.join(CHILD_PROOF_FILE).display(),
+    )
+}
+
+/// Cancel-and-send while a native child is mid-command: the parent stops and
+/// takes the new message, and the child still finishes its own work.
+async fn interrupt_spares_native_child<B: Backend>(
+    host: &mut Harness<B>,
+    prompt: &str,
+    payload: &str,
+) {
+    let workspace = host.workspace().to_path_buf();
+    for name in [CHILD_STARTED_FIFO, CHILD_RELEASE_FIFO, PARENT_HOLD_FIFO] {
+        let status = std::process::Command::new("mkfifo")
+            .arg(workspace.join(name))
+            .status()
+            .expect("create child handshake");
+        assert!(status.success(), "create child handshake");
+    }
+    let agent = spawn_agent(host, prompt).await;
+    let mut turn = host.turn(prompt);
+    // Held open for writing too, so it waits for the child instead of reading
+    // end-of-file, and never blocks a failing test's shutdown.
+    let started = tokio::net::unix::pipe::OpenOptions::new()
+        .read_write(true)
+        .open_receiver(workspace.join(CHILD_STARTED_FIFO))
+        .expect("open the child's start handshake");
+    loop {
+        tokio::select! {
+            ready = started.readable() => {
+                ready.expect("read the child's start handshake");
+                break;
+            }
+            event = host.next_chat_unbounded() => {
+                assert!(
+                    !matches!(event, ChatEvent::TypingStatusChanged(false)),
+                    "the parent went idle before its native child was running a command"
+                );
+                turn.push_event(event);
+            }
+        }
+    }
+
+    assert!(
+        host.backend_ref().interrupt().await,
+        "backend refused to interrupt the parent"
+    );
+    let mut cancelled = false;
+    loop {
+        let event = host.next_chat_unbounded().await;
+        cancelled |= matches!(event, ChatEvent::OperationCancelled(_));
+        let idle = matches!(event, ChatEvent::TypingStatusChanged(false));
+        turn.push_event(event);
+        if idle && cancelled {
+            break;
+        }
+    }
+    let spawn_cards = turn
+        .tool_requests()
+        .filter(|request| matches!(request.tool_type, ToolRequestType::AgentSpawn { .. }))
+        .map(|request| request.tool_call_id.clone())
+        .collect::<Vec<_>>();
+    let [spawn_card] = spawn_cards.as_slice() else {
+        panic!("the parent must launch exactly one native child: {spawn_cards:?}");
+    };
+
+    let follow_up = ask_until_marker_and_idle(
+        host,
+        &agent,
+        "Reply with exactly PARENT_STILL_HERE. Do not use any tool, and leave your child agent \
+         alone.",
+        "PARENT_STILL_HERE",
+    )
+    .await;
+    for event in follow_up.events() {
+        turn.push_event(event.clone());
+    }
+    assert!(
+        !workspace.join(CHILD_PROOF_FILE).exists(),
+        "the child must still be held by the harness"
+    );
+    // Opening the writer needs a live reader, so a killed command fails here
+    // instead of blocking the harness.
+    let release = tokio::net::unix::pipe::OpenOptions::new()
+        .open_sender(workspace.join(CHILD_RELEASE_FIFO))
+        .unwrap_or_else(|error| {
+            panic!(
+                "{}: interrupting the parent also killed its native child's command: {error}",
+                turn.label()
+            )
+        });
+    release.writable().await.expect("child release handshake");
+    release
+        .try_write(b"release\n")
+        .expect("release the child's command");
+    drop(release);
+
+    let [child] = host
+        .observer
+        .completed_children(1)
+        .await
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("completed_children asserts the count"));
+    assert!(
+        child.events.iter().any(|event| match event {
+            ChatEvent::StreamEnd(end) => end.message.content.contains(payload),
+            ChatEvent::MessageAdded(message) =>
+                matches!(message.sender, MessageSender::Assistant { .. })
+                    && message.content.contains(payload),
+            _ => false,
+        }),
+        "{}: interrupting the parent also stopped its native child, which never finished its task",
+        turn.label()
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(CHILD_PROOF_FILE))
+            .expect("the child's command wrote its proof")
+            .trim(),
+        payload
+    );
+    while !turn
+        .tool_completions()
+        .any(|completion| completion.tool_call_id == *spawn_card)
+    {
+        let event = host.next_chat_unbounded().await;
+        turn.push_event(event);
+    }
+    let outcomes = turn
+        .tool_completions()
+        .filter(|completion| completion.tool_call_id == *spawn_card)
+        .map(|completion| &completion.outcome)
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [ToolExecutionOutcome::Succeeded { .. }]
+        ),
+        "{}: the surviving child's card must succeed exactly once: {outcomes:?}",
+        turn.label()
+    );
+}
+
+conformance2_scenario!(
+    real_background_child_stop,
+    [BackendCapability::CancelsBackgroundSubagents]
+);
+conformance2_scenario!(
+    real_workflow_stop,
+    [
+        BackendCapability::CancelsBackgroundSubagents,
+        BackendCapability::WorkflowProgress
+    ]
+);
+
+conformance2_scenario!(
+    real_workflow_ends_with_its_process,
+    [
+        BackendCapability::CancelsBackgroundSubagents,
+        BackendCapability::WorkflowProgress,
+        BackendCapability::SessionSettings
+    ]
+);
+
+async fn real_background_child_stop<B: Backend>(host: &mut Harness<B>) {
+    let task = stopped_child_task(host.workspace());
+    let prompt = format!(
+        "Start exactly one native background subagent. Its task must be the entire BEGIN CHILD \
+         TASK block verbatim; do not perform that block yourself. As soon as it is launched, end \
+         your turn with the reply LAUNCHED. BEGIN CHILD TASK\n{task}\nEND CHILD TASK"
+    );
+    stop_delegated_work(host, &prompt, |progress| {
+        matches!(progress, ToolProgressUpdate::SubAgent(_))
+    })
+    .await;
+}
+
+async fn real_workflow_stop<B: Backend>(host: &mut Harness<B>) {
+    let prompt = stopped_workflow_prompt(host.workspace());
+    stop_delegated_work(host, &prompt, |progress| {
+        matches!(progress, ToolProgressUpdate::Workflow(_))
+    })
+    .await;
+}
+
+/// New launch settings replace an idle agent's process, and nothing runs its
+/// workflow any more: the card has to say so and stop offering Stop.
+async fn real_workflow_ends_with_its_process<B: Backend>(host: &mut Harness<B>) {
+    let prompt = stopped_workflow_prompt(host.workspace());
+    let work = start_delegated_work(host, &prompt, |progress| {
+        matches!(progress, ToolProgressUpdate::Workflow(_))
+    })
+    .await;
+    set_session_setting(host, &work.agent, "reasoning_effort", "medium").await;
+    send_prompt(
+        host,
+        &work.agent,
+        "Reply with exactly REPLACED. Do not use any tool.",
+    )
+    .await;
+    await_delegated_end(host, &work.card).await;
+    // The command may outlive the replaced process; do not leave it behind.
+    use std::os::unix::fs::OpenOptionsExt as _;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(host.workspace().join(CHILD_RELEASE_FIFO))
+    {
+        Ok(mut release) => std::io::Write::write_all(&mut release, b"release\n")
+            .expect("release the workflow's command"),
+        Err(error) => assert_eq!(
+            error.raw_os_error(),
+            Some(libc::ENXIO),
+            "release the workflow's command: {error}"
+        ),
+    }
+}
+
+fn stopped_workflow_prompt(workspace: &Path) -> String {
+    let script = format!(
+        "export const meta = {{ name: 'tyde_stop', description: 'stop probe', phases: [{{ title: \
+         'Probe' }}] }}\nphase('Probe')\nawait agent({})\nreturn 'ok'",
+        serde_json::to_string(&stopped_child_task(workspace))
+            .expect("quote the workflow agent's task")
+    );
+    format!(
+        "Use your native workflow tool exactly once, passing this script verbatim and changing \
+         nothing in it. As soon as it is launched, end your turn with the reply LAUNCHED.\n\n\
+         {script}"
+    )
+}
+
+/// The command holds the start handshake open for as long as it lives.
+fn stopped_child_task(workspace: &Path) -> String {
+    format!(
+        "Run exactly this one shell command in the foreground and wait for it to exit: {{ echo \
+         started; head -n 1 {}; }} > {}\nIt blocks until someone else releases it; that is \
+         expected, so never cancel it, put it in the background or run it twice. After it exits, \
+         reply with exactly CHILD_RELEASED.",
+        workspace.join(CHILD_RELEASE_FIFO).display(),
+        workspace.join(CHILD_STARTED_FIFO).display(),
+    )
+}
+
+struct DelegatedWork {
+    agent: Agent,
+    /// The card that offers to stop the run.
+    card: String,
+    /// Reaches end-of-file once the run's command is gone.
+    command: tokio::net::unix::pipe::Receiver,
+}
+
+/// Delegates `prompt`'s work and returns once its command is running, its card
+/// can be stopped and the parent is idle.
+async fn start_delegated_work<B: Backend>(
+    host: &mut Harness<B>,
+    prompt: &str,
+    is_target: fn(&ToolProgressUpdate) -> bool,
+) -> DelegatedWork {
+    let workspace = host.workspace().to_path_buf();
+    for name in [CHILD_STARTED_FIFO, CHILD_RELEASE_FIFO] {
+        let status = std::process::Command::new("mkfifo")
+            .arg(workspace.join(name))
+            .status()
+            .expect("create child handshake");
+        assert!(status.success(), "create child handshake");
+    }
+    let started = tokio::net::unix::pipe::OpenOptions::new()
+        .read_write(true)
+        .open_receiver(workspace.join(CHILD_STARTED_FIFO))
+        .expect("open the child's start handshake");
+    let agent = spawn_agent(host, prompt).await;
+    let mut running = false;
+    let mut idle = false;
+    let mut card = None;
+    while !running || !idle || card.is_none() {
+        tokio::select! {
+            ready = started.readable(), if !running => {
+                ready.expect("read the child's start handshake");
+                running = true;
+            }
+            event = host.next_chat_unbounded() => {
+                if let ChatEvent::TypingStatusChanged(typing) = event {
+                    idle = !typing;
+                }
+                if let ChatEvent::ToolProgress(progress) = &event
+                    && progress.cancellable
+                    && is_target(&progress.update)
+                {
+                    card = Some(progress.tool_call_id.clone());
+                }
+            }
+        }
+    }
+    let card = card.expect("the loop waits for a stoppable card");
+    // Hand over to a read-only end, which closes once the command is gone.
+    let command = tokio::net::unix::pipe::OpenOptions::new()
+        .open_receiver(workspace.join(CHILD_STARTED_FIFO))
+        .expect("watch the child's command");
+    drop(started);
+    DelegatedWork {
+        agent,
+        card,
+        command,
+    }
+}
+
+async fn stop_delegated_work<B: Backend>(
+    host: &mut Harness<B>,
+    prompt: &str,
+    is_target: fn(&ToolProgressUpdate) -> bool,
+) {
+    let mut work = start_delegated_work(host, prompt, is_target).await;
+    cancel_background_task(host, &work.agent, &work.card).await;
+    await_delegated_end(host, &work.card).await;
+    assert_command_died(&mut work.command).await;
+    ask_until_marker_and_idle(
+        host,
+        &work.agent,
+        "Reply with exactly STOP_FOLLOWUP. Do not use any tool.",
+        "STOP_FOLLOWUP",
+    )
+    .await;
+}
+
+async fn await_delegated_end<B: Backend>(host: &mut Harness<B>, card: &str) {
+    loop {
+        let ChatEvent::ToolProgress(progress) = host.next_chat_unbounded().await else {
+            continue;
+        };
+        let failed = match &progress.update {
+            _ if progress.tool_call_id != card => continue,
+            ToolProgressUpdate::SubAgent(child) if child.completed => {
+                child.status == protocol::SubAgentProgressStatus::Failed
+            }
+            ToolProgressUpdate::Workflow(run)
+                if run.status != protocol::WorkflowRunStatus::Running =>
+            {
+                run.status == protocol::WorkflowRunStatus::Failed
+            }
+            _ => continue,
+        };
+        assert!(failed, "stopped work did not complete its task");
+        assert!(!progress.cancellable, "ended work must not offer Stop");
+        return;
+    }
+}
+
+async fn assert_command_died(command: &mut tokio::net::unix::pipe::Receiver) {
+    let mut output = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(command, &mut output)
+        .await
+        .expect("wait for the command to die");
+    assert_eq!(
+        output, b"started\n",
+        "the command was stopped, not released"
     );
 }
 

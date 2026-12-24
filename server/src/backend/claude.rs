@@ -86,6 +86,8 @@ struct SubAgentStream {
     /// Claude Code's native agent id (`task_id` of its `local_agent` task).
     /// A `SendMessage` resume reuses it under a new `tool_use_id`.
     native_task_id: Option<String>,
+    /// The session can stop this run on its own, by its parent's card.
+    stoppable: bool,
 }
 
 /// A finished background child whose relay stays open so a later
@@ -883,7 +885,10 @@ struct ClaudeInner {
     compaction_capability: watch::Receiver<BackendCompactionCapability>,
     task_tracker: StdMutex<ClaudeTaskTracker>,
     background_tasks: StdMutex<BackgroundTaskRegistry>,
-    native_subagent_tasks: StdMutex<HashSet<String>>,
+    /// Running `local_agent` tasks by native task id.
+    native_subagent_tasks: StdMutex<HashMap<String, NativeSubagentTask>>,
+    /// Running workflows, by the call that launched them.
+    workflow_tasks: StdMutex<HashMap<String, WorkflowTask>>,
     /// Gates the first prompt on the CLI confirming this session's skills.
     /// A `watch` rather than a one-shot because a respawn re-arms it.
     skill_readiness: watch::Sender<ClaudeSkillReadiness>,
@@ -929,7 +934,8 @@ impl ClaudeInner {
             compaction_capability,
             task_tracker: StdMutex::new(ClaudeTaskTracker::default()),
             background_tasks: StdMutex::new(BackgroundTaskRegistry::active()),
-            native_subagent_tasks: StdMutex::new(HashSet::new()),
+            native_subagent_tasks: StdMutex::new(HashMap::new()),
+            workflow_tasks: StdMutex::new(HashMap::new()),
             skill_readiness: watch::channel(ClaudeSkillReadiness::NotRequired).0,
             skill_verification_abandoned: std::sync::atomic::AtomicBool::new(false),
             pending_cli_wake: std::sync::atomic::AtomicBool::new(false),
@@ -1258,11 +1264,31 @@ struct ClaudeProcessRuntime {
     stderr_task: JoinHandle<()>,
 }
 
+struct WorkflowTask {
+    task_id: String,
+    state: WorkflowRunState,
+}
+
+enum ClaudeControlReply {
+    Caller(oneshot::Sender<Result<Value, String>>),
+    /// Asked the CLI to keep this child running past an interrupt.
+    Detach {
+        tool_use_id: String,
+    },
+}
+
+struct NativeSubagentTask {
+    tool_use_id: String,
+    /// The CLI runs it detached, so only its `task_notification` ends it: the
+    /// launching call's result, even an errored one, does not.
+    background: bool,
+}
+
 /// A caller waiting on the CLI's answer to a control request it wrote to the
 /// process of `generation`; only that process's reader may resolve it.
 struct ClaudeControlWaiter {
     generation: u64,
-    reply: oneshot::Sender<Result<Value, String>>,
+    reply: ClaudeControlReply,
 }
 
 impl ClaudeProcessRuntime {
@@ -2360,7 +2386,8 @@ struct CommittedSkillFailure {
 }
 
 impl ClaudeInner {
-    /// Stop one background command this process owns, named by its card.
+    /// Stop one background command, sub-agent or workflow this process owns,
+    /// named by its card.
     ///
     /// The CLI owns the process, so it does the killing: `stop_task` takes the
     /// task id from `task_started` and runs the same kill the model's own
@@ -2386,6 +2413,7 @@ impl ClaudeInner {
                 })
                 .map(|entry| entry.state.task_id.clone())
         };
+        let task_id = task_id.or_else(|| this.detached_native_task(tool_call_id));
         let Some(task_id) = task_id else {
             // The registry is the record of what this process owns; it saying
             // nothing means nothing is running under this card. Closing the
@@ -4361,11 +4389,7 @@ impl ClaudeInner {
                 return Err("Claude backend is shutting down".to_owned().into());
             }
         }
-        match tokio::time::timeout(
-            CLAUDE_INITIALIZE_TIMEOUT,
-            self.send_control_request_with_timeout("initialize", CLAUDE_INITIALIZE_TIMEOUT),
-        )
-        .await
+        match tokio::time::timeout(CLAUDE_INITIALIZE_TIMEOUT, self.send_initialize_request()).await
         {
             Ok(Ok(response)) => {
                 let models = response
@@ -5081,6 +5105,22 @@ impl ClaudeInner {
             .await
     }
 
+    async fn send_initialize_request(&self) -> Result<Value, String> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let request = json!({
+            "type": "control_request",
+            "request_id": request_id,
+            "request": {
+                "subtype": "initialize",
+                // Without this the CLI answers every interrupt by also killing
+                // the session's background agents and workflows.
+                "perTaskStopAffordance": true,
+            },
+        });
+        self.send_control_request_value(request_id, request, Some(CLAUDE_INITIALIZE_TIMEOUT))
+            .await
+    }
+
     async fn send_control_request_value(
         &self,
         request_id: String,
@@ -5102,7 +5142,7 @@ impl ClaudeInner {
                     waiter_id,
                     ClaudeControlWaiter {
                         generation,
-                        reply: tx,
+                        reply: ClaudeControlReply::Caller(tx),
                     },
                 );
                 Ok::<_, String>(written)
@@ -5611,10 +5651,6 @@ impl ClaudeInner {
             runtime.kill().await;
         }
         self.drain_background_tasks();
-        self.native_subagent_tasks
-            .lock()
-            .expect("Claude native subagent task mutex poisoned")
-            .clear();
     }
 
     async fn retire_process_for_replacement(&self) {
@@ -5656,10 +5692,35 @@ impl ClaudeInner {
             .expect("Claude background task mutex poisoned");
         registry.owner_active = false;
         drain_background_task_entries(&mut registry);
+        self.drain_native_tasks();
         self.background_work_active
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.pending_cli_wake
             .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Children and workflows die with the process that ran them, so nothing can
+    /// stop them by their old task ids any more.
+    fn drain_native_tasks(&self) {
+        self.native_subagent_tasks
+            .lock()
+            .expect("Claude native subagent task mutex poisoned")
+            .clear();
+        let workflows = std::mem::take(
+            &mut *self
+                .workflow_tasks
+                .lock()
+                .expect("Claude workflow task mutex poisoned"),
+        );
+        for (tool_use_id, workflow) in workflows {
+            if !self.emitter.has_known_tool_request(&tool_use_id) {
+                continue;
+            }
+            let mut state = workflow.state;
+            state.status = WorkflowRunStatus::Failed;
+            self.emitter
+                .tool_progress(&workflow_progress_data(tool_use_id, state));
+        }
     }
 
     fn activate_background_task_owner(&self) {
@@ -5701,6 +5762,46 @@ impl ClaudeInner {
             &self.emitter,
             subagent_streams,
         )
+    }
+
+    /// The running background sub-agent or workflow launched by `tool_use_id`.
+    fn detached_native_task(&self, tool_use_id: &str) -> Option<String> {
+        let subagent = self
+            .native_subagent_tasks
+            .lock()
+            .expect("Claude native subagent task mutex poisoned")
+            .iter()
+            .find(|(_, task)| task.background && task.tool_use_id == tool_use_id)
+            .map(|(task_id, _)| task_id.clone());
+        subagent.or_else(|| {
+            self.workflow_tasks
+                .lock()
+                .expect("Claude workflow task mutex poisoned")
+                .get(tool_use_id)
+                .map(|workflow| workflow.task_id.clone())
+        })
+    }
+
+    fn native_subagent_runs_in_background(&self, tool_use_id: &str) -> bool {
+        self.native_subagent_tasks
+            .lock()
+            .expect("Claude native subagent task mutex poisoned")
+            .values()
+            .any(|task| task.background && task.tool_use_id == tool_use_id)
+    }
+
+    /// Calls of this agent's own turn that are blocked on a running child. A
+    /// grandchild's call is open on its parent's emitter, not this one.
+    fn foreground_native_subagent_calls(&self) -> Vec<String> {
+        self.native_subagent_tasks
+            .lock()
+            .expect("Claude native subagent task mutex poisoned")
+            .values()
+            .filter(|task| {
+                !task.background && self.emitter.has_pending_tool_request(&task.tool_use_id)
+            })
+            .map(|task| task.tool_use_id.clone())
+            .collect()
     }
 
     async fn cancel_active_turn(self: &Arc<Self>) -> Result<(), String> {
@@ -5767,7 +5868,26 @@ impl ClaudeInner {
                 // transition as the target turn. No awaited work may move this
                 // unaddressed native interrupt onto a successor turn/process.
                 let generation = state.runtime.as_ref().map(|runtime| runtime.generation);
+                let mut detaching = Vec::new();
                 let control = state.runtime.as_ref().filter(|_| prompt_written).map(|runtime| {
+                    // The interrupt aborts whatever the turn is blocked on, so
+                    // detach blocking children first; the CLI reads these in order.
+                    detaching = inner.foreground_native_subagent_calls();
+                    for tool_use_id in &detaching {
+                        let request_id = uuid::Uuid::new_v4().to_string();
+                        // The interrupt behind it observes any write failure.
+                        drop(runtime.stdin.submit(&json!({
+                            "type": "control_request", "request_id": request_id,
+                            "request": {
+                                "subtype": "background_tasks",
+                                "tool_use_id": tool_use_id,
+                            },
+                        })));
+                        state.control_waiters.insert(request_id, ClaudeControlWaiter {
+                            generation: runtime.generation,
+                            reply: ClaudeControlReply::Detach { tool_use_id: tool_use_id.clone() },
+                        });
+                    }
                     let request_id = uuid::Uuid::new_v4().to_string();
                     let (reply, response) = oneshot::channel();
                     let generation = runtime.generation;
@@ -5776,18 +5896,20 @@ impl ClaudeInner {
                         "request": {"subtype": "interrupt"},
                     }));
                     state.control_waiters.insert(request_id.clone(), ClaudeControlWaiter {
-                        generation, reply,
+                        generation, reply: ClaudeControlReply::Caller(reply),
                     });
                     (request_id, written, response)
                 });
-                let target = (turn_id, quiesced_rx, abandoned_verification, generation, control);
+                let target = (
+                    turn_id, quiesced_rx, abandoned_verification, generation, control,
+                );
                 // Terminalize pending interactions in the same
                 // transition that marks the turn interrupted, so no
                 // answer can be written to Claude between those two
                 // lifecycle transitions.
                 inner
                     .emitter
-                    .cancel_pending_foreground_tools("Cancelled by user");
+                    .cancel_pending_foreground_tools_except("Cancelled by user", &detaching);
                 Some(target)
             })
             .await;
@@ -7709,7 +7831,7 @@ async fn read_claude_stdout_persistent(
             eprintln!("TYDE CLAUDE RAW API RETRY frame={value}");
         }
 
-        if handle_workflow_task_frame(&value, &mut workflow_runs, &inner.emitter) {
+        if handle_workflow_task_frame(&value, &mut workflow_runs, &inner) {
             sync_persistent_background_activity(&inner, &subagent_streams, &workflow_runs).await;
             continue;
         }
@@ -7861,7 +7983,7 @@ async fn read_claude_stdout_persistent(
 
         let interrupt_requested = inner.active_turn_interrupted(turn_id).await;
         if subagent_emitter.is_some() {
-            detect_subagent_completions(&value, &mut subagent_streams).await;
+            detect_subagent_completions(&value, &inner, &mut subagent_streams).await;
             sync_persistent_background_activity(&inner, &subagent_streams, &workflow_runs).await;
         }
         consume_claude_stream_value_with_interrupt(
@@ -8225,7 +8347,23 @@ async fn route_control_response(
         })
         .await;
     if let Some(waiter) = waiter {
-        let _ = waiter.reply.send(result);
+        match waiter.reply {
+            ClaudeControlReply::Caller(reply) => {
+                let _ = reply.send(result);
+            }
+            ClaudeControlReply::Detach { tool_use_id } => {
+                let detached = matches!(
+                    &result,
+                    Ok(receipt) if receipt.get("backgrounded").and_then(Value::as_bool) == Some(true)
+                );
+                // Settled here, in stdout order: a child that finished first has
+                // closed its card, and the interrupt has not closed any yet.
+                if !detached && inner.emitter.has_pending_tool_request(&tool_use_id) {
+                    tracing::error!(?result, "Claude did not detach a child from its turn");
+                    inner.emit_error("Claude stopped a running sub-agent along with this turn.");
+                }
+            }
+        }
     } else {
         tracing::debug!("Dropping unmatched Claude control_response request_id={request_id}");
     }
@@ -8863,7 +9001,9 @@ async fn fail_pending_control_waiters(inner: &ClaudeInner, process_generation: u
         })
         .await;
     for waiter in waiters.into_values() {
-        let _ = waiter.reply.send(Err(message.to_string()));
+        if let ClaudeControlReply::Caller(reply) = waiter.reply {
+            let _ = reply.send(Err(message.to_string()));
+        }
     }
 }
 
@@ -9054,7 +9194,7 @@ fn subagent_progress_data(stream: &mut SubAgentStream, completed: bool) -> ToolP
         } else {
             ToolExecutionMode::Foreground
         },
-        cancellable: false,
+        cancellable: stream.stoppable && !completed,
         update: ToolProgressUpdate::SubAgent(protocol::SubAgentProgress {
             backend_kind: None,
             agent_id: stream.agent_id.clone(),
@@ -9294,6 +9434,7 @@ fn open_subagent_stream(
         pending_terminal: None,
         pending_parent_progress: VecDeque::new(),
         native_task_id: None,
+        stoppable: false,
     };
     // Unthrottled spawn update: the Task card learns the sub-agent's id
     // (for its "Open agent" link) as soon as the agent exists.
@@ -9468,6 +9609,18 @@ fn queue_workflow_snapshot(entry: &mut WorkflowRunEntry) {
     }
 }
 
+fn workflow_progress_data(tool_call_id: String, run: WorkflowRunState) -> ToolProgressData {
+    ToolProgressData {
+        tool_call_id,
+        // The Workflow tool hands back a task id about two milliseconds
+        // after the run starts (Claude Code 2.1.220), so every snapshot
+        // but the first belongs to a card that has already closed.
+        execution_mode: ToolExecutionMode::Background,
+        cancellable: run.status == WorkflowRunStatus::Running,
+        update: ToolProgressUpdate::Workflow(run),
+    }
+}
+
 fn flush_workflow_snapshots(emitter: &TurnEmitter, entry: &mut WorkflowRunEntry) -> bool {
     let request_known = emitter.has_known_tool_request(&entry.tool_use_id);
     eprintln!(
@@ -9494,15 +9647,7 @@ fn flush_workflow_snapshots(emitter: &TurnEmitter, entry: &mut WorkflowRunEntry)
         );
     }
     for snapshot in entry.pending_snapshots.drain(..) {
-        emitter.tool_progress(&ToolProgressData {
-            tool_call_id: entry.tool_use_id.clone(),
-            // The Workflow tool hands back a task id about two milliseconds
-            // after the run starts (Claude Code 2.1.220), so every snapshot
-            // but the first belongs to a card that has already closed.
-            execution_mode: ToolExecutionMode::Background,
-            cancellable: false,
-            update: ToolProgressUpdate::Workflow(snapshot),
-        });
+        emitter.tool_progress(&workflow_progress_data(entry.tool_use_id.clone(), snapshot));
     }
     true
 }
@@ -9538,8 +9683,9 @@ fn flush_ready_workflow_snapshots(
 fn handle_workflow_task_frame(
     value: &Value,
     workflow_runs: &mut HashMap<String, WorkflowRunEntry>,
-    emitter: &TurnEmitter,
+    inner: &ClaudeInner,
 ) -> bool {
+    let emitter = inner.emitter.as_ref();
     if value.get("type").and_then(Value::as_str) != Some("system") {
         return false;
     }
@@ -9590,6 +9736,17 @@ fn handle_workflow_task_frame(
                 "CLAUDE WORKFLOW START task={} tool={} name={}",
                 task_id, entry.tool_use_id, entry.state.workflow_name
             );
+            inner
+                .workflow_tasks
+                .lock()
+                .expect("Claude workflow task mutex poisoned")
+                .insert(
+                    entry.tool_use_id.clone(),
+                    WorkflowTask {
+                        task_id: task_id.clone(),
+                        state: entry.state.clone(),
+                    },
+                );
             emit_workflow_snapshot(emitter, &mut entry);
             workflow_runs.insert(task_id, entry);
             true
@@ -9620,6 +9777,14 @@ fn handle_workflow_task_frame(
             if let Some(usage) = system.usage.as_ref() {
                 apply_workflow_usage(&mut entry.state, usage);
             }
+            if let Some(workflow) = inner
+                .workflow_tasks
+                .lock()
+                .expect("Claude workflow task mutex poisoned")
+                .get_mut(&entry.tool_use_id)
+            {
+                workflow.state = entry.state.clone();
+            }
             if transitioned || entry.last_emit.elapsed() >= WORKFLOW_PROGRESS_EMIT_INTERVAL {
                 emit_workflow_snapshot(emitter, entry);
             }
@@ -9635,12 +9800,17 @@ fn handle_workflow_task_frame(
             );
             entry.state.status = match system.status.as_deref() {
                 Some("completed") => WorkflowRunStatus::Completed,
-                Some("failed") | Some("error") => WorkflowRunStatus::Failed,
+                Some("failed" | "error" | "stopped" | "killed") => WorkflowRunStatus::Failed,
                 other => {
                     tracing::warn!("unknown workflow task_notification status: {other:?}");
                     WorkflowRunStatus::Unknown
                 }
             };
+            inner
+                .workflow_tasks
+                .lock()
+                .expect("Claude workflow task mutex poisoned")
+                .remove(&entry.tool_use_id);
             entry.state.summary = system.summary.as_deref().and_then(normalize_nonempty);
             emit_workflow_snapshot(emitter, entry);
             if entry.pending_snapshots.is_empty() {
@@ -10660,7 +10830,43 @@ fn observe_local_agent_task_usage(
             .native_subagent_tasks
             .lock()
             .expect("Claude native subagent task mutex poisoned");
-        tasks.insert(task_id.to_owned());
+        tasks.insert(
+            task_id.to_owned(),
+            NativeSubagentTask {
+                tool_use_id: tool_use_id.to_owned(),
+                background: system.is_backgrounded == Some(true),
+            },
+        );
+    }
+    let detached = match event {
+        ClaudeSystemEvent::TaskStarted => system.is_backgrounded,
+        ClaudeSystemEvent::TaskUpdated => system
+            .patch
+            .as_ref()
+            .and_then(|patch| patch.is_backgrounded),
+        _ => None,
+    };
+    if detached == Some(true)
+        && let Some(task_id) = system.task_id.as_deref()
+    {
+        let tool_use_id = inner
+            .native_subagent_tasks
+            .lock()
+            .expect("Claude native subagent task mutex poisoned")
+            .get_mut(task_id)
+            .map(|task| {
+                task.background = true;
+                task.tool_use_id.clone()
+            });
+        if let Some(tool_use_id) = tool_use_id
+            && let Some(stream) = task_stream_mut(streams, &tool_use_id)
+        {
+            stream.execution = SubAgentExecution::Background;
+            // Only the session's own cards address its process.
+            stream.stoppable = Arc::ptr_eq(&stream.parent_emitter, &inner.emitter);
+            queue_subagent_progress(stream, false);
+            flush_subagent_progress(stream);
+        }
     }
     if !matches!(
         &event,
@@ -10892,7 +11098,11 @@ fn extract_subagent_final_outcome(value: &Value) -> SubAgentFinalOutcome {
 }
 
 /// Detect tool_result events for sub-agent tools and finalize the sub-agent.
-async fn detect_subagent_completions(value: &Value, streams: &mut HashMap<String, SubAgentStream>) {
+async fn detect_subagent_completions(
+    value: &Value,
+    inner: &ClaudeInner,
+    streams: &mut HashMap<String, SubAgentStream>,
+) {
     // tool_result appears in "user" type messages with content blocks
     let msg_type = value
         .get("type")
@@ -10924,6 +11134,9 @@ async fn detect_subagent_completions(value: &Value, streams: &mut HashMap<String
             Some(id) => id,
             None => continue,
         };
+        if inner.native_subagent_runs_in_background(tool_use_id) {
+            continue;
+        }
         let failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
         // A background sub-agent's tool_result is the synthetic "launched"
         // placeholder — its real output streams *afterwards*. Keep the stream
@@ -11105,6 +11318,9 @@ fn finalize_background_subagent_completion(
             .then(|| value.get("summary").and_then(Value::as_str))
             .flatten()
             .map(str::to_owned);
+        if status != "completed" {
+            stream.execution_failed = true;
+        }
         stream.pending_terminal = Some((status.to_string(), text));
         // Only background runs report completion through task_notification.
         // A run anchored to a non-spawn call (a `SendMessage` resume) never
@@ -11782,6 +11998,13 @@ fn consume_user_tool_result(
             );
             continue;
         }
+        // The child outlives this call and its completion notice closes the card.
+        if inner.native_subagent_runs_in_background(&completion.tool_call_id) {
+            summary
+                .unresolved_tool_requests
+                .remove(&completion.tool_call_id);
+            continue;
+        }
         // Claude answers an interrupt with a synthetic errored tool_result
         // containing provider control instructions. The turn's authoritative
         // cancellation tail owns this completion; treating the text as Bash
@@ -12184,6 +12407,9 @@ fn close_terminal_tool_requests(
 
     let unresolved = std::mem::take(&mut summary.unresolved_tool_requests);
     for (tool_call_id, tool_name) in unresolved {
+        if inner.native_subagent_runs_in_background(&tool_call_id) {
+            continue;
+        }
         summary
             .auto_closed_tool_requests
             .insert(tool_call_id.clone());
@@ -17072,7 +17298,9 @@ impl Backend for ClaudeBackend {
             tyde_agent_adapter::BackendCapability::ResumableBackgroundSubagents,
             tyde_agent_adapter::BackendCapability::BackgroundTasks,
             tyde_agent_adapter::BackendCapability::InterruptPreservesBackgroundTasks,
+            tyde_agent_adapter::BackendCapability::InterruptPreservesNativeChildren,
             tyde_agent_adapter::BackendCapability::CancelsBackgroundTasks,
+            tyde_agent_adapter::BackendCapability::CancelsBackgroundSubagents,
             tyde_agent_adapter::BackendCapability::MovesTimedOutCommandsToBackground,
             tyde_agent_adapter::BackendCapability::AgentInitiatedTurns,
             tyde_agent_adapter::BackendCapability::ReasoningDeltas,

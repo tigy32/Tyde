@@ -1724,6 +1724,7 @@ impl Backend for HermesBackend {
             tyde_agent_adapter::BackendCapability::BackgroundSubagents,
             tyde_agent_adapter::BackendCapability::BackgroundTasks,
             tyde_agent_adapter::BackendCapability::InterruptPreservesBackgroundTasks,
+            tyde_agent_adapter::BackendCapability::InterruptPreservesNativeChildren,
             tyde_agent_adapter::BackendCapability::CancelsBackgroundTasks,
             tyde_agent_adapter::BackendCapability::AgentInitiatedTurns,
             tyde_agent_adapter::BackendCapability::TaskUpdates,

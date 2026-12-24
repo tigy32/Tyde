@@ -1278,6 +1278,28 @@ fn ChildAgentRow(parent_ref: Signal<Option<ActiveAgentRef>>, agent_id: AgentId) 
     let state = expect_context::<AppState>();
     let handle = persistent_agent_resolution(&state, parent_ref, agent_id.clone(), None);
 
+    // The parent's call that is running this child.
+    let stop_call = Signal::derive({
+        let state = state.clone();
+        move || {
+            let parent = parent_ref.get()?;
+            state.tool_progress.with(|map| {
+                map.iter()
+                    .find(|((owner, _), progress)| {
+                        *owner == parent.agent_id
+                            && progress.with(|progress| {
+                                matches!(
+                                    &progress.update,
+                                    ToolProgressUpdate::SubAgent(child)
+                                        if !child.completed && child.agent_id == agent_id
+                                )
+                            })
+                    })
+                    .map(|((_, tool_call_id), _)| tool_call_id.clone())
+            })
+        }
+    });
+
     let status = Signal::derive({
         let state = state.clone();
         move || match handle.resolution.get() {
@@ -1385,6 +1407,7 @@ fn ChildAgentRow(parent_ref: Signal<Option<ActiveAgentRef>>, agent_id: AgentId) 
             </div>
             <div class="inflight-tray-row-actions">
                 {agent_open_action(state, handle.resolution, "tool-live-link")}
+                <StopTaskButton parent_ref tool_call_id=stop_call label="Stop this agent" />
             </div>
             {move || {
                 if let Some(text) = preview.get() {
@@ -1462,6 +1485,7 @@ fn WorkflowRow(
 
     let open_state = state.clone();
     let open_call_id = tool_call_id.clone();
+    let stop_call = Signal::derive(move || Some(tool_call_id.clone()));
     let on_open = move |_: web_sys::MouseEvent| {
         let Some(parent) = parent_ref.get_untracked() else {
             log::error!("Open workflow clicked on an in-flight row with no resolved agent");
@@ -1491,8 +1515,79 @@ fn WorkflowRow(
                 <button type="button" class="tool-live-link" on:click=on_open>
                     "Open workflow"
                 </button>
+                <StopTaskButton parent_ref tool_call_id=stop_call label="Stop this workflow" />
             </div>
         </div>
+    }
+}
+
+/// Stops one background task by its card. Only the backend that can actually
+/// address this one task says so: offering it on a card nothing can stop would
+/// be a button that lies.
+#[component]
+fn StopTaskButton(
+    parent_ref: Signal<Option<ActiveAgentRef>>,
+    #[prop(into)] tool_call_id: Signal<Option<ToolCallId>>,
+    label: &'static str,
+) -> impl IntoView {
+    let state = expect_context::<AppState>();
+    let cancellable = Signal::derive({
+        let state = state.clone();
+        move || {
+            let (Some(parent), Some(tool_call_id)) = (parent_ref.get(), tool_call_id.get()) else {
+                return false;
+            };
+            let key = (parent.agent_id, tool_call_id);
+            state
+                .tool_progress
+                .with(|map| map.get(&key).cloned())
+                .is_some_and(|progress| progress.get().cancellable)
+        }
+    });
+    let on_cancel = Callback::new(move |_: web_sys::MouseEvent| {
+        let (Some(active), Some(tool_call_id)) =
+            (parent_ref.get_untracked(), tool_call_id.get_untracked())
+        else {
+            return;
+        };
+        let agents = state.agents.get_untracked();
+        let Some(agent) = agents.iter().find(|agent| {
+            agent.host_id == active.host_id
+                && agent.agent_id == active.agent_id
+                && agent.fatal_error.is_none()
+        }) else {
+            return;
+        };
+        let host_id = agent.host_id.clone();
+        let stream = agent.instance_stream.clone();
+        spawn_local(async move {
+            if let Err(error) = send_frame(
+                &host_id,
+                stream,
+                FrameKind::CancelBackgroundTask,
+                &CancelBackgroundTaskPayload {
+                    tool_call_id: tool_call_id.0,
+                },
+            )
+            .await
+            {
+                log::error!("failed to send cancel_background_task: {error}");
+            }
+        });
+    });
+
+    view! {
+        <Show when=move || cancellable.get()>
+            <button
+                type="button"
+                class="inflight-tray-cancel"
+                title=label
+                aria-label=label
+                on:click=move |event| on_cancel.run(event)
+            >
+                "\u{00d7}"
+            </button>
+        </Show>
     }
 }
 
@@ -1545,56 +1640,7 @@ fn CommandRow(
         }
     });
 
-    // Only the backend that can actually address this one command says so.
-    // Offering cancel on a card nothing can stop would be a button that lies.
-    let cancellable: Signal<bool> = Signal::derive({
-        let state = state.clone();
-        let tool_call_id = tool_call_id.clone();
-        move || {
-            let Some(parent) = parent_ref.get() else {
-                return false;
-            };
-            let key = (parent.agent_id, tool_call_id.clone());
-            state
-                .tool_progress
-                .with(|map| map.get(&key).cloned())
-                .is_some_and(|progress| progress.get().cancellable)
-        }
-    });
-
-    let on_cancel = Callback::new({
-        let state = state.clone();
-        let tool_call_id = tool_call_id.clone();
-        move |_: web_sys::MouseEvent| {
-            let Some(active) = parent_ref.get_untracked() else {
-                return;
-            };
-            let agents = state.agents.get_untracked();
-            let Some(agent) = agents.iter().find(|agent| {
-                agent.host_id == active.host_id
-                    && agent.agent_id == active.agent_id
-                    && agent.fatal_error.is_none()
-            }) else {
-                return;
-            };
-            let host_id = agent.host_id.clone();
-            let stream = agent.instance_stream.clone();
-            let tool_call_id = tool_call_id.0.clone();
-            spawn_local(async move {
-                if let Err(error) = send_frame(
-                    &host_id,
-                    stream,
-                    FrameKind::CancelBackgroundTask,
-                    &CancelBackgroundTaskPayload { tool_call_id },
-                )
-                .await
-                {
-                    log::error!("failed to send cancel_background_task: {error}");
-                }
-            });
-        }
-    });
-
+    let stop_call = Signal::derive(move || Some(tool_call_id.clone()));
     let status_label = || "Running";
     let status_class = || "tool-live-agent-status running";
 
@@ -1604,19 +1650,9 @@ fn CommandRow(
                 <span class="tool-live-agent-name">{title}</span>
                 <span class=status_class>{status_label}</span>
             </div>
-            <Show when=move || cancellable.get()>
-                <div class="inflight-tray-row-actions">
-                    <button
-                        type="button"
-                        class="inflight-tray-cancel"
-                        title="Stop this background command"
-                        aria-label="Stop this background command"
-                        on:click=move |event| on_cancel.run(event)
-                    >
-                        "\u{00d7}"
-                    </button>
-                </div>
-            </Show>
+            <div class="inflight-tray-row-actions">
+                <StopTaskButton parent_ref tool_call_id=stop_call label="Stop this background command" />
+            </div>
         </div>
     }
 }
@@ -1646,6 +1682,7 @@ fn SubagentRow(
         }
     });
 
+    let stop_call = Signal::derive(move || Some(tool_call_id.clone()));
     let title = move || {
         progress.get().map(|sub| {
             if sub.completed {
@@ -1670,6 +1707,9 @@ fn SubagentRow(
         <div class="tool-live-agent-row inflight-tray-row">
             <div class="tool-live-agent-main">
                 <span class="tool-live-agent-name">{title}</span>
+            </div>
+            <div class="inflight-tray-row-actions">
+                <StopTaskButton parent_ref tool_call_id=stop_call label="Stop this agent" />
             </div>
         </div>
     }
@@ -3895,6 +3935,98 @@ mod wasm_tests {
             body.contains("./dev.sh check --locked"),
             "the stop button does not displace the command it stops: {body}"
         );
+    }
+
+    /// Cancelling a turn leaves its sub-agents and workflows running, so each
+    /// of their rows needs its own stop, naming exactly the call it stops.
+    #[wasm_bindgen_test]
+    async fn stop_button_stops_one_sub_agent_or_workflow() {
+        js_sys::eval(
+            r#"
+            window.__TAURI__ = window.__TAURI__ || {};
+            window.__TAURI__.core = window.__TAURI__.core || {};
+            window.__stopped = [];
+            window.__TAURI__.core.invoke = function(cmd, args) {
+                if (cmd === "send_host_line") {
+                    const frame = JSON.parse(args.line);
+                    if (frame.kind === "cancel_background_task") {
+                        window.__stopped.push(frame.payload.tool_call_id);
+                    }
+                }
+                return Promise.resolve();
+            };
+            "#,
+        )
+        .expect("install send stub");
+        let child = |call: &str, agent: &str, cancellable| ToolProgressData {
+            tool_call_id: call.to_owned(),
+            execution_mode: ToolExecutionMode::Background,
+            cancellable,
+            update: ToolProgressUpdate::SubAgent(SubAgentProgress {
+                backend_kind: None,
+                agent_id: AgentId(agent.to_owned()),
+                agent_name: agent.to_owned(),
+                last_tool_name: None,
+                tool_calls: 0,
+                completed: false,
+                status: protocol::SubAgentProgressStatus::Running,
+            }),
+        };
+        let (container, _state) = mount_tray(move |state| {
+            state.agents.update(|agents| {
+                agents.push(parent_agent());
+                agents.push(child_agent("agent-a", "Builder"));
+                agents.push(child_agent("agent-b", "Reviewer"));
+            });
+            set_turn_active(state, "agent-a");
+            set_turn_active(state, "agent-b");
+            seed_progress(state, child("call-a", "agent-a", true));
+            seed_progress(state, child("call-b", "agent-b", false));
+            seed_progress(
+                state,
+                ToolProgressData {
+                    tool_call_id: "call-w".to_owned(),
+                    execution_mode: ToolExecutionMode::Background,
+                    cancellable: true,
+                    update: ToolProgressUpdate::Workflow(WorkflowRunState {
+                        workflow_name: "review-changes".to_owned(),
+                        description: None,
+                        script: None,
+                        status: WorkflowRunStatus::Running,
+                        summary: None,
+                        total_tokens: 0,
+                        tool_uses: 0,
+                        duration_ms: 0,
+                        agents: Vec::new(),
+                    }),
+                },
+            );
+        });
+        next_tick().await;
+        expand(&container).await;
+
+        assert_eq!(count(&container, ".inflight-tray-row"), 3);
+        const STOP_AGENT: &str = "button[aria-label='Stop this agent']";
+        const STOP_WORKFLOW: &str = "button[aria-label='Stop this workflow']";
+        assert_eq!(
+            count(&container, STOP_AGENT),
+            1,
+            "only the sub-agent its backend can stop offers it"
+        );
+        for selector in [STOP_AGENT, STOP_WORKFLOW] {
+            container
+                .query_selector(selector)
+                .expect("query stop button")
+                .expect("stop button is offered")
+                .dyn_into::<HtmlElement>()
+                .expect("stop button is an element")
+                .click();
+            next_tick().await;
+        }
+        let stopped = js_sys::eval("window.__stopped.join()")
+            .expect("read stopped calls")
+            .as_string();
+        assert_eq!(stopped.as_deref(), Some("call-a,call-w"));
     }
 
     #[wasm_bindgen_test]

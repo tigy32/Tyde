@@ -24417,6 +24417,7 @@ impl Backend for CodexBackend {
             tyde_agent_adapter::BackendCapability::BackgroundSubagents,
             tyde_agent_adapter::BackendCapability::BackgroundTasks,
             tyde_agent_adapter::BackendCapability::InterruptPreservesBackgroundTasks,
+            tyde_agent_adapter::BackendCapability::InterruptPreservesNativeChildren,
             tyde_agent_adapter::BackendCapability::CancelsBackgroundTasks,
             tyde_agent_adapter::BackendCapability::YieldsRunningCommands,
             tyde_agent_adapter::BackendCapability::ConnectionRetrySequences,

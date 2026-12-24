@@ -162,6 +162,10 @@ exhaustive_capabilities! {
     // Interrupting either the launching turn or a later foreground turn leaves
     // already-backgrounded commands running until their own terminal outcome.
     InterruptPreservesBackgroundTasks,
+    // Interrupting a turn stops only the interrupted agent: its native children
+    // keep running, whether the turn was waiting on them or not. Measured:
+    // OpenCode's and Antigravity's only cancel also kills the children.
+    InterruptPreservesNativeChildren,
     // Background commands share their still-active owning turn's cancellation
     // scope. This says nothing about other turns, subagents, or workflows.
     InterruptCancelsOwnedBackgroundCommands,
@@ -170,6 +174,8 @@ exhaustive_capabilities! {
     // on that card. Measured: Claude answers the `stop_task` control request
     // and reports the task stopped; Codex terminates the background terminal.
     CancelsBackgroundTasks,
+    // The runtime can likewise stop one background child or workflow by its card.
+    CancelsBackgroundSubagents,
     // The runtime hands a long-running *foreground* command back to the model
     // before it finishes, so continuing to run it is itself a tool call.
     // Measured on codex-cli 0.146.0: one turn running a 25-second foreground
@@ -336,6 +342,10 @@ impl BackendCapabilities {
             BackendCapability::BackgroundSubagents,
         )?;
         self.require(
+            BackendCapability::CancelsBackgroundSubagents,
+            BackendCapability::BackgroundSubagents,
+        )?;
+        self.require(
             BackendCapability::CancelsBackgroundTasks,
             BackendCapability::BackgroundTasks,
         )?;
@@ -345,6 +355,12 @@ impl BackendCapabilities {
         ] {
             self.require(scope, BackendCapability::BackgroundTasks)?;
             self.require(scope, BackendCapability::Interrupt)?;
+        }
+        for requirement in [BackendCapability::Interrupt, BackendCapability::Subagents] {
+            self.require(
+                BackendCapability::InterruptPreservesNativeChildren,
+                requirement,
+            )?;
         }
         let preserves = self.contains(BackendCapability::InterruptPreservesBackgroundTasks);
         let cancels = self.contains(BackendCapability::InterruptCancelsOwnedBackgroundCommands);

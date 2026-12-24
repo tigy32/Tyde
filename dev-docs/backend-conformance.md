@@ -1994,6 +1994,26 @@ cancellation with its background commands, without claiming session-wide,
 subagent or workflow cancellation. Capability validation requires an explicit,
 non-conflicting scope when interruption and backgrounding coexist.
 
+`InterruptPreservesNativeChildren` promises that interrupting a turn stops only
+the interrupted agent, including when the turn is blocked on the child.
+`real_interrupt_spares_awaited_native_child` and
+`real_interrupt_spares_background_native_child` hold a child inside a real
+command across cancel-and-send, then require it to finish, report and close its
+card once. Claude failed both before its adapter declared per-task stopping and
+detached blocking children ahead of the interrupt; Codex, Hermes and Muse passed
+unchanged. Antigravity 1.6.4 and OpenCode 1.18.30 do not declare it: their only
+cancel, `session/cancel`, kills running children. On Antigravity
+`$/cancel_request` does not stop the turn at all. Grok 1.0.116 kills them too
+unless the cancel carries `_meta.cancelSubagents: false`, which its adapter does
+not send yet.
+
+Claude's `perTaskStopAffordance` obliges the client to stop such work itself, so
+Claude also declares `CancelsBackgroundSubagents`. `real_background_child_stop`
+and `real_workflow_stop` stop one run by its card while the parent is idle, and
+require its command to die, its card to end as failed and the parent to answer.
+`real_workflow_ends_with_its_process` replaces the process instead and requires
+the card to end the same way.
+
 The new `real_interrupt_cancels_owned_background_command` scenario requires an
 actual running process, native background progress, an interrupted streaming
 answer, process death without the unreleased completion proof, and exactly one

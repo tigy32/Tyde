@@ -147,6 +147,10 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub fn push_event(&mut self, event: ChatEvent) {
+        self.events.push(event);
+    }
+
     pub fn model_requests(&self) -> &[ModelRequestTokenUsage] {
         &self.model_requests
     }
