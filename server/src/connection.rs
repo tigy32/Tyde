@@ -858,15 +858,8 @@ async fn app_loop(resources: AppLoopResources) -> Result<(), FrameError> {
     let mut project_queues =
         HashMap::<(protocol::StreamPath, ProjectRequestLane), mpsc::Sender<Envelope>>::new();
     let mut project_tasks = JoinSet::<()>::new();
-    let (agent_load_tx, agent_load_rx) = mpsc::channel(32);
-    project_tasks.spawn(route_queued_requests(
-        host.clone(),
-        host_stream.clone(),
-        host_output_stream.clone(),
-        origin.clone(),
-        cancel.clone(),
-        agent_load_rx,
-    ));
+    // A load waits for its agent's actor, so each agent needs its own queue.
+    let mut agent_load_queues = HashMap::<AgentId, mpsc::Sender<Envelope>>::new();
     // Hold the ordering barrier for one agent, not the entire connection.
     // Only agents with in-flight work have lanes, keyed by agent rather than
     // subscription instance so commands sent on another instance cannot pass.
@@ -1008,7 +1001,27 @@ async fn app_loop(resources: AppLoopResources) -> Result<(), FrameError> {
                 }
 
                 if request_kind == FrameKind::LoadAgent {
-                    if agent_load_tx.try_send(envelope).is_err() {
+                    let agent_id = match parse_agent_id(&request_stream) {
+                        Ok(agent_id) => agent_id,
+                        Err(error) => {
+                            emit_command_error(&host_output_stream, request_stream, request_kind, request_id, request_context, &error);
+                            first_request.notify_one();
+                            continue;
+                        }
+                    };
+                    let queue = agent_load_queues.entry(agent_id).or_insert_with(|| {
+                        let (tx, rx) = mpsc::channel(32);
+                        project_tasks.spawn(route_queued_requests(
+                            host.clone(),
+                            host_stream.clone(),
+                            host_output_stream.clone(),
+                            origin.clone(),
+                            cancel.clone(),
+                            rx,
+                        ));
+                        tx
+                    });
+                    if queue.try_send(envelope).is_err() {
                         let error = AppError::invalid("load_agent", "agent load queue is full or closed");
                         emit_command_error(&host_output_stream, request_stream, request_kind, request_id, request_context, &error);
                     }

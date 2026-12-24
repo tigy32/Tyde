@@ -5512,6 +5512,32 @@ async fn native_children_follow_entry_and_preserve_held_input() {
     mock.assert_clean().await;
 }
 
+/// The provider resumes before its child is published, so the parent's finished
+/// progress and the child's first event can arrive in either order. The server
+/// settles registration before it releases that first child event.
+async fn wait_for_native_child_settled(fixture: &mut Fixture, parent: &fixture::TestAgent) {
+    let mut child = None;
+    let mut streams = Vec::new();
+    while child
+        .as_ref()
+        .is_none_or(|prefix: &String| !streams.iter().any(|path: &String| path.starts_with(prefix)))
+    {
+        let env = next_frame_matching_on(&mut fixture.client, "native child settled", |env| {
+            env.kind == FrameKind::ChatEvent
+        })
+        .await;
+        if env.stream != parent.stream {
+            streams.push(env.stream.0);
+        } else if let protocol::ChatEvent::ToolProgress(progress) =
+            env.parse_payload().expect("parse parent ChatEvent")
+            && let protocol::ToolProgressUpdate::SubAgent(reported) = &progress.update
+            && reported.completed
+        {
+            child = Some(format!("/agent/{}/", reported.agent_id));
+        }
+    }
+}
+
 #[tokio::test]
 async fn immediate_entry_waits_for_native_registration_publication() {
     let repo = init_git_repo("native-registration-entry");
@@ -5604,7 +5630,7 @@ async fn immediate_entry_waits_for_native_registration_publication() {
             .all(|entry| entry.project_id == Some(source.id.clone()))
     );
     publication.release_one();
-    fixture.next_chat_event_matching(&agent, "native registration settled", |event| matches!(event, protocol::ChatEvent::ToolProgress(progress) if matches!(&progress.update, protocol::ToolProgressUpdate::SubAgent(child) if child.completed))).await;
+    wait_for_native_child_settled(&mut fixture, &agent).await;
     fixture
         .client
         .move_agent(protocol::types::AgentMovePayload {
@@ -5670,9 +5696,7 @@ async fn immediate_entry_waits_for_native_registration_publication() {
         .await
         .unwrap();
     native_after_entry.release_one();
-    fixture.next_chat_event_matching(&agent, "registration and tool publication finish while provider entry is pending", |event| {
-        matches!(event, protocol::ChatEvent::ToolProgress(progress) if matches!(&progress.update, protocol::ToolProgressUpdate::SubAgent(child) if child.completed))
-    }).await;
+    wait_for_native_child_settled(&mut fixture, &agent).await;
     // This completion happened before Busy, so entry must not lose its wake.
     relocation.release_one_busy();
     relocation.wait_until_entered().await;

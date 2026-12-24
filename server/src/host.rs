@@ -3614,7 +3614,7 @@ impl SubAgentEmitter for HostSubAgentEmitter {
                         description,
                         agent_type,
                         session_id_hint,
-                        reply: reply_tx,
+                        reply: Some(reply_tx),
                     },
                 )))
                 .map_err(|_| {
@@ -17418,7 +17418,8 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
     async fn spawn_backend_native_subagent(
         &self,
         request: &HostSubAgentSpawnRequest,
-    ) -> Result<SubAgentHandle, String> {
+        registered: &mut Option<oneshot::Sender<Result<SubAgentHandle, String>>>,
+    ) -> Result<(), String> {
         tracing::info!(
             provider_session_present = request.session_id_hint.is_some(),
             description_present = !request.description.is_empty(),
@@ -17446,7 +17447,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                     .await?
             }
         };
-        let _registration = parent_handle.begin_native_registration();
+        let registration = parent_handle.begin_native_registration();
         let parent_session_id = self
             .wait_for_parent_session_id(&request.parent_agent_id)
             .await?;
@@ -17461,6 +17462,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (model_usage_tx, model_usage_rx) = mpsc::unbounded_channel();
         let (total_usage_tx, total_usage_rx) = mpsc::unbounded_channel();
+        let (published_tx, published) = watch::channel(false);
         let (name_update_tx, mut name_update_rx) = mpsc::unbounded_channel::<String>();
         if !request.description.trim().is_empty() {
             event_tx
@@ -17566,6 +17568,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                                     events: event_rx,
                                     model_usage: model_usage_rx,
                                     total_usage: total_usage_rx,
+                                    published,
                                 },
                                 RelayAgentRuntimeResources {
                                     timing,
@@ -17711,7 +17714,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
             capacity_tx: request.capacity_tx.clone(),
             parent_agent_id: child_agent_id.clone(),
         });
-        let result = SubAgentHandle {
+        let handle = SubAgentHandle {
             event_tx,
             model_usage_tx,
             total_usage_tx,
@@ -17719,8 +17722,17 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
             name_update_tx: Some(name_update_tx),
             subagent_emitter: Some(child_emitter),
         };
+        // The provider's reader waits for this reply, and the parent may be
+        // waiting on that reader to finish an interrupt. Reply before asking the
+        // parent about publication, or the three wait on each other forever.
+        if let Some(reply) = registered.take() {
+            let _ = reply.send(Ok(handle));
+        }
         let parent_agent_id = request.parent_agent_id.clone();
         let tool_use_id = request.tool_use_id.clone();
+        // A native parent's provider can delegate again before clients know the
+        // parent, and a child must never be announced ahead of it.
+        let parent_published = parent_handle.await_native_publication().await;
         let parent_is_visible = {
             {
                 let parent_agent_id = parent_agent_id.clone();
@@ -17734,11 +17746,14 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                     .await
             }
         };
-        if parent_is_visible
-            && let Err(error) = self
-                .wait_for_parent_tool_request(&parent_handle, &parent_agent_id, &tool_use_id)
-                .await
-        {
+        let publishable = match parent_published {
+            Ok(()) if parent_is_visible => {
+                self.wait_for_parent_tool_request(&parent_handle, &parent_agent_id, &tool_use_id)
+                    .await
+            }
+            outcome => outcome,
+        };
+        if let Err(error) = publishable {
             tracing::error!(child_agent_id = %child_agent_id, "{error}");
             if let Err(error) = self
                 .close_agent_for_recorded_visibility(&child_agent_id)
@@ -17788,8 +17803,8 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
             .await;
         visibility_guard.disarm();
         for mut attachment in deferred_attachments {
-            // The native producer starts emitting when registration returns.
-            // Wait for the relay's admission decision, never for writer credit.
+            // The relay consumes provider events once published below. Wait for
+            // its admission decision, never for writer credit.
             if let Some(receipt) = attachment.reply.as_mut()
                 && (&mut receipt.admitted).await.is_err()
             {
@@ -17800,6 +17815,9 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                 host.attach_deferred_agent_stream(attachment).await;
             });
         }
+        creation_guard.disarm();
+        drop(registration);
+        published_tx.send_replace(true);
         if !dead_paths.is_empty() {
             {
                 self.state
@@ -17821,9 +17839,9 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                     .await
             }
         }
-        self.fan_out_session_lists()
-            .await
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = self.fan_out_session_lists().await {
+            tracing::error!(code = ?error.code(), "native child session publication failed; typed error emitted");
+        }
         let naming_handle = agent_handle.clone();
         tokio::spawn(async move {
             while let Some(name) = name_update_rx.recv().await {
@@ -17832,8 +17850,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                 }
             }
         });
-        creation_guard.disarm();
-        Ok(result)
+        Ok(())
     }
 
     pub(crate) async fn open_browse_stream(
@@ -23659,8 +23676,19 @@ fn spawn_host_sub_agent_task(host: HostHandle, mut rx: HostSubAgentSpawnRx) {
                         requests.spawn(async move {
                 match request {
                     HostSubAgentCommand::Spawn(request) => {
-                let result = host.spawn_backend_native_subagent(&request).await;
-                let _ = request.reply.send(result);
+                let mut request = *request;
+                let mut registered = request.reply.take();
+                if let Err(error) = host
+                    .spawn_backend_native_subagent(&request, &mut registered)
+                    .await
+                {
+                    match registered.take() {
+                        Some(reply) => {
+                            let _ = reply.send(Err(error));
+                        }
+                        None => tracing::error!(%error, "Native child publication failed"),
+                    }
+                }
             }
                     HostSubAgentCommand::ProjectChanged {
                         parent,

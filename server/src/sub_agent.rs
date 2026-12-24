@@ -94,5 +94,5 @@ pub(crate) struct HostSubAgentSpawnRequest {
     pub description: String,
     pub agent_type: String,
     pub session_id_hint: Option<SessionId>,
-    pub reply: oneshot::Sender<Result<SubAgentHandle, String>>,
+    pub reply: Option<oneshot::Sender<Result<SubAgentHandle, String>>>,
 }

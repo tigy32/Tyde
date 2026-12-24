@@ -1056,6 +1056,8 @@ pub(crate) struct AgentHandle {
     close_preparing: Arc<AtomicBool>,
     moving_project: Arc<AtomicBool>,
     native_registration: NativeRegistrationState,
+    /// Present only on native children, whose provider can outrun their publication.
+    native_publication: Option<watch::Receiver<bool>>,
     /// Live view of the actor's `AgentStartPayload`. Populated synchronously at
     /// handle construction and updated by the actor on name changes. Owning a
     /// clone of the receiver here means callers can snapshot the start payload
@@ -2282,6 +2284,17 @@ impl AgentHandle {
         outcome
             .await
             .map_err(|_| "Native child publication ended without an outcome".to_owned())?
+    }
+
+    pub(crate) async fn await_native_publication(&self) -> Result<(), String> {
+        let Some(mut published) = self.native_publication.clone() else {
+            return Ok(());
+        };
+        if native_publication_settled(&mut published).await {
+            Ok(())
+        } else {
+            Err("Native child's parent was never published".to_owned())
+        }
     }
 
     pub(crate) fn native_registration_state(&self) -> NativeRegistrationState {
@@ -12821,6 +12834,7 @@ pub(crate) fn spawn_agent_actor(
             close_preparing: Arc::new(AtomicBool::new(false)),
             moving_project: Arc::new(AtomicBool::new(false)),
             native_registration,
+            native_publication: None,
             start: start_rx,
             review_recipient,
         },
@@ -12858,6 +12872,8 @@ pub(crate) struct RelayEventReceivers {
     pub events: mpsc::UnboundedReceiver<ChatEvent>,
     pub model_usage: mpsc::UnboundedReceiver<ModelRequestTokenUsage>,
     pub total_usage: mpsc::UnboundedReceiver<u64>,
+    /// True once clients know the child; closes if its publication is abandoned.
+    pub published: watch::Receiver<bool>,
 }
 
 pub(crate) struct RelayAgentRuntimeResources {
@@ -12868,6 +12884,10 @@ pub(crate) struct RelayAgentRuntimeResources {
     pub transcript_store: TranscriptStore,
     pub session_summary_count_tx: HostSessionSummaryCountTx,
     pub response_metrics: crate::response_metrics::ResponseMetrics,
+}
+
+async fn native_publication_settled(published: &mut watch::Receiver<bool>) -> bool {
+    published.wait_for(|published| *published).await.is_ok()
 }
 
 pub(crate) fn spawn_relay_agent_actor(
@@ -12884,7 +12904,9 @@ pub(crate) fn spawn_relay_agent_actor(
         mut events,
         mut model_usage,
         mut total_usage,
+        mut published,
     } = receivers;
+    let native_publication = published.clone();
     let RelayAgentRuntimeResources {
         timing,
         native_registration,
@@ -13016,6 +13038,7 @@ pub(crate) fn spawn_relay_agent_actor(
         startup_tx.send_replace(Some(Ok(session_id.clone())));
         let mut model_usage_open = true;
         let mut total_usage_open = true;
+        let mut publication_pending = true;
 
         status_handle
             .update(|s| {
@@ -13092,7 +13115,8 @@ pub(crate) fn spawn_relay_agent_actor(
             publish_activity_change(&status_handle, &mut published_activity, &mut subscribers)
                 .await;
             tokio::select! {
-                maybe_usage = model_usage.recv(), if model_usage_open => {
+                _ = native_publication_settled(&mut published), if publication_pending => publication_pending = false,
+                maybe_usage = model_usage.recv(), if model_usage_open && !publication_pending => {
                     let Some(usage) = maybe_usage else {
                         model_usage_open = false;
                         continue;
@@ -13114,7 +13138,7 @@ pub(crate) fn spawn_relay_agent_actor(
                         .await;
                     }
                 }
-                maybe_total = total_usage.recv(), if total_usage_open => {
+                maybe_total = total_usage.recv(), if total_usage_open && !publication_pending => {
                     let Some(total_tokens) = maybe_total else {
                         total_usage_open = false;
                         continue;
@@ -13132,7 +13156,7 @@ pub(crate) fn spawn_relay_agent_actor(
                         .await;
                     }
                 }
-                maybe_event = events.recv() => {
+                maybe_event = events.recv(), if !publication_pending => {
                     let Some(mut event) = maybe_event else {
                         event_log.timing.interrupt();
                         while let Ok(usage) = model_usage.try_recv() {
@@ -13810,6 +13834,7 @@ pub(crate) fn spawn_relay_agent_actor(
         close_preparing: Arc::new(AtomicBool::new(false)),
         moving_project: Arc::new(AtomicBool::new(false)),
         native_registration,
+        native_publication: Some(native_publication),
         start: start_rx,
         review_recipient,
     }

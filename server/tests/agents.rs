@@ -13376,6 +13376,116 @@ async fn interrupting_parent_keeps_agent_control_children_running() {
 }
 
 #[tokio::test]
+async fn interrupting_during_native_child_registration_keeps_chats_responsive() {
+    let mut fixture = Fixture::new().await;
+    let bystander = fixture.spawn("bystander", "bystander prompt").await;
+    fixture.finish_turn(&bystander).await;
+
+    let begin_child = MockGateHandle::new();
+    let provider_resumed = MockGateHandle::new();
+    let interrupt = MockGateHandle::new();
+    let reservation = fixture
+        .reserve_next_mock_launch(
+            "delegating parent",
+            MockScript::one(
+                MockTurn::held_text("delegating")
+                    .with_late_native_child(&begin_child)
+                    .with_late_native_child(&provider_resumed),
+            )
+            .then(MockTurn::text("replacement answered"))
+            .with_interrupt_gate(&interrupt),
+        )
+        .await;
+    let parent = fixture.spawn("delegating parent", "delegate").await;
+    drop(reservation);
+    begin_child.wait_until_entered().await;
+
+    let (mut phone, bootstrap) = fixture::connect_mobile_client_with_bootstrap(
+        fixture.host_for_test(),
+        "interrupt-registration-phone",
+    )
+    .await;
+    let parent_on_phone = bootstrapped_agent(&bootstrap, &parent.new_agent.agent_id)
+        .instance_stream
+        .clone();
+    let bystander_on_phone = bootstrapped_agent(&bootstrap, &bystander.new_agent.agent_id)
+        .instance_stream
+        .clone();
+
+    let (registration, _, _) = fixture
+        .host_for_test()
+        .install_next_agent_creation_reply_test_gate()
+        .await;
+    begin_child.release_one();
+    registration.wait_until_entered().await;
+    fixture
+        .client
+        .human_input(
+            &parent.stream,
+            protocol::HumanInputPayload {
+                request_status: true,
+                id: protocol::HumanInputId("interrupt-during-registration".to_owned()),
+                action: protocol::HumanInputAction::InterruptAndSend,
+                input: SendMessagePayload {
+                    message: "do this instead".to_owned(),
+                    images: None,
+                    origin: None,
+                    tool_response: None,
+                },
+            },
+        )
+        .await
+        .expect("interrupt the delegating parent");
+    interrupt.wait_until_entered().await;
+
+    // The parent cannot answer while its interrupt is pending; other chats can.
+    fixture::send_load_agent_on(&mut phone, &parent_on_phone).await;
+    fixture::send_load_agent_on(&mut phone, &bystander_on_phone).await;
+    let first_loaded = fixture::next_frame_matching_on(&mut phone, "bystander chat", |env| {
+        env.kind == FrameKind::AgentBootstrap
+    })
+    .await;
+    assert_eq!(first_loaded.stream, bystander_on_phone);
+
+    // A real interrupt settles only after the provider moves past registration.
+    registration.release_one();
+    provider_resumed.wait_until_entered().await;
+    interrupt.release_one();
+    provider_resumed.release_one();
+
+    fixture::next_frame_matching_on(&mut phone, "interrupted parent chat", |env| {
+        env.kind == FrameKind::AgentBootstrap && env.stream == parent_on_phone
+    })
+    .await;
+    let mut child = None;
+    let mut answered = false;
+    while child.is_none() || !answered {
+        let env = fixture::next_frame_matching_on(
+            &mut fixture.client,
+            "child publication and replacement answer",
+            |env| {
+                env.kind == FrameKind::NewAgent
+                    || (env.kind == FrameKind::ChatEvent && env.stream == parent.stream)
+            },
+        )
+        .await;
+        if env.kind == FrameKind::NewAgent {
+            let new: NewAgentPayload = env.parse_payload().expect("parse child NewAgent");
+            assert_eq!(new.origin, AgentOrigin::BackendNative);
+            assert_eq!(
+                new.parent_agent_id.as_ref(),
+                Some(&parent.new_agent.agent_id)
+            );
+            child = Some(new);
+        } else if let ChatEvent::StreamEnd(end) =
+            env.parse_payload().expect("parse parent ChatEvent")
+        {
+            answered |= end.message.content == "replacement answered";
+        }
+    }
+}
+
+#[tokio::test]
 async fn backend_spawn_failure_emits_terminal_agent_error_without_panicking_host() {
     let mut fixture = Fixture::new().await;
 
