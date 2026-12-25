@@ -1051,10 +1051,12 @@ def inside(terminal, command):
             finish_execution(requests)
             result = child.wait()
             runtime_diagnostic("command_exited", exit_code=result)
+            # A caller reading pipes learns that the command exited only when this
+            # launch does, so leftover processes must not hold it open.
             join_children(
                 {process.pid for process, _, _, _ in services},
                 [pidfd for _, pidfd, _, _ in services],
-                terminate=not services,
+                terminate=not (terminal and services),
             )
             return result
         finally:

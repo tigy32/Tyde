@@ -2680,3 +2680,19 @@ does not produce these blocks.
 Only backends declaring `StatusUpdateText` are eligible. IBM Bob 2.2.0 sends the
 same updates as unlabelled `agent_thought_chunk`s, so it does not declare it.
 Kiro's run needs a signed-in CLI and fails without one.
+
+## Provider exit with a surviving child
+
+`real_backend_exit_with_surviving_child` runs the provider in a Bubblewrap
+workbench that has a service, has it run a command that starts a process in its
+own session, then kills only the provider. The turn must reach idle, the
+surviving process must be gone, a message sent at idle must be answered or
+refused, and shutdown must finish. Setup and assertions
+are the same for every backend. Kiro needs a signed-in CLI and Grok a usage
+balance; neither was available when the case was added, so both are unproven.
+
+The runner used to wait for such processes whenever a service was configured.
+They held the launch, and so the provider's pipes, open: Tyde never saw the
+exit, Stop waited on a dead process, and Close and Resume queued behind it. The
+same case showed that Claude's exit handling retired the turn before its
+finalizer could publish idle, leaving the agent working forever.

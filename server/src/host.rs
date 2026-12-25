@@ -975,7 +975,7 @@ pub(crate) struct HostState {
     pending_agent_sessions: HashMap<AgentId, SessionId>,
     // Reservations are owned by HostState; dropping an operation's guard
     // publishes completion without holding a lock across discovery or storage.
-    session_resume_admission: HashMap<SessionId, CancellationToken>,
+    session_resume_admission: HashMap<SessionId, ResumeClaim>,
     withdrawing_sessions: HashMap<SessionId, CancellationToken>,
     deleting_sessions: HashMap<SessionId, CancellationToken>,
     #[cfg(feature = "test-support")]
@@ -1067,6 +1067,8 @@ pub(crate) struct HostState {
     rejected_restoration_sessions: HashSet<SessionId>,
     #[cfg(feature = "test-support")]
     resume_admission_test_gate: Option<Arc<SpawnOperationTestGateInner>>,
+    #[cfg(feature = "test-support")]
+    contended_resume_test_gate: Option<Arc<SpawnOperationTestGateInner>>,
     #[cfg(feature = "test-support")]
     swarm_admission_test_gate: Option<Arc<SpawnOperationTestGateInner>>,
     #[cfg(feature = "test-support")]
@@ -1959,6 +1961,19 @@ impl Drop for SpawnVisibilityGuard {
 }
 
 type InflightResumeClaim = tokio_util::sync::DropGuard;
+
+/// One resume's hold on its session, with the agent it opened for the resumes
+/// that waited.
+#[derive(Clone, Default)]
+struct ResumeClaim {
+    released: CancellationToken,
+    opened: Arc<std::sync::OnceLock<AgentId>>,
+}
+
+struct ResumeAdmission {
+    opened: Arc<std::sync::OnceLock<AgentId>>,
+    _release: tokio_util::sync::DropGuard,
+}
 
 fn live_session_owner(state: &HostState, session_id: &SessionId) -> Option<AgentId> {
     let owns_session = |agent_id: &AgentId, id: &SessionId| {
@@ -3180,6 +3195,18 @@ impl HostHandle {
             let gate = gate.shared();
             self.state
                 .with(move |state| state.resume_admission_test_gate = Some(gate))
+                .await
+        };
+        gate
+    }
+
+    /// Reports each resume that is about to wait for another one's claim.
+    pub async fn install_contended_resume_test_gate(&self) -> InstalledSpawnOperationTestGate {
+        let gate = new_spawn_operation_test_gate();
+        {
+            let gate = gate.shared();
+            self.state
+                .with(move |state| state.contended_resume_test_gate = Some(gate))
                 .await
         };
         gate
@@ -6247,12 +6274,26 @@ impl HostHandle {
         // the ownership check and the registration.
         //
         // Deliberately resuming a session that is already open is an ordinary
-        // thing for a user to do and still produces a second card, so the claim
-        // only serializes. Restoration is the caller that must not add a card
-        // the user did not ask for, and it alone reuses the live agent.
-        let _resume_admission = match (&payload.params, admitted_session) {
-            (SpawnAgentParams::Resume { session_id, .. }, None) => {
-                let guard = self.session_resume_admission(session_id).await;
+        // thing for a user to do and still produces a second card. A resume
+        // that had to wait for another one is a repeated click on a session
+        // still opening, so it opens that agent instead of adding a card.
+        let resume_admission = match (&payload.params, admitted_session) {
+            (SpawnAgentParams::Resume { session_id, prompt }, None) => {
+                let (admission, opened) = self.session_resume_admission(session_id).await;
+                if prompt.is_none()
+                    && payload.custom_agent_id.is_none()
+                    && let Some(claim) = operation_terminal_claim.as_ref()
+                    && let Some(agent_id) = opened
+                    && let Some(start) = self.open_agent_start(&agent_id).await
+                {
+                    tracing::info!(
+                        agent_id = %agent_id,
+                        "repeated resume reused the agent it waited for"
+                    );
+                    let _ = admission.opened.set(agent_id.clone());
+                    claim.claim_success_at_publication(&start);
+                    return Ok(agent_id);
+                }
                 #[cfg(feature = "test-support")]
                 {
                     let gate = {
@@ -6264,7 +6305,7 @@ impl HostHandle {
                         wait_for_spawn_operation_test_gate_inner(&gate).await;
                     }
                 }
-                Some(guard)
+                Some(admission)
             }
             (_, admitted) => admitted,
         };
@@ -7961,6 +8002,9 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((spawned_result, swarm_startup
             inflight_resume,
         );
         creation_guard.disarm();
+        if let Some(admission) = &resume_admission {
+            let _ = admission.opened.set(agent_id.clone());
+        }
 
         let fanout_started = visibility.begin_fanout().await;
         if !fanout_started {
@@ -11419,7 +11463,7 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((spawned_result, swarm_startup
                 || state
                     .session_resume_admission
                     .get(&session_id)
-                    .is_some_and(|claim| !claim.is_cancelled())
+                    .is_some_and(|claim| !claim.released.is_cancelled())
                 || state
                     .withdrawing_sessions
                     .get(&session_id)
@@ -15007,7 +15051,7 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((
                 .map_err(|error| AppError::internal("spawn_agent", anyhow!(error)))?;
             let mut parent_agent_id = None;
             for ancestor in ancestors.into_iter().rev() {
-                let admitted = self.session_resume_admission(&ancestor.id).await;
+                let (admitted, _) = self.session_resume_admission(&ancestor.id).await;
                 if let Some(owner) = self.live_agent_for_session(&ancestor.id).await {
                     parent_agent_id = Some(owner);
                     continue;
@@ -15069,6 +15113,15 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((
                 .ok_or_else(|| AppError::conflict("spawn_agent", "saved parent lineage is empty"))
         }
         .boxed()
+    }
+
+    async fn open_agent_start(&self, agent_id: &AgentId) -> Option<AgentStartPayload> {
+        let agent_id = agent_id.clone();
+        self.state
+            .with(move |state| state.registry.agent_handle(&agent_id))
+            .await
+            .filter(|handle| !handle.is_closing())
+            .map(|handle| handle.snapshot())
     }
 
     async fn live_agent_for_session(&self, session_id: &SessionId) -> Option<AgentId> {
@@ -15195,10 +15248,12 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((
         .map_err(|error| error.message)
     }
 
+    /// Returns the claim, and the agent opened by the resume it waited for.
     async fn session_resume_admission(
         &self,
         session_id: &SessionId,
-    ) -> tokio_util::sync::DropGuard {
+    ) -> (ResumeAdmission, Option<AgentId>) {
+        let mut opened = None;
         loop {
             let session_id = session_id.clone();
             let outcome = self
@@ -15206,28 +15261,43 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((
                 .with(move |state| {
                     state
                         .session_resume_admission
-                        .retain(|_, claim| !claim.is_cancelled());
+                        .retain(|_, claim| !claim.released.is_cancelled());
                     state
                         .deleting_sessions
                         .retain(|_, claim| !claim.is_cancelled());
-                    if let Some(active) = state
-                        .deleting_sessions
-                        .get(&session_id)
-                        .or_else(|| state.session_resume_admission.get(&session_id))
-                        .cloned()
-                    {
-                        return Err(active);
+                    if let Some(released) = state.deleting_sessions.get(&session_id) {
+                        return Err(ResumeClaim {
+                            released: released.clone(),
+                            ..Default::default()
+                        });
                     }
-                    let claim = CancellationToken::new();
+                    if let Some(active) = state.session_resume_admission.get(&session_id) {
+                        return Err(active.clone());
+                    }
+                    let claim = ResumeClaim::default();
                     state
                         .session_resume_admission
                         .insert(session_id.clone(), claim.clone());
-                    Ok(claim.drop_guard())
+                    Ok(ResumeAdmission {
+                        opened: claim.opened,
+                        _release: claim.released.drop_guard(),
+                    })
                 })
                 .await;
             match outcome {
-                Ok(claim) => return claim,
-                Err(active) => active.cancelled().await,
+                Ok(admission) => return (admission, opened),
+                Err(active) => {
+                    #[cfg(feature = "test-support")]
+                    if let Some(gate) = self
+                        .state
+                        .with(|state| state.contended_resume_test_gate.clone())
+                        .await
+                    {
+                        notify_spawn_operation_test_gate_inner(&gate);
+                    }
+                    active.released.cancelled().await;
+                    opened = active.opened.get().cloned();
+                }
             }
         }
     }
@@ -21560,6 +21630,8 @@ fn spawn_host_inner(
         #[cfg(feature = "test-support")]
         resume_admission_test_gate: None,
         #[cfg(feature = "test-support")]
+        contended_resume_test_gate: None,
+        #[cfg(feature = "test-support")]
         swarm_admission_test_gate: None,
         #[cfg(feature = "test-support")]
         swarm_conversion_test_gate: None,
@@ -21846,7 +21918,7 @@ struct SpawnAgentContext {
     /// claim itself so it can decide, inside it, whether the session still
     /// wants restoring at all; the guard rides along so this spawn does not
     /// deadlock trying to take it a second time.
-    admitted_session: Option<tokio_util::sync::DropGuard>,
+    admitted_session: Option<ResumeAdmission>,
     restoration: Option<Arc<crate::agent::registry::RestorationAdmission>>,
     review_startup_admission: Option<oneshot::Receiver<()>>,
 }
@@ -22186,7 +22258,7 @@ impl HostHandle {
             // inside it. Both things it depends on can change while the claim
             // is contended: a resume can finish and take ownership, and a close
             // can complete and withdraw the intent.
-            let admitted = self.session_resume_admission(&record.id).await;
+            let (admitted, _) = self.session_resume_admission(&record.id).await;
 
             let existing = if restore_state
                 .agent_id

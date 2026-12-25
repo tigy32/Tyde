@@ -4127,6 +4127,9 @@ mod wasm_tests {
             check(bridge::test_sent_lines().iter().any(|line| {
                 serde_json::from_str::<protocol::Envelope>(line).is_ok_and(|frame| frame.kind == FrameKind::SpawnAgent)
             }), "The resume click must cross the production protocol-send seam")?;
+            let resume = find("[data-mobile-test='session-resume']")?;
+            check(resume.has_attribute("disabled") && resume.text_content().as_deref() == Some("Resuming…"),
+                "An opening session must show that its Resume was accepted")?;
             check(projected()?.route == mobile_shell_types::native::NativeRoute::Root,
                 "Pending session resume must not relabel the existing chat as its result")?;
             navigate(NativeIntent::Agents)?;
@@ -4148,6 +4151,8 @@ mod wasm_tests {
                 "Failed resume leaves the original conversation intact")?;
             navigate(NativeIntent::Sessions)?;
             next_tick().await;
+            check(find("[data-mobile-test='session-resume']")?.text_content().as_deref() == Some("Resume"),
+                "A failed resume can be tried again")?;
             find("[data-mobile-test='session-resume']")?.dyn_into::<HtmlElement>().unwrap().click();
             next_tick().await;
             let resumed = fixture_user_agent("resumed-chat", "requested-session");
@@ -5002,6 +5007,7 @@ mod wasm_tests {
                         draft_id: state.chat_draft_id.get_untracked(),
                         source_agent: state.active_agent.get_untracked(),
                         created_agent: None,
+                        resumed_session: None,
                         source_draft: Some(state.chat_input.get_untracked()),
                         source_edit_id: state.chat_edit_id.get_untracked(),
                         clears_draft_options: false,

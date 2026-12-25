@@ -43,6 +43,12 @@ pub async fn spawn_chat(
                         |draft| draft.agent.clone(),
                     ),
                     created_agent: None,
+                    resumed_session: match &payload.params {
+                        protocol::SpawnAgentParams::Resume { session_id, .. } => {
+                            Some(session_id.clone())
+                        }
+                        _ => None,
+                    },
                     source_draft: draft.map(|draft| draft.text.clone()),
                     source_edit_id: draft
                         .map_or_else(|| state.chat_edit_id.get_untracked(), |draft| draft.edit_id),

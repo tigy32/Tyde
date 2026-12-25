@@ -1654,6 +1654,153 @@ async fn a_close_does_not_wait_on_a_held_resume_of_its_session() {
     admission_gate.release_one();
 }
 
+/// Clicking Resume again while the first one is still opening used to add a
+/// card per click once the first got through.
+#[tokio::test]
+async fn repeated_resumes_of_an_opening_session_share_one_agent() {
+    let mut fixture = Fixture::new().await;
+    let spawn_completion = fixture.install_spawn_operation_completion_test_gate();
+    fixture
+        .client
+        .spawn_agent(SpawnAgentPayload {
+            launch_context: protocol::AgentLaunchContext::Standard,
+            name: Some("resumed repeatedly".to_owned()),
+            custom_agent_id: None,
+            parent_agent_id: None,
+            project_id: None,
+            params: SpawnAgentParams::New {
+                workspace_roots: vec!["/tmp/repeated-resume".to_owned()],
+                prompt: "hello".to_owned(),
+                images: None,
+                backend_kind: BackendKind::Claude,
+                launch_profile_id: None,
+                cost_hint: None,
+                access_mode: Default::default(),
+                session_settings: None,
+            },
+        })
+        .await
+        .expect("spawn the card that will be closed");
+    let card: NewAgentPayload = expect_next_event(&mut fixture.client, "card NewAgent")
+        .await
+        .parse_payload()
+        .expect("parse card NewAgent");
+    let start =
+        expect_agent_start_on_stream(&mut fixture.client, &card.instance_stream, "card start")
+            .await;
+    let session = start.session_id.expect("card session id");
+    expect_turn_on_stream(
+        &mut fixture.client,
+        &card.instance_stream,
+        "mock backend response to: hello",
+    )
+    .await;
+    fixture
+        .client
+        .close_agent(&card.instance_stream)
+        .await
+        .expect("close the card");
+    fixture::next_frame_matching_on(&mut fixture.client, "card AgentClosed", |env| {
+        env.kind == FrameKind::AgentClosed
+    })
+    .await;
+
+    spawn_completion.wait_until_entered().await;
+    spawn_completion.release_one();
+
+    // A card that failed to open this session is still around. It must not
+    // answer for the resume that is about to work.
+    let host = fixture.host_for_test();
+    let failing_launch = host
+        .reserve_next_mock_spawn_failure("failed resume", "mock backend forced spawn failure")
+        .await;
+    let resume = |name: Option<&str>| SpawnAgentPayload {
+        launch_context: protocol::AgentLaunchContext::Standard,
+        name: name.map(str::to_owned),
+        custom_agent_id: None,
+        parent_agent_id: None,
+        project_id: None,
+        params: SpawnAgentParams::Resume {
+            session_id: session.clone(),
+            prompt: None,
+        },
+    };
+    let failed_stream = fixture
+        .client
+        .spawn_agent_on_creation_stream(resume(Some("failed resume")))
+        .await
+        .expect("resume that cannot start");
+    let failed = fixture::next_frame_matching_on(&mut fixture.client, "failed card", |env| {
+        env.stream == failed_stream
+    })
+    .await;
+    assert_eq!(
+        failed.kind,
+        FrameKind::AgentStart,
+        "the failed card is open"
+    );
+    spawn_completion.wait_until_entered().await;
+    drop(failing_launch);
+    drop(spawn_completion);
+
+    let first_resume = host.install_resume_admission_test_gate().await;
+    let repeated_resume = host.install_contended_resume_test_gate().await;
+
+    // The first resume opens nothing, so the one behind it opens the session.
+    let rejected = fixture
+        .client
+        .spawn_agent_on_creation_stream(resume(None))
+        .await
+        .expect("resume that is rejected");
+    first_resume.wait_until_entered().await;
+    let first = fixture
+        .client
+        .spawn_agent_on_creation_stream(resume(None))
+        .await
+        .expect("resume behind the rejected one");
+    repeated_resume.wait_until_entered().await;
+    first_resume.panic_on_release();
+    first_resume.release_one();
+    let refusal = fixture::next_frame_matching_on(&mut fixture.client, "rejected resume", |env| {
+        env.stream == rejected || env.stream == first
+    })
+    .await;
+    assert_eq!(refusal.kind, FrameKind::CommandError);
+    assert_eq!(refusal.stream, rejected);
+
+    tokio::select! {
+        () = first_resume.wait_until_entered() => {}
+        _ = fixture::next_frame_matching_on(&mut fixture.client, "first resume", |env| {
+            env.stream == first
+        }) => panic!("a resume was answered by a card that never opened its session"),
+    }
+    let repeated = fixture
+        .client
+        .spawn_agent_on_creation_stream(resume(None))
+        .await
+        .expect("repeated resume");
+    repeated_resume.wait_until_entered().await;
+    first_resume.release_one();
+    first_resume.release_one();
+
+    let mut opened = Vec::new();
+    for _ in 0..2 {
+        let terminal =
+            fixture::next_frame_matching_on(&mut fixture.client, "resume terminal", |env| {
+                env.stream == first || env.stream == repeated
+            })
+            .await;
+        assert_eq!(terminal.kind, FrameKind::AgentStart, "both resumes open");
+        let start: AgentStartPayload = terminal.parse_payload().expect("parse resume terminal");
+        opened.push((terminal.stream, start.agent_id));
+    }
+    assert_ne!(opened[0].0, opened[1].0, "each resume gets its own answer");
+    assert_eq!(
+        opened[0].1, opened[1].1,
+        "the repeated resume must open the agent it waited for"
+    );
+}
+
 /// A resume publishes that it owns a session before its actor exists, because
 /// the actor persists that session's restoration marker before the host
 /// learns the binding a close reads. A resume whose startup fails never gets

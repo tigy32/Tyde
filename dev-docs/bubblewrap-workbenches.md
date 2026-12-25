@@ -99,7 +99,9 @@ agent identity; a backend without that capability is rejected explicitly, and a
 failed relaunch leaves the agent in its source. Modes requiring nested
 namespaces use freshly prepared runtime support and fail explicitly if host
 policy denies them. The foreground command owns its exit status, independently
-of runtime services. A launch owns its terminal only when started by the session
+of runtime services. When it exits, processes it left running are killed, so
+an agent backend's exit always reaches Tyde. The exception is a terminal launch
+with services, which waits for them. A launch owns its terminal only when started by the session
 leader controlling it; an engine command run from a workbench terminal uses that
 terminal without job control. The capability probe reports `namespace_denied`
 only when Bubblewrap exits before delivering its namespaces to the command; any

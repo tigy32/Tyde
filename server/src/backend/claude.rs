@@ -1323,7 +1323,7 @@ impl Drop for ClaudeProcessRuntime {
     /// on both real leak paths:
     ///
     /// - Process self-exit (the dominant leak): the stdout reader hits EOF and
-    ///   calls `mark_process_exited`, which `take()`s the runtime out of the
+    ///   calls `release_exited_process`, which `take()`s the runtime out of the
     ///   state owner; the taken runtime then drops here. (It does NOT wait for
     ///   the `Arc<ClaudeInner>` cycle to resolve, so it fires promptly even
     ///   while other tasks still hold `ClaudeInner`.) The detached reaper
@@ -5188,22 +5188,6 @@ impl ClaudeInner {
             .await
     }
 
-    async fn active_turn_pending_outcome_id(&self) -> Option<u64> {
-        self.state
-            .with(|state| {
-                state.active_turn.as_ref().and_then(|active| {
-                    if active.outcome_tx.is_some()
-                        || matches!(active.owner, ClaudeTurnOwner::Compaction(_))
-                    {
-                        Some(active.id)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .await
-    }
-
     async fn complete_active_turn_with_outcome(&self, turn_id: u64, outcome: TurnOutcome) -> bool {
         let tx = self.take_active_turn_outcome_sender(turn_id).await;
         if let Some(tx) = tx {
@@ -5668,21 +5652,37 @@ impl ClaudeInner {
         }
     }
 
-    async fn mark_process_exited(&self) {
+    /// Takes an exited process out of state, with the turn its exit fails: the
+    /// one installed now, even if its prompt had not been written yet.
+    ///
+    /// This is one transition and comes before that turn settles: settling
+    /// reports idle, and the next message must start a new process rather than
+    /// reach this one. The turn stays installed for its finalizer, which still
+    /// has to publish the failure and then idle.
+    async fn release_exited_process(
+        &self,
+        process_generation: u64,
+    ) -> (Option<ClaudeProcessRuntime>, Option<u64>) {
         self.state
-            .with(|state| state.native_tool_catalog = None)
-            .await;
-        self.drain_background_tasks();
-        // Callers that know the real outcome (exited mid-turn, exited during a
-        // compaction) have already delivered it and left `outcome_tx` empty, so
-        // this is almost always just releasing the quiesce waiters.
-        self.release_active_turn().await;
-        let runtime = self.state.with(|state| state.runtime.take()).await;
-        if let Some(mut runtime) = runtime
-            && let Some(child) = runtime.child.as_mut()
-        {
-            let _ = child.try_wait();
-        }
+            .with_inner(move |state, inner| {
+                if state.process_generation != process_generation {
+                    return (None, None);
+                }
+                let runtime = state.runtime.take();
+                state.native_tool_catalog = None;
+                state.workspace_cwd_result = None;
+                inner.drain_background_tasks();
+                let turn_id = state
+                    .active_turn
+                    .as_ref()
+                    .filter(|turn| {
+                        turn.outcome_tx.is_some()
+                            || matches!(turn.owner, ClaudeTurnOwner::Compaction(_))
+                    })
+                    .map(|turn| turn.id);
+                (runtime, turn_id)
+            })
+            .await
     }
 
     fn drain_background_tasks(&self) {
@@ -5971,13 +5971,8 @@ impl ClaudeInner {
 
     /// Terminally resolve the active turn without asking the CLI for anything.
     ///
-    /// A turn cannot outlive the process running it, so once that process is gone
-    /// nothing may still be waiting on one. Neither existing path covers this:
-    /// `clear_active_turn` only runs when the CLI reports a result, and
-    /// `complete_active_turn_with_outcome` takes just the outcome sender and
-    /// leaves `active_turn` in place. So a process exit left `quiesced_waiters`
-    /// parked with no sender able to fire, making a dead CLI look exactly like a
-    /// wedged one until a timeout expired.
+    /// Shutdown is about to kill the process and close the event stream, so
+    /// nothing may still be waiting on a turn it was running.
     async fn release_active_turn(&self) {
         let Some(active) = self.state.with(|state| state.active_turn.take()).await else {
             return;
@@ -8047,11 +8042,8 @@ async fn read_claude_stdout_persistent(
     inner.set_background_work_active(false);
 
     fail_pending_control_waiters(&inner, process_generation, "Claude CLI process exited").await;
-    let active_turn_id = if let Some(turn_id) = turn_state.active_turn_id {
-        Some(turn_id)
-    } else {
-        inner.active_turn_pending_outcome_id().await
-    };
+    // Dropping the runtime aborts this task, so it is held until the end.
+    let (exited, active_turn_id) = inner.release_exited_process(process_generation).await;
     'exited: {
         let Some(turn_id) = active_turn_id else {
             break 'exited;
@@ -8089,20 +8081,13 @@ async fn read_claude_stdout_persistent(
             .complete_active_turn_with_outcome(turn_id, outcome)
             .await;
     }
-    inner
-        .state
-        .with(|state| {
-            state.workspace_cwd_result = None;
-        })
-        .await;
     // Jobs queued behind the exit run here, still ordered after it; once the
     // queue is closed, later jobs run on their callers.
     turn_jobs.close();
     while let Some(job) = turn_jobs.recv().await {
         job(Arc::clone(&inner)).await;
     }
-    // Taking the runtime aborts this task, so nothing may follow.
-    inner.mark_process_exited().await;
+    drop(exited);
 }
 
 /// Whether a frame is the kind of completion that makes the CLI wake the

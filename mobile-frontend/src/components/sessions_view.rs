@@ -206,6 +206,15 @@ pub fn SessionsView() -> impl IntoView {
                                     });
                                 });
 
+                                let pending = state.native_chat_destination;
+                                let (host_pending, sid_pending) = (host_id.clone(), session_id.clone());
+                                let resuming = Memo::new(move |_| {
+                                    pending.with(|target| target.as_ref().is_some_and(|target| {
+                                        target.local_host_id == host_pending
+                                            && target.resumed_session.as_ref() == Some(&sid_pending)
+                                    }))
+                                });
+
                                 let s_delete = state.clone();
                                 let host_delete = host_id.clone();
                                 let sid_delete = session_id.clone();
@@ -260,13 +269,16 @@ pub fn SessionsView() -> impl IntoView {
                                             </div>
                                         })}
                                         <div style="display: flex; gap: var(--space-2); margin-top: var(--space-3);">
-                                            <Button
-                                                label="Resume"
-                                                variant=ButtonVariant::Primary
-                                                size=ButtonSize::Compact
-                                                data_mobile_test="session-resume"
-                                                on_click=on_resume
-                                            />
+                                            {move || view! {
+                                                <Button
+                                                    label=if resuming.get() { "Resuming…" } else { "Resume" }
+                                                    variant=ButtonVariant::Primary
+                                                    size=ButtonSize::Compact
+                                                    data_mobile_test="session-resume"
+                                                    disabled=resuming.get()
+                                                    on_click=on_resume
+                                                />
+                                            }}
                                             <Button
                                                 label="Delete"
                                                 variant=ButtonVariant::Destructive

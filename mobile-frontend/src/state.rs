@@ -1054,6 +1054,7 @@ pub struct NativeChatDestination {
     pub draft_id: uuid::Uuid,
     pub source_agent: Option<ActiveAgentRef>,
     pub created_agent: Option<AgentId>,
+    pub resumed_session: Option<SessionId>,
     pub source_draft: Option<String>,
     pub source_edit_id: uuid::Uuid,
     pub clears_draft_options: bool,

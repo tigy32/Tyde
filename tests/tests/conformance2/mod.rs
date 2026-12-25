@@ -820,6 +820,14 @@ impl<B: Backend> Harness<B> {
     }
 
     pub async fn prepare_bubblewrap(&mut self) -> (protocol::Project, protocol::Project) {
+        self.prepare_bubblewrap_with_services(serde_json::json!([]))
+            .await
+    }
+
+    pub async fn prepare_bubblewrap_with_services(
+        &mut self,
+        services: serde_json::Value,
+    ) -> (protocol::Project, protocol::Project) {
         assert!(self.backend.is_none(), "prepare before provider launch");
         let parent = self.workspace.path();
         std::fs::write(
@@ -830,7 +838,8 @@ impl<B: Backend> Harness<B> {
         std::fs::create_dir(parent.join(".tyde")).expect("project configuration");
         let configuration = serde_json::json!({
             "runtime_directories": ["private"],
-            "runtime_files": {"private/runtime-boundary.txt": "runtime-created\n"}
+            "runtime_files": {"private/runtime-boundary.txt": "runtime-created\n"},
+            "services": services
         });
         std::fs::write(
             parent.join(".tyde/workbench.json"),
@@ -4256,6 +4265,33 @@ fn has_piped_stdin(pid: u32) -> bool {
         let target = target.to_string_lossy();
         target.starts_with("pipe:") || target.starts_with("socket:")
     })
+}
+
+/// Resolves once the process recorded in `probe` has exited.
+#[cfg(target_os = "linux")]
+pub async fn probed_process_exited(probe: &Path) {
+    let pid = std::fs::read_to_string(probe)
+        .expect("read probed process")
+        .trim()
+        .parse()
+        .expect("probed pid");
+    process_exited(pid).await;
+}
+
+/// Kills only the provider processes beneath `roots`, as a crash would, and
+/// leaves the workbench service and anything the provider started running.
+pub async fn kill_bubblewrap_provider(roots: &std::collections::HashSet<u32>, service: &str) {
+    let providers = bubblewrap_workloads(roots)
+        .await
+        .into_iter()
+        .filter(|pid| {
+            let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let arguments = String::from_utf8_lossy(&arguments);
+            !arguments.contains(service) && !arguments.contains("/runner.py")
+        })
+        .collect::<Vec<_>>();
+    assert!(!providers.is_empty(), "provider must run in the workbench");
+    signal_processes(&providers, libc::SIGKILL);
 }
 
 /// The native commands `runner.py inside` started beneath `roots`. Everything

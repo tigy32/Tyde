@@ -22637,7 +22637,7 @@ impl CodexRpc {
 
     /// Reap the app-server after it exited on its own (stdout EOF → `Closed`).
     ///
-    /// Unlike claude (whose stdout reader calls `mark_process_exited`, which
+    /// Unlike claude (whose stdout reader calls `release_exited_process`, which
     /// removes the runtime from its slot so `Drop` fires), nothing takes the
     /// `CodexRpc` out of `CodexInner` when the process exits mid-session — the
     /// live session still owns `CodexInner`, so `Drop` won't run until

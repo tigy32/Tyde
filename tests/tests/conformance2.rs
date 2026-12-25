@@ -18836,6 +18836,79 @@ async fn real_bubblewrap_session_move<B: Backend>(host: &mut Harness<B>) {
     assert_no_error_message("Bubblewrap session move shutdown", &shutdown);
 }
 
+conformance2_scenario!(real_backend_exit_with_surviving_child, []);
+
+/// A provider can exit while a process it started keeps running in its own
+/// session. In a workbench with a service, that used to keep the provider's
+/// pipes open, so the turn never settled and Stop, Close and Resume all hung.
+async fn real_backend_exit_with_surviving_child<B: Backend>(host: &mut Harness<B>) {
+    if !isolated_process_case(host).await {
+        return;
+    }
+    const SERVICE: &str = "tyde-conformance-service";
+    let (project, _peer) = host
+        .prepare_bubblewrap_with_services(serde_json::json!([{
+            "name": "required",
+            "command": ["python3", "-c", "import os, signal, socket
+with socket.socket(socket.AF_UNIX) as ready:
+    ready.connect(os.environ['TYDE_WORKBENCH_RUNTIME'] + '/ready.sock')
+    ready.sendall(b'ready')
+signal.pause()", SERVICE],
+            "environment": {},
+            "ready_notification": "ready.sock",
+            "stop_command": []
+        }]))
+        .await;
+    std::fs::write(
+        host.workspace().join("survivor.py"),
+        "import os, subprocess
+child = subprocess.Popen(['sleep', '3600'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+with open('survivor.tmp', 'w') as probe:
+    probe.write(str(child.pid))
+os.rename('survivor.tmp', 'survivor.pid')
+child.wait()
+",
+    )
+    .expect("write the command that leaves a process behind");
+    let probe = host.workspace().join("survivor.pid");
+    let prompt = "Use your real shell tool with the default workspace cwd to run this exact command \
+                  in the foreground and wait for it, not in the background: python3 survivor.py";
+
+    let before_agent = direct_child_processes().await;
+    tyde_process_env::launch::ExecutionScope::new(Some(project))
+        .run(async {
+            let agent = spawn_agent(host, prompt).await;
+            wait_for_process_probe(host, &probe).await;
+            let launchers = direct_child_processes()
+                .await
+                .difference(&before_agent)
+                .copied()
+                .collect();
+            kill_bubblewrap_provider(&launchers, SERVICE).await;
+            while !matches!(
+                host.next_chat_unbounded().await,
+                ChatEvent::TypingStatusChanged(false)
+            ) {}
+            let next = "Do not use any tools. Reply with exactly TYDE_AFTER_EXIT.";
+            match try_send_prompt(host, &agent, next).await {
+                SendOutcome::Accepted => {
+                    let reply = collect_turn(host, &agent, next).await;
+                    assert_final_text_contains(&reply, "TYDE_AFTER_EXIT");
+                    eprintln!("follow-up answered");
+                }
+                SendOutcome::Closed => {
+                    host.collect_until_backend_closed().await;
+                    eprintln!("follow-up refused by a closed backend");
+                }
+                SendOutcome::Busy(_) => panic!("an idle agent reported a turn in progress"),
+            }
+            #[cfg(target_os = "linux")]
+            probed_process_exited(&probe).await;
+            host.shutdown().await;
+        })
+        .await;
+}
+
 conformance2_scenario!(real_bubblewrap_workbench, []);
 
 async fn real_bubblewrap_workbench<B: Backend>(host: &mut Harness<B>) {
