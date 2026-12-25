@@ -22,6 +22,9 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+/// How long a Shortcut keeps trying to reach its host.
+const CONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
 const SHORTCUT_NOTE: &str = "Sent from an iOS Shortcut; the request may have been dictated.";
 const SCREENSHOT_NOTE: &str = "The attached screenshot shows what was on the phone screen when \
 the shortcut ran.";
@@ -200,10 +203,28 @@ async fn launch(
     })
 }
 
+/// Waits for a usable host stream, reconnecting through failures until
+/// [`CONNECT_WINDOW`] closes: the dictated request is lost if this gives up.
 pub(crate) async fn bootstrapped_stream(
     state: &AppState,
     host: &LocalHostId,
     label: &str,
+) -> Result<protocol::StreamPath, String> {
+    let last_failure = RefCell::new(None);
+    tokio::select! {
+        result = connect_until_bootstrapped(state, host, label, &last_failure) => result,
+        () = crate::app::sleep(CONNECT_WINDOW) => Err(match last_failure.take() {
+            Some(message) => format!("Could not connect to {label}: {message}"),
+            None => format!("Could not connect to {label}: it did not answer within a minute"),
+        }),
+    }
+}
+
+async fn connect_until_bootstrapped(
+    state: &AppState,
+    host: &LocalHostId,
+    label: &str,
+    last_failure: &RefCell<Option<String>>,
 ) -> Result<protocol::StreamPath, String> {
     // The transport may have died while the page was suspended, so a
     // connected host proves itself live first. A replacement is applied by
@@ -221,48 +242,65 @@ pub(crate) async fn bootstrapped_stream(
         })
         .await;
     }
-    // A retrying actor keeps its last failure visible during backoff. That is
-    // not this request's outcome, so only a live or in-flight attempt is
-    // reused; anything else starts a fresh attempt whose result is awaited.
-    if !matches!(
-        state
-            .connection_statuses
-            .with_untracked(|statuses| statuses.get(host).cloned()),
-        Some(
-            ConnectionStatus::Connected
-                | ConnectionStatus::Connecting
-                | ConnectionStatus::Bootstrapping
-        )
-    ) {
-        crate::bridge::reconnect_paired_host(host)
-            .await
-            .map_err(|error| format!("Could not connect to {label}: {error}"))?;
-    }
-    let watched = (state.clone(), host.clone(), label.to_owned());
-    until(move || {
-        let (state, host, label) = &watched;
-        match state
-            .connection_statuses
-            .with(|statuses| statuses.get(host).cloned())
-        {
-            Some(ConnectionStatus::Connected)
-                if state.host_bootstrap_applied_for_current_stream(host) =>
-            {
-                state.host_stream_untracked(host).map(Ok)
-            }
-            Some(ConnectionStatus::Error(message) | ConnectionStatus::Retrying(message)) => {
-                Some(Err(format!("Could not connect to {label}: {message}")))
-            }
-            Some(ConnectionStatus::NeedsAction { .. }) => Some(Err(format!(
-                "{label} needs attention. Open Tyde to reconnect it."
-            ))),
-            Some(ConnectionStatus::UpdateRequired { .. }) => Some(Err(format!(
-                "{label} needs an update before Tyde can connect."
-            ))),
-            _ => None,
+    loop {
+        // A retrying actor keeps its last failure visible during backoff. That
+        // is not this request's outcome, so only a live or in-flight attempt
+        // is reused; anything else starts a fresh attempt.
+        let reuse = matches!(
+            state
+                .connection_statuses
+                .with_untracked(|statuses| statuses.get(host).cloned()),
+            Some(
+                ConnectionStatus::Connected
+                    | ConnectionStatus::Connecting
+                    | ConnectionStatus::Bootstrapping
+            )
+        );
+        if !reuse && let Err(error) = crate::bridge::reconnect_paired_host(host).await {
+            log::warn!("quick launch could not start connecting to {host}: {error}");
         }
-    })
-    .await
+        let watched = (state.clone(), host.clone(), label.to_owned());
+        let settled = until(move || {
+            let (state, host, label) = &watched;
+            match state
+                .connection_statuses
+                .with(|statuses| statuses.get(host).cloned())
+            {
+                Some(ConnectionStatus::Connected)
+                    if state.host_bootstrap_applied_for_current_stream(host) =>
+                {
+                    state
+                        .host_stream_untracked(host)
+                        .map(|stream| Attempt::Settled(Ok(stream)))
+                }
+                Some(ConnectionStatus::Error(message) | ConnectionStatus::Retrying(message)) => {
+                    Some(Attempt::Failed(message))
+                }
+                Some(ConnectionStatus::NeedsAction { .. }) => Some(Attempt::Settled(Err(format!(
+                    "{label} needs attention. Open Tyde to reconnect it."
+                )))),
+                Some(ConnectionStatus::UpdateRequired { .. }) => Some(Attempt::Settled(Err(
+                    format!("{label} needs an update before Tyde can connect."),
+                ))),
+                _ => None,
+            }
+        })
+        .await;
+        match settled {
+            Attempt::Settled(result) => return result,
+            Attempt::Failed(message) => {
+                last_failure.replace(Some(message));
+            }
+        }
+        // The actor's backoff grows to half this window, so each failure gets
+        // a fresh attempt at a steady pace instead.
+        crate::app::sleep(mobile_pairing::RECONNECT_INITIAL).await;
+    }
+}
+
+enum Attempt {
+    Settled(Result<protocol::StreamPath, String>),
+    Failed(String),
 }
 
 /// Resolves with the first `Some` the reactive `check` yields; it re-runs

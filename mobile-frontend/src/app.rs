@@ -470,12 +470,12 @@ fn unix_time_ms() -> u64 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn sleep(duration: Duration) {
+pub(crate) async fn sleep(duration: Duration) {
     tokio::time::sleep(duration).await;
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn sleep(duration: Duration) {
+pub(crate) async fn sleep(duration: Duration) {
     tyde_time::sleep(duration).await;
 }
 
@@ -2453,24 +2453,58 @@ mod wasm_tests {
                 "Connection boundary result changed"
             );
             // A Shortcut run from another app finds the actor retrying behind
-            // that failure; it must start a fresh attempt and reach bootstrap
-            // instead of reporting the stale failure as its own outcome.
-            wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(
-                http.call3(
-                    &wasm_bindgen::JsValue::NULL,
-                    &format!("{base}/control").into(),
-                    &"POST".into(),
-                    &"ready".into(),
-                )
-                .unwrap(),
-            ))
-            .await
-            .unwrap();
+            // that failure. It must outlast failed attempts, naming the cause
+            // only once its window closes, and reach bootstrap when the host
+            // comes back.
+            let control = |mode: &str| {
+                wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(
+                    http.call3(
+                        &wasm_bindgen::JsValue::NULL,
+                        &format!("{base}/control").into(),
+                        &"POST".into(),
+                        &mode.into(),
+                    )
+                    .unwrap(),
+                ))
+            };
+            control("unavailable").await.unwrap();
             configure(&base);
             PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.set(Some(
                 unix_time_ms() - BACKGROUND_RECONNECT_AFTER.as_millis() as u64,
             )));
-            let stream = crate::quick_launch::bootstrapped_stream(&state, &host, "Studio").await;
+            let mut outcomes = Vec::new();
+            for host_returns in [false, true] {
+                while statuses.try_recv().is_ok() {}
+                let shortcut = crate::quick_launch::bootstrapped_stream(&state, &host, "Studio");
+                tokio::pin!(shortcut);
+                let mut failures = 0;
+                while failures < 2 {
+                    tokio::select! {
+                        result = &mut shortcut => return Err(format!(
+                            "the Shortcut gave up after {failures} failed attempts: {result:?}"
+                        )),
+                        event = statuses.recv() => {
+                            let event = event.expect("connection actor status subscription");
+                            if event.local_host_id == host
+                                && matches!(event.status, PairedHostConnectionStatus::Retrying { .. })
+                            {
+                                failures += 1;
+                            }
+                        }
+                    }
+                }
+                if host_returns {
+                    control("ready").await.unwrap();
+                } else {
+                    expire.call0(&wasm_bindgen::JsValue::NULL).unwrap();
+                }
+                outcomes.push(shortcut.await);
+            }
+            let stream = outcomes.pop().unwrap();
+            ensure!(
+                outcomes == [Err("Could not connect to Studio: Relay service temporarily unavailable".to_owned())],
+                "a Shortcut whose window closes must name the last failure"
+            );
             PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.set(None));
             let stream = stream?;
             ensure!(
