@@ -1637,6 +1637,19 @@ pub fn reorder_projects(
     }
     reordered_ids.insert(insert_index, dragged_id);
 
+    // A person arranges projects for themselves; workbenches keep one order.
+    if matches!(scope, ProjectReorderScope::TopLevel)
+        && leptos::prelude::untrack(|| state.joined_host(&host_id))
+    {
+        state.change_view(
+            &host_id,
+            protocol::ProfileViewUpdate::SetProjectOrder {
+                project_ids: reordered_ids,
+            },
+        );
+        return;
+    }
+
     let payload = ProjectReorderPayload {
         scope,
         project_ids: reordered_ids,
@@ -1881,6 +1894,7 @@ mod wasm_tests {
             let agent_id = AgentId("codex-agent".to_owned());
             state.agents.update(|agents| {
                 agents.push(crate::state::AgentInfo {
+                    owner: None,
                     tyde_permissions: Default::default(),
                     host_id: "host-a".to_owned(),
                     agent_id: AgentId("claude-agent".to_owned()),
@@ -1902,6 +1916,7 @@ mod wasm_tests {
                     review_recipient: false,
                 });
                 agents.push(crate::state::AgentInfo {
+                    owner: None,
                     tyde_permissions: Default::default(),
                     host_id: "host-a".to_owned(),
                     agent_id: agent_id.clone(),
@@ -1961,6 +1976,7 @@ mod wasm_tests {
             });
             state.agents.update(|agents| {
                 agents.push(crate::state::AgentInfo {
+                    owner: None,
                     tyde_permissions: Default::default(),
                     host_id: "host-a".to_owned(),
                     agent_id: AgentId("terminated-agent".to_owned()),

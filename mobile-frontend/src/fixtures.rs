@@ -240,6 +240,7 @@ pub fn seed_state(state: &AppState) {
     ]);
     state.agents.set(vec![
         AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: agent_id.clone(),
             name: "Mira".to_owned(),
@@ -257,6 +258,7 @@ pub fn seed_state(state: &AppState) {
             review_recipient: false,
         },
         AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: AgentId("fixture-agent-tychat".to_owned()),
             name: "Read-state sync".to_owned(),
@@ -274,6 +276,7 @@ pub fn seed_state(state: &AppState) {
             review_recipient: false,
         },
         AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: AgentId("fixture-agent-loose".to_owned()),
             name: "What does dvh do on iOS?".to_owned(),
@@ -665,6 +668,7 @@ fn seed_board(state: &AppState, host: &LocalHostId) {
         sessions.push(crate::state::SessionInfo {
             local_host_id: host.clone(),
             summary: protocol::SessionSummary {
+                owner: None,
                 id: SessionId("fixture-workbench-archive".into()),
                 backend_kind: BackendKind::Codex,
                 launch_profile_id: None,

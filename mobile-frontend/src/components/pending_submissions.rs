@@ -1103,6 +1103,7 @@ mod wasm_tests {
                 m.insert(host.clone(), protocol::StreamPath("/host/h1".to_owned()));
             });
             state.agents.set(vec![crate::state::AgentInfo {
+                owner: None,
                 local_host_id: host.clone(),
                 agent_id: protocol::AgentId("agent-1".to_owned()),
                 name: "Agent".to_owned(),
@@ -1617,6 +1618,7 @@ mod wasm_tests {
                     m.insert(host.clone(), 8);
                 });
                 state.agents.set(vec![crate::state::AgentInfo {
+                    owner: None,
                     local_host_id: host.clone(),
                     agent_id: protocol::AgentId("agent-1".to_owned()),
                     name: "Agent".to_owned(),
@@ -1908,6 +1910,7 @@ mod wasm_tests {
                 m.insert(host.clone(), 8);
             });
             state.agents.set(vec![crate::state::AgentInfo {
+                owner: None,
                 local_host_id: host.clone(),
                 agent_id: protocol::AgentId("agent-1".to_owned()),
                 name: "Agent".to_owned(),

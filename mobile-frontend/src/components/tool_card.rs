@@ -2412,6 +2412,7 @@ mod wasm_tests {
         }));
         state.agents.update(|agents| {
             agents.push(AgentInfo {
+                owner: None,
                 local_host_id,
                 agent_id,
                 name: "Claude".to_owned(),
@@ -4527,6 +4528,7 @@ mod wasm_tests {
 
     fn child_agent_on(host: &str, agent_id: &str, name: &str, started: bool) -> AgentInfo {
         AgentInfo {
+            owner: None,
             local_host_id: LocalHostId(host.to_owned()),
             agent_id: AgentId(agent_id.to_owned()),
             name: name.to_owned(),

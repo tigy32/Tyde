@@ -1602,6 +1602,7 @@ mod wasm_tests {
         name: &str,
     ) -> crate::state::AgentInfo {
         crate::state::AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: AgentId(id.to_owned()),
             name: name.to_owned(),

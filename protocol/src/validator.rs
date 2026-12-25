@@ -661,6 +661,15 @@ impl ProtocolValidator {
                     envelope.stream
                 ),
             )),
+            FrameKind::AgentOwnerChanged => parse_host_payload::<crate::AgentOwnerChangedPayload>(
+                self, envelope, "AgentOwnerChanged",
+            ),
+            FrameKind::ProfilesState => {
+                parse_host_payload::<crate::ProfilesState>(self, envelope, "ProfilesState")
+            }
+            FrameKind::ProfileCommand => parse_host_payload::<crate::ProfileCommandPayload>(
+                self, envelope, "ProfileCommand",
+            ),
             FrameKind::AgentTydePermissionsChanged => parse_host_payload::<crate::AgentTydePermissionsChangedPayload>(
                 self, envelope, "AgentTydePermissionsChanged",
             ),
@@ -1454,6 +1463,25 @@ impl ProtocolValidator {
                             format!("failed to parse message access payload: {error}"),
                         )
                     })?;
+            }
+            FrameKind::AgentOwnerChanged => {
+                let payload: crate::AgentOwnerChangedPayload =
+                    envelope.parse_payload().map_err(|error| {
+                        build_violation(
+                            &recent_frames,
+                            envelope,
+                            Some(state.backend_kind),
+                            format!("failed to parse chat owner payload: {error}"),
+                        )
+                    })?;
+                if !state.saw_agent_start || payload.agent_id != state.agent_id {
+                    return Err(build_violation(
+                        &recent_frames,
+                        envelope,
+                        Some(state.backend_kind),
+                        "Chat owner must target the started agent on this stream".to_owned(),
+                    ));
+                }
             }
             FrameKind::AgentTydePermissionsChanged => {
                 let payload: crate::AgentTydePermissionsChangedPayload =

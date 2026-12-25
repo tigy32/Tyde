@@ -42,7 +42,7 @@ use uuid::Uuid;
 use crate::agent::InterruptOutcome;
 use crate::connection::ConnectionOrigin;
 use crate::error::{AppError, AppResult};
-use crate::host::HostHandle;
+use crate::host::{ConnectedDevice, HostHandle};
 use crate::stream::Stream;
 
 /// Frames that act on the calling device are valid only from a mobile
@@ -50,7 +50,7 @@ use crate::stream::Stream;
 fn mobile_device(origin: &ConnectionOrigin, command: &'static str) -> AppResult<MobileDeviceId> {
     match origin {
         ConnectionOrigin::Mobile { device_id } => Ok(device_id.clone()),
-        ConnectionOrigin::Desktop => Err(AppError::invalid(
+        ConnectionOrigin::Desktop { .. } => Err(AppError::invalid(
             command,
             "this command is only valid from a paired mobile device",
         )),
@@ -75,6 +75,7 @@ pub(crate) async fn route_client_envelope(
         validate_spawn_agent(&payload)?;
         return host.start_spawn_agent_operation(
             payload,
+            origin.device().as_ref(),
             envelope.stream.clone(),
             host_output_stream.with_path(envelope.stream),
         );
@@ -193,6 +194,16 @@ pub(crate) async fn route_client_envelope(
                         })?;
                 }
             }
+            FrameKind::ProfileCommand => {
+                let payload = parse_payload(&envelope, "profile_command")?;
+                host.profile_command(
+                    origin.device(),
+                    payload,
+                    envelope.stream,
+                    host_output_stream,
+                )
+                .await?;
+            }
             FrameKind::DotsCommand => {
                 let payload: protocol::DotsCommandPayload =
                     parse_payload(&envelope, "dots_command")?;
@@ -303,6 +314,7 @@ pub(crate) async fn route_client_envelope(
                 validate_spawn_agent(&payload)?;
                 host.start_spawn_agent_operation(
                     payload,
+                    origin.device().as_ref(),
                     envelope.stream,
                     host_output_stream.clone(),
                 )?;
@@ -324,8 +336,10 @@ pub(crate) async fn route_client_envelope(
                 let payload: ProjectCreatePayload = parse_payload(&envelope, "project_create")?;
                 ensure_non_empty("project_create", "name", payload.name.as_str())?;
                 validate_project_roots(&payload.roots)?;
-                host.admit_project_mutation(
-                    protocol::ProjectMutation::Create(payload),
+                host.create_client_project(
+                    payload,
+                    origin.device().as_ref(),
+                    envelope.stream,
                     host_output_stream.clone(),
                 )
                 .await?;
@@ -474,7 +488,8 @@ pub(crate) async fn route_client_envelope(
                     "workflow_id",
                     payload.workflow_id.0.as_str(),
                 )?;
-                host.trigger_workflow(payload).await?;
+                host.trigger_workflow(payload, origin.device().as_ref())
+                    .await?;
             }
             FrameKind::CancelWorkflow => {
                 let payload: CancelWorkflowPayload = parse_payload(&envelope, "cancel_workflow")?;
@@ -791,6 +806,7 @@ pub(crate) async fn route_client_envelope(
                 };
                 deliver_agent_input(
                     host,
+                    origin.device(),
                     agent_id,
                     input,
                     stream_path,
@@ -823,6 +839,7 @@ pub(crate) async fn route_client_envelope(
 
                 deliver_agent_input(
                     host,
+                    origin.device(),
                     agent_id,
                     AgentInput::SendMessage(payload),
                     stream_path,
@@ -855,6 +872,7 @@ pub(crate) async fn route_client_envelope(
 
                 deliver_agent_input(
                     host,
+                    origin.device(),
                     agent_id,
                     AgentInput::SteerMessage(payload),
                     stream_path,
@@ -869,6 +887,7 @@ pub(crate) async fn route_client_envelope(
                 let payload: protocol::GoalControl = parse_payload(&envelope, "goal_control")?;
                 deliver_agent_input(
                     host,
+                    origin.device(),
                     agent_id,
                     AgentInput::GoalControl(payload),
                     stream_path,
@@ -897,6 +916,7 @@ pub(crate) async fn route_client_envelope(
 
                 deliver_agent_input(
                     host,
+                    origin.device(),
                     agent_id,
                     AgentInput::CancelQueuedMessage(payload),
                     stream_path,
@@ -913,6 +933,7 @@ pub(crate) async fn route_client_envelope(
 
                 deliver_agent_input(
                     host,
+                    origin.device(),
                     agent_id,
                     AgentInput::SendQueuedMessageNow(payload),
                     stream_path,
@@ -1052,6 +1073,7 @@ pub(crate) async fn route_client_envelope(
 
                 deliver_agent_input(
                     host,
+                    origin.device(),
                     agent_id,
                     AgentInput::UpdateSessionSettings(payload),
                     stream_path,
@@ -2010,6 +2032,7 @@ async fn send_agent_not_running_error(stream: Stream, agent_id: AgentId) {
 /// "agent not running".
 async fn deliver_agent_input(
     host: &HostHandle,
+    device: Option<ConnectedDevice>,
     agent_id: AgentId,
     input: AgentInput,
     stream_path: StreamPath,
@@ -2088,29 +2111,41 @@ async fn deliver_agent_input(
                 let receipt = agent.enqueue_human_input(input, id, action, host.config.clone());
                 let stream = host_output_stream.with_path(stream_path);
                 let status_stream = host_output_stream.clone();
+                let host = host.clone();
                 tokio::spawn(async move {
                     let result = match receipt {
                         Ok(receipt) => receipt.wait().await,
                         Err(error) => Err(error),
                     };
-                    if let Some(id) = status_id {
-                        let status = human_input_status(&result);
-                        send_human_input_status(&status_stream, agent_id, id, status);
-                        return;
-                    }
-                    if let Err(error) = result {
-                        if matches!(error, crate::agent::AgentDeliveryFailure::Reported(_)) {
-                            return;
-                        }
+                    let report = |agent_id: &AgentId, message: String| {
                         let payload = AgentErrorPayload {
-                            agent_id,
+                            agent_id: agent_id.clone(),
                             code: AgentErrorCode::Internal,
-                            message: error.to_string(),
+                            message,
                             fatal: false,
                         };
                         if let Ok(value) = serde_json::to_value(payload) {
                             let _ = stream.send_value(FrameKind::AgentError, value);
                         }
+                    };
+                    if let Some(id) = status_id {
+                        let status = human_input_status(&result);
+                        send_human_input_status(&status_stream, agent_id.clone(), id, status);
+                    } else if let Err(error) = &result
+                        && !matches!(error, crate::agent::AgentDeliveryFailure::Reported(_))
+                    {
+                        report(&agent_id, error.to_string());
+                    }
+                    if result.is_err() {
+                        return;
+                    }
+                    if let Err(error) = host.claim_messaged_chat(device.as_ref(), &agent_id).await {
+                        report(
+                            &agent_id,
+                            format!(
+                                "Your message was sent, but the chat could not be assigned to you: {error}"
+                            ),
+                        );
                     }
                 });
                 return;

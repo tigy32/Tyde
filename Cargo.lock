@@ -8677,6 +8677,7 @@ dependencies = [
  "core-foundation-sys",
  "cpal",
  "devtools-protocol",
+ "gethostname",
  "gtk",
  "host-config",
  "image",

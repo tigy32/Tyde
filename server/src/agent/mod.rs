@@ -540,6 +540,10 @@ enum AgentCommand {
         access: protocol::AgentTydePermissions,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    SetOwner {
+        owner: Option<protocol::ProfileId>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     TychatDeliver {
         message: protocol::TychatOwnerMessage,
         after_interrupt: bool,
@@ -2540,6 +2544,17 @@ impl AgentHandle {
         result
             .await
             .map_err(|_| "Agent did not acknowledge the permission decision".to_owned())?
+    }
+
+    /// Queues the change without waiting: a starting agent applies it once its
+    /// session exists. The receiver settles when the actor has applied it.
+    pub(super) fn set_owner(
+        &self,
+        owner: Option<protocol::ProfileId>,
+    ) -> oneshot::Receiver<Result<(), String>> {
+        let (reply, result) = oneshot::channel();
+        let _ = self.tx.send(AgentCommand::SetOwner { owner, reply });
+        result
     }
 
     pub(crate) async fn set_tyde_permissions(
@@ -4685,6 +4700,7 @@ pub(crate) fn spawn_agent_actor(
         // queues the same way and its resume behavior must not change.
         let mut acknowledged_gated_deliveries: usize = 0;
         let mut pending_name_commands = VecDeque::new();
+        let mut pending_owner_commands = VecDeque::new();
         assert!(
             resume_session_id.is_none() || fork_from_session_id.is_none(),
             "spawn request cannot both resume and fork a session"
@@ -5115,6 +5131,9 @@ pub(crate) fn spawn_agent_actor(
                             #[cfg(feature = "test-support")]
                             notify_startup_name_stashed_test_gate(&current_start.name);
                         }
+                        command @ AgentCommand::SetOwner { .. } => {
+                            pending_owner_commands.push_back(command);
+                        }
                         command @ AgentCommand::ApplyGeneratedName { .. } => {
                             pending_name_commands.push_back(command);
                             #[cfg(feature = "test-support")]
@@ -5269,7 +5288,10 @@ pub(crate) fn spawn_agent_actor(
             }
         };
         drop(startup_future);
-        for command in pending_name_commands {
+        for command in pending_name_commands
+            .into_iter()
+            .chain(pending_owner_commands)
+        {
             let _ = actor_tx.send(command);
         }
         if let Some(reply) = deferred_restart_stop {
@@ -12190,11 +12212,25 @@ pub(crate) fn spawn_agent_actor(
                                 let _ = reply.send(Ok(()));
                             }
                         }
+                        AgentCommand::SetOwner { owner, reply } => {
+                            let result = apply_agent_owner(
+                                AgentStartChangeContext {
+                                    current_start: &mut current_start,
+                                    start_tx: &start_tx,
+                                    event_log: &mut event_log,
+                                    subscribers: &mut subscribers,
+                                    session_store: &session_store,
+                                },
+                                owner,
+                            )
+                            .await;
+                            let _ = reply.send(result);
+                        }
                         AgentCommand::SetTydePermissions { access, reply } => {
                             let result = if !matches!(lifecycle, ActorLifecycle::Running) {
                                 Err("Agent is not running".to_owned())
                             } else {
-                                apply_agent_tyde_permissions(AgentTydePermissionsContext {
+                                apply_agent_tyde_permissions(AgentStartChangeContext {
                                     current_start: &mut current_start,
                                     start_tx: &start_tx,
                                     event_log: &mut event_log,
@@ -12986,9 +13022,22 @@ pub(crate) fn spawn_relay_agent_actor(
             .timing
             .restore(timing, &session_store, &session_id, &status_handle)
             .await;
-        if let Err(error) = recovery {
+        // The host creates this record without an owner. Later reassignments
+        // reach this actor as commands, so they are always saved after this.
+        let saved = match (recovery, current_start.owner.clone()) {
+            (Err(error), _) => Err(format!("Cannot bind durable native recovery: {error}")),
+            (Ok(_), Some(owner)) => {
+                let session_id = session_id.clone();
+                run_session_store_io(&session_store, move |store| {
+                    store.set_owner(&[session_id], Some(owner))
+                })
+                .await
+                .map_err(|error| format!("Cannot save who owns this sub-agent: {error}"))
+            }
+            (Ok(_), None) => Ok(()),
+        };
+        if let Err(message) = saved {
             startup_tx.send_replace(Some(Err(StartupFailure::SessionPersistenceFailed)));
-            let message = format!("Cannot bind durable native recovery: {error}");
             status_handle
                 .update(|status| {
                     status.terminated = true;
@@ -13546,6 +13595,20 @@ pub(crate) fn spawn_relay_agent_actor(
                         AgentCommand::MoveToProject { reply, .. } => { let _ = reply.send(Err("This agent cannot move in its current state".to_owned())); }
             AgentCommand::RecordHandoff { reply, .. } => {
                 let _ = reply.send(Err("Handoff source is not running".to_owned()));
+            }
+            AgentCommand::SetOwner { owner, reply } => {
+                let result = apply_agent_owner(
+                    AgentStartChangeContext {
+                        current_start: &mut current_start,
+                        start_tx: &start_tx,
+                        event_log: &mut event_log,
+                        subscribers: &mut subscribers,
+                        session_store: &session_store,
+                    },
+                    owner,
+                )
+                .await;
+                let _ = reply.send(result);
             }
             AgentCommand::SetTydePermissions { reply, .. }
             | AgentCommand::RequestTydePermissions { reply, .. }
@@ -14291,7 +14354,7 @@ async fn broadcast_permission_request(
     .await;
 }
 
-struct AgentTydePermissionsContext<'a> {
+struct AgentStartChangeContext<'a> {
     current_start: &'a mut AgentStartPayload,
     start_tx: &'a watch::Sender<AgentStartPayload>,
     event_log: &'a mut AgentEventLog,
@@ -14300,7 +14363,7 @@ struct AgentTydePermissionsContext<'a> {
 }
 
 async fn apply_agent_tyde_permissions(
-    context: AgentTydePermissionsContext<'_>,
+    context: AgentStartChangeContext<'_>,
     access: protocol::AgentTydePermissions,
 ) -> Result<(), String> {
     if context.current_start.tyde_permissions == access {
@@ -14331,6 +14394,37 @@ async fn apply_agent_tyde_permissions(
         ?access,
         "Agent Tyde permissions changed without injecting input"
     );
+    Ok(())
+}
+
+/// Moves this chat to another person. Unlike a permission change it is valid in
+/// every actor state, including after a failed start with nothing saved.
+async fn apply_agent_owner(
+    context: AgentStartChangeContext<'_>,
+    owner: Option<protocol::ProfileId>,
+) -> Result<(), String> {
+    if context.current_start.owner == owner {
+        return Ok(());
+    }
+    if let Some(session_id) = context.current_start.session_id.clone() {
+        let owner = owner.clone();
+        run_session_store_io(context.session_store, move |store| {
+            store.set_owner(&[session_id], owner)
+        })
+        .await?;
+    }
+    context.current_start.owner = owner.clone();
+    overwrite_agent_start_payload(context.event_log, context.current_start);
+    context.start_tx.send_replace(context.current_start.clone());
+    broadcast_live_event(
+        context.subscribers,
+        FrameKind::AgentOwnerChanged,
+        &protocol::AgentOwnerChangedPayload {
+            agent_id: context.current_start.agent_id.clone(),
+            owner,
+        },
+    )
+    .await;
     Ok(())
 }
 
@@ -15146,6 +15240,20 @@ async fn park_terminal_agent(
             AgentCommand::RecordHandoff { reply, .. } => {
                 let _ = reply.send(Err("Handoff source is not running".to_owned()));
             }
+            AgentCommand::SetOwner { owner, reply } => {
+                let result = apply_agent_owner(
+                    AgentStartChangeContext {
+                        current_start,
+                        start_tx,
+                        event_log,
+                        subscribers,
+                        session_store,
+                    },
+                    owner,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
             AgentCommand::SetTydePermissions { reply, .. }
             | AgentCommand::RequestTydePermissions { reply, .. }
             | AgentCommand::DenyTydePermissionRequest { reply, .. } => {
@@ -15474,6 +15582,20 @@ async fn park_relay_terminal_agent(
             }
             AgentCommand::RecordHandoff { reply, .. } => {
                 let _ = reply.send(Err("Handoff source is not running".to_owned()));
+            }
+            AgentCommand::SetOwner { owner, reply } => {
+                let result = apply_agent_owner(
+                    AgentStartChangeContext {
+                        current_start,
+                        start_tx,
+                        event_log,
+                        subscribers,
+                        session_store,
+                    },
+                    owner,
+                )
+                .await;
+                let _ = reply.send(result);
             }
             AgentCommand::SetTydePermissions { reply, .. }
             | AgentCommand::RequestTydePermissions { reply, .. }
@@ -16035,6 +16157,7 @@ fn startup_reservation(
         },
     };
     crate::store::session::StartupReservation {
+        owner: start.owner.clone(),
         input_origin: first_input.origin.clone(),
         swarm_membership: start.swarm_membership.clone(),
         agent_id: start.agent_id.clone(),
@@ -16203,6 +16326,7 @@ async fn persist_agent_session(
             .await?;
         let saved_session = session_id.clone();
         let permissions = current_start.tyde_permissions;
+        let owner = current_start.owner.clone();
         let source = match crate::backend::token_usage_tracking_mode(current_start.backend_kind) {
             TokenUsageTrackingMode::Messages => {
                 crate::store::session::TaskAccountingSource::CanonicalMessages
@@ -16223,6 +16347,7 @@ async fn persist_agent_session(
             }
             store.update(&saved_session, |record| {
                 record.tyde_permissions = permissions;
+                record.owner = owner;
                 record.task_accounting_source = Some(source);
             })
         })

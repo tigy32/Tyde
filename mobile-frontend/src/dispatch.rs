@@ -37,7 +37,7 @@ use crate::state::{
     HeartbeatOutcome, HostBrowseSession, LocalHostId, PositionedCompactionMarker, ProjectDiffRef,
     ProjectFileRef, ProjectFileState, ProjectInfo, ReviewRef, SessionHistoryState, SessionInfo,
     SessionListLoadState, StreamingState, ToolRequestEntry, TransientEvent,
-    reduce_project_diff_response, sort_project_infos,
+    reduce_project_diff_response,
 };
 use settings_model::{HostBootstrapPayload, HostSettingsPayload};
 
@@ -125,6 +125,7 @@ pub fn prime_host_with_bootstrap_for_tests(
         release_version: None,
     };
     let mut bootstrap = BootstrapHostPayload {
+        profiles: Default::default(),
         workbench_support: Default::default(),
         self_improvement: Default::default(),
         tychat: Default::default(),
@@ -448,10 +449,14 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
         }
         FrameKind::CommandError => {
             if let Ok(payload) = envelope.parse_payload::<CommandErrorPayload>() {
-                let message = format!(
-                    "{} failed on {}: {}",
-                    payload.operation, payload.stream, payload.message
-                );
+                let message = if payload.request_kind == FrameKind::ProfileCommand {
+                    payload.message.clone()
+                } else {
+                    format!(
+                        "{} failed on {}: {}",
+                        payload.operation, payload.stream, payload.message
+                    )
+                };
                 log::error!("command error on {host}: {message}");
                 if payload.request_kind == FrameKind::EditQueuedMessage
                     && let Some(request_id) = payload.request_id
@@ -747,6 +752,7 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                     activity
                 );
                 let info = AgentInfo {
+                    owner: payload.owner,
                     local_host_id: host.clone(),
                     agent_id: payload.agent_id,
                     name: payload.name.clone(),
@@ -818,6 +824,25 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                 error
             ),
         },
+        FrameKind::ProfilesState => match envelope.parse_payload::<protocol::ProfilesState>() {
+            Ok(payload) => state.apply_profiles(host, payload),
+            Err(error) => {
+                log::error!("failed to parse ProfilesState host={host}: {error}");
+                state.set_command_error(host, format!("Could not read people: {error}"));
+            }
+        },
+        FrameKind::AgentOwnerChanged => {
+            match envelope.parse_payload::<protocol::AgentOwnerChangedPayload>() {
+                Ok(payload) => state.apply_agent_owner(host, &payload.agent_id, payload.owner),
+                Err(error) => {
+                    log::error!("failed to parse AgentOwnerChanged host={host}: {error}");
+                    state.set_command_error(
+                        host,
+                        format!("Could not read a chat's person: {error}"),
+                    );
+                }
+            }
+        }
         FrameKind::AgentMoveResult => {
             if let Ok(payload) = envelope.parse_payload::<protocol::types::AgentMoveResultPayload>()
                 && let Ok(start) = payload.result
@@ -1032,7 +1057,7 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                                     project,
                                 });
                             }
-                            sort_project_infos(projects);
+                            state.sort_projects(projects);
                         });
                     }
                     ProjectNotifyPayload::Delete { project } => {
@@ -3408,6 +3433,7 @@ fn apply_host_bootstrap(
     state.host_settings_by_host.update(|map| {
         map.insert(host.clone(), payload.settings);
     });
+    state.apply_profiles(host, payload.profiles);
     // mobile-frontend has no mobile_access state of its own (it IS the
     // mobile client) — the field is intentionally unused.
     let _ = payload.mobile_access;
@@ -3488,7 +3514,7 @@ fn apply_host_bootstrap(
             local_host_id: host.clone(),
             project,
         }));
-        sort_project_infos(projects);
+        state.sort_projects(projects);
     });
     state.tool_progress.update(|map| {
         map.retain(|agent, _| agent.local_host_id != *host);
@@ -3659,6 +3685,7 @@ fn set_agent_activity(state: &AppState, agent_ref: AgentRef, activity: AgentActi
 fn agent_info_from_payload(host: &LocalHostId, payload: NewAgentPayload) -> AgentInfo {
     let started = payload.session_id.is_some();
     AgentInfo {
+        owner: payload.owner,
         local_host_id: host.clone(),
         agent_id: payload.agent_id,
         name: payload.name,
@@ -3965,7 +3992,7 @@ fn apply_project_bootstrap(
                 local_host_id: host.clone(),
                 project: payload.project,
             });
-            sort_project_infos(projects);
+            state.sort_projects(projects);
         }
     });
     // `payload.file_list` is intentionally unread: mobile has no file browser,
@@ -4498,6 +4525,7 @@ mod wasm_tests {
                 FrameKind::NewAgent,
                 0,
                 &protocol::NewAgentPayload {
+                    owner: None,
                     tyde_permissions: Default::default(),
                     swarm_membership: None,
                     agent_id: old_agent_id.clone(),
@@ -4560,6 +4588,7 @@ mod wasm_tests {
                 FrameKind::NewAgent,
                 1,
                 &protocol::NewAgentPayload {
+                    owner: None,
                     tyde_permissions: Default::default(),
                     swarm_membership: None,
                     agent_id: new_agent_id.clone(),
@@ -4763,6 +4792,7 @@ mod wasm_tests {
             ),
         );
         let session = protocol::SessionSummary {
+            owner: None,
             id: protocol::SessionId("sess-1".to_owned()),
             backend_kind: protocol::BackendKind::Codex,
             launch_profile_id: None,
@@ -4790,6 +4820,7 @@ mod wasm_tests {
             sort_order: 0,
         };
         let agent_payload = protocol::NewAgentPayload {
+            owner: None,
             tyde_permissions: Default::default(),
             swarm_membership: None,
             agent_id: AgentId("a-1".to_owned()),
@@ -4812,6 +4843,7 @@ mod wasm_tests {
             review_recipient: false,
         };
         let bootstrap = settings_model::HostBootstrapPayload {
+            profiles: Default::default(),
             workbench_support: Default::default(),
             self_improvement: Default::default(),
             tychat: protocol::TychatStatePayload::default(),
@@ -5019,6 +5051,7 @@ mod wasm_tests {
                 FrameKind::NewAgent,
                 0,
                 &protocol::NewAgentPayload {
+                    owner: None,
                     tyde_permissions: Default::default(),
                     swarm_membership: None,
                     agent_id: agent_id.clone(),
@@ -5044,6 +5077,7 @@ mod wasm_tests {
         );
 
         let agent_start = protocol::AgentStartPayload {
+            owner: None,
             tyde_permissions: Default::default(),
             swarm_membership: None,
             agent_id: agent_id.clone(),
@@ -5146,6 +5180,7 @@ mod wasm_tests {
                 FrameKind::NewAgent,
                 seq,
                 &protocol::NewAgentPayload {
+                    owner: None,
                     tyde_permissions: Default::default(),
                     swarm_membership: None,
                     agent_id: AgentId(agent_id.to_owned()),

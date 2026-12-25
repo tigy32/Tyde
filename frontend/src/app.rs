@@ -977,6 +977,7 @@ pub fn App() -> impl IntoView {
             <FeedbackModal />
             <HostBrowser />
             <crate::components::project_rail::ProjectEditor />
+            <crate::components::people::AssignOwnerDialog />
             <HelpTour />
             <crate::components::home_view::GettingStarted />
             <HoverPopover />
@@ -1463,6 +1464,24 @@ async fn connect_host_attempt(state: AppState, host_id: String, epoch: u64) {
         }
     }
 
+    let device = bridge::client_device().await;
+    if !current() {
+        return;
+    }
+    let device = match device {
+        Ok(device) => device,
+        Err(error) => {
+            log::error!("cannot identify this device to host {host_id}: {error}");
+            state.connection_statuses.update(|statuses| {
+                statuses.insert(
+                    host_id,
+                    ConnectionStatus::Error(format!("This device has no identity: {error}")),
+                );
+            });
+            return;
+        }
+    };
+
     let connected = bridge::connect_host(bridge::HostIdRequest {
         host_id: host_id.clone(),
     })
@@ -1493,12 +1512,15 @@ async fn connect_host_attempt(state: AppState, host_id: String, epoch: u64) {
     crate::send::clear_host_seqs(&host_id);
     crate::dispatch::reset_inbound_state_for_host(&host_id);
 
+    // Panels send as soon as the host has a stream, and the host accepts nothing
+    // before Hello, so nothing may be awaited between here and sending it.
     let host_stream = generate_host_stream();
     state.host_streams.update(|streams| {
         streams.insert(host_id.clone(), host_stream.clone());
     });
 
     let hello = HelloPayload {
+        device: Some(device),
         protocol_version: PROTOCOL_VERSION,
         tyde_version: TYDE_VERSION,
         client_name: "tyde-desktop".to_owned(),
@@ -1567,6 +1589,9 @@ mod wasm_tests {
                             envelope: envelope,
                         }});
                         return Promise.resolve();
+                    }}
+                    if (cmd === "client_device") {{
+                        return new Promise(resolve => setTimeout(() => resolve({{ id: "laptop-id", name: "Laptop" }}), 0));
                     }}
                     return Promise.resolve();
                 }};
@@ -1720,6 +1745,25 @@ mod wasm_tests {
         let state = AppState::new();
         crate::send::clear_host_seqs(host_id);
         install_connection_bridge(host_id);
+        state.configured_hosts.set(vec![bridge::ConfiguredHost {
+            id: host_id.to_owned(),
+            label: "Laptop host".to_owned(),
+            transport: bridge::HostTransportConfig::LocalEmbedded,
+            auto_connect: true,
+        }]);
+        state.selected_host_id.set(Some(host_id.to_owned()));
+        let document = web_sys::window().unwrap().document().unwrap();
+        let container = document
+            .create_element("div")
+            .unwrap()
+            .dyn_into::<web_sys::HtmlElement>()
+            .unwrap();
+        document.body().unwrap().append_child(&container).unwrap();
+        let mounted = state.clone();
+        let _history = leptos::mount::mount_to(container.clone(), move || {
+            provide_context(mounted);
+            view! { <crate::components::sessions_panel::SessionsPanel /> }
+        });
 
         connect_one_host(state.clone(), host_id.to_owned()).await;
         crate::send::project_accessed(host_id, project_stream.clone())
@@ -1736,6 +1780,31 @@ mod wasm_tests {
             vec![(1, 0), (2, 0)],
             "each replacement connection has a fresh server-side validator, so its first project frame must start at sequence zero"
         );
+        let frames: Vec<serde_json::Value> = serde_json::from_str(
+            &js_sys::eval("JSON.stringify(window.__connection_seq_frames)")
+                .unwrap()
+                .as_string()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["envelope"]["kind"] == "list_sessions"),
+            "History asks for its page as soon as the host has a stream"
+        );
+        for generation in [1, 2] {
+            let first = frames
+                .iter()
+                .find(|frame| frame["generation"] == generation)
+                .unwrap();
+            assert_eq!(
+                first["envelope"]["kind"], "hello",
+                "the host closes a connection that does not open with Hello"
+            );
+            assert_eq!(first["envelope"]["payload"]["device"]["id"], "laptop-id");
+        }
+        container.remove();
     }
 
     #[wasm_bindgen_test]

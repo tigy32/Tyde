@@ -2059,7 +2059,11 @@ impl TydeAgentControlMcpServer {
                 .ok_or("caller card is no longer on this board")?
                 .id
                 .clone();
-            Ok::<_, String>(protocol::BoardToolReadResult { own_card_id, board })
+            Ok::<_, String>(protocol::BoardToolReadResult {
+                own_card_id,
+                people: self.host.profile_refs(),
+                board,
+            })
         }
         .await;
         match result {

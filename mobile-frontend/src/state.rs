@@ -714,6 +714,8 @@ pub struct AgentInfo {
     pub fatal_error: Option<String>,
     /// Server-owned eligibility to receive submitted review feedback.
     pub review_recipient: bool,
+    /// Person this chat belongs to; `None` is unassigned.
+    pub owner: Option<protocol::ProfileId>,
 }
 
 impl AgentInfo {
@@ -840,7 +842,17 @@ pub struct ProjectInfo {
 /// sorts after every known top-level project (grouped with any orphan
 /// siblings of the same parent) until the parent's upsert lands and the
 /// next re-sort slots it into place.
-pub fn sort_project_infos(projects: &mut [ProjectInfo]) {
+///
+/// A person's own project order comes first where this phone joined one.
+pub fn sort_project_infos(
+    projects: &mut [ProjectInfo],
+    profiles: &HashMap<LocalHostId, protocol::ProfilesState>,
+) {
+    let rank = |host: &LocalHostId, top: &ProjectId| {
+        profiles
+            .get(host)
+            .map_or(usize::MAX, |profiles| profiles.project_rank(top))
+    };
     // (top-level sort_order, top-level name, top-level id) for parent
     // lookup, keyed per host so colliding ids across hosts stay isolated.
     let top_level: HashMap<(LocalHostId, ProjectId), (u64, String)> = projects
@@ -868,6 +880,7 @@ pub fn sort_project_infos(projects: &mut [ProjectInfo]) {
                 // their children (`is_child = 0`).
                 (
                     host,
+                    rank(&info.local_host_id, &info.project.id),
                     order,
                     name,
                     id,
@@ -888,6 +901,7 @@ pub fn sort_project_infos(projects: &mut [ProjectInfo]) {
                 let (order, name, id) = own;
                 (
                     host,
+                    rank(&info.local_host_id, parent_id),
                     parent_order,
                     parent_name,
                     parent_id.0.clone(),
@@ -1133,6 +1147,7 @@ pub struct AppState {
 
     // Projects
     pub projects: RwSignal<Vec<ProjectInfo>>,
+    pub profiles_by_host: RwSignal<crate::profiles::ProfilesByHost>,
     pub active_project: RwSignal<Option<ActiveProjectRef>>,
     pub board_project: RwSignal<Option<ActiveProjectRef>>,
     pub(crate) hidden_board_lanes:
@@ -1603,6 +1618,7 @@ impl AppState {
             active_project: RwSignal::new(None),
             board_project: RwSignal::new(None),
             hidden_board_lanes: RwSignal::new(HashMap::new()),
+            profiles_by_host: RwSignal::new(HashMap::new()),
             boards: RwSignal::new(HashMap::new()),
             board_errors: RwSignal::new(HashMap::new()),
             project_picker_open: RwSignal::new(false),
@@ -2649,6 +2665,9 @@ impl AppState {
         self.swarm_composer_drafts
             .update(|drafts| drafts.retain(|draft| draft.host != *host));
         self.swarms_by_host.update(|m| {
+            m.remove(host);
+        });
+        self.profiles_by_host.update(|m| {
             m.remove(host);
         });
         self.swarm_drafts_by_host.update(|m| {

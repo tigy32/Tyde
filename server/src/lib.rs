@@ -160,6 +160,7 @@ pub struct Connection {
     pub writer: Box<dyn AsyncWrite + Unpin + Send>,
     pub incoming_seq: SeqValidator,
     pub outgoing_seq: HashMap<StreamPath, u64>,
+    pub device: Option<protocol::ClientDevice>,
 }
 
 impl std::fmt::Debug for Connection {

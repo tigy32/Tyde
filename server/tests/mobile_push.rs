@@ -23,8 +23,8 @@ use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{PublicKey, SecretKey};
 use protocol::{
     FrameKind, MobileDeviceId, MobileDeviceState, MobilePushNotification, MobilePushReason,
-    MobilePushSubscribePayload, MobilePushSubscription, PushAuthSecret, PushEndpointUrl,
-    PushPublicKey, VapidPrivateKey, VapidPublicKey,
+    MobilePushSubscribePayload, MobilePushSubscription, ProfileCommandPayload, ProfileView,
+    ProfilesState, PushAuthSecret, PushEndpointUrl, PushPublicKey, VapidPrivateKey, VapidPublicKey,
 };
 use server::backend::mock::{MockGateHandle, MockScript, MockTurn};
 use server::store::mobile_pairings::{
@@ -438,6 +438,107 @@ async fn idle_agent_delivers_an_encrypted_push_to_the_paired_device() {
             .is_err(),
         "an initial complete snapshot must not announce a new completion"
     );
+}
+
+/// A phone that joined one person stays quiet for everybody else's chats. The
+/// host sends alerts in the order chats finish, so the next alert to arrive
+/// proves which chat was skipped.
+#[tokio::test]
+async fn a_joined_phone_is_not_alerted_for_other_peoples_chats() {
+    let _pairings_dir = seed_paired_device();
+    let (endpoint, mut pushes) = spawn_push_endpoint("201 Created").await;
+    let mut fixture = Fixture::new().await;
+    enable_mobile_access(&mut fixture).await;
+    let keys = DeviceKeys::generate();
+
+    let mut people = Vec::new();
+    for name in ["Ana", "Ben"] {
+        fixture::send_host_payload(
+            &mut fixture.client,
+            FrameKind::ProfileCommand,
+            &ProfileCommandPayload::Create {
+                name: name.to_owned(),
+            },
+        )
+        .await;
+        let frame = fixture::next_frame_matching_on(&mut fixture.client, "a new person", |env| {
+            env.kind == FrameKind::ProfilesState
+        })
+        .await;
+        people = frame
+            .parse_payload::<ProfilesState>()
+            .expect("people")
+            .profiles;
+    }
+    let ana = people[0].id.clone();
+    let ben = people[1].id.clone();
+    let (mut laptop, _) = fixture
+        .connect_as_device("ben-laptop", "Ben's laptop")
+        .await;
+    let mut mobile = connect_mobile(fixture.host_for_test()).await;
+    register_subscription(&mut mobile, keys.subscription(endpoint)).await;
+    for (device, profile_id) in [(&mut laptop, ben), (&mut mobile, ana)] {
+        fixture::send_host_payload(
+            device,
+            FrameKind::ProfileCommand,
+            &ProfileCommandPayload::Join {
+                profile_id: profile_id.clone(),
+                device_view: ProfileView::default(),
+            },
+        )
+        .await;
+        fixture::next_frame_matching_on(device, "joined", |env| {
+            env.kind == FrameKind::ProfilesState
+                && env
+                    .parse_payload::<ProfilesState>()
+                    .expect("people")
+                    .membership
+                    .is_some_and(|own| own.profile_id == profile_id)
+        })
+        .await;
+    }
+
+    // Ben's laptop starts the first chat; the fixture's own connection joined
+    // nobody, so its chat belongs to no one and reaches every phone.
+    laptop
+        .spawn_agent(protocol::SpawnAgentPayload {
+            launch_context: protocol::AgentLaunchContext::Standard,
+            name: Some("ben-chat".to_owned()),
+            custom_agent_id: None,
+            parent_agent_id: None,
+            project_id: None,
+            params: protocol::SpawnAgentParams::New {
+                workspace_roots: vec!["/tmp/test".to_owned()],
+                prompt: "Start".to_owned(),
+                images: None,
+                backend_kind: protocol::BackendKind::Claude,
+                launch_profile_id: None,
+                cost_hint: None,
+                access_mode: Default::default(),
+                session_settings: None,
+            },
+        })
+        .await
+        .expect("spawn Ben's chat");
+    fixture::next_frame_matching_on(&mut laptop, "Ben's finished turn", |env| {
+        env.kind == FrameKind::ChatEvent
+            && matches!(
+                env.parse_payload::<protocol::ChatEvent>(),
+                Ok(protocol::ChatEvent::TypingStatusChanged(false))
+            )
+    })
+    .await;
+    fixture
+        .spawn_scripted("shared-chat", MockScript::one(MockTurn::text("Done")))
+        .await;
+    let captured = pushes.recv().await.expect("push endpoint remains open");
+    let notification: MobilePushNotification =
+        serde_json::from_slice(&keys.decrypt(&captured.body)).expect("push payload");
+    assert_eq!(
+        notification.agent_name, "shared-chat",
+        "Ana's phone must not buzz for Ben's chat"
+    );
+    drop(mobile);
 }
 
 #[tokio::test]

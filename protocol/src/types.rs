@@ -13,7 +13,7 @@ use serde_json::Value;
 /// `protocol::TydeReleaseVersion`.
 pub use host_config::{LOCAL_HOST_ID, TydeReleaseVersion};
 
-pub const PROTOCOL_VERSION: u32 = 107;
+pub const PROTOCOL_VERSION: u32 = 108;
 
 // Exported verbatim to TydeMobileService by tools/export-mobile-rtc.py.
 pub mod mobile_rtc {
@@ -1085,6 +1085,7 @@ pub enum FrameKind {
     SendQueuedMessageNow,
     SetAgentName,
     SetAgentTydePermissions,
+    ProfileCommand,
     DenyAgentTydePermissionRequest,
     AgentCompact,
     ResetTaskUsage,
@@ -1213,6 +1214,8 @@ pub enum FrameKind {
     AgentStart,
     AgentRenamed,
     AgentTydePermissionsChanged,
+    AgentOwnerChanged,
+    ProfilesState,
     AgentTydePermissionRequestChanged,
     AgentCompactNotify,
     ContextCompactionNotify,
@@ -1329,6 +1332,9 @@ impl fmt::Display for FrameKind {
             Self::DenyAgentTydePermissionRequest => {
                 f.write_str("deny_agent_tyde_permission_request")
             }
+            Self::ProfileCommand => f.write_str("profile_command"),
+            Self::ProfilesState => f.write_str("profiles_state"),
+            Self::AgentOwnerChanged => f.write_str("agent_owner_changed"),
             Self::SetAgentTydePermissions => f.write_str("set_agent_tyde_permissions"),
             Self::AgentCompact => f.write_str("agent_compact"),
             Self::ResetTaskUsage => f.write_str("reset_task_usage"),
@@ -1574,6 +1580,8 @@ pub struct HelloPayload {
     pub tyde_version: Version,
     pub client_name: String,
     pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<crate::ClientDevice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1900,6 +1908,8 @@ pub struct WorkflowRefreshPayload {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostBootstrapPayload<S = Value> {
+    #[serde(default)]
+    pub profiles: crate::ProfilesState,
     #[serde(default)]
     pub workbench_support: WorkbenchSupport,
     #[serde(default)]
@@ -4256,6 +4266,9 @@ pub struct DeleteSessionPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
+    /// Person who owns this chat; `None` is unassigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::ProfileId>,
     pub id: SessionId,
     pub backend_kind: BackendKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4714,6 +4727,9 @@ pub struct SessionSettingsPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentStartPayload {
+    /// Person who owns this chat; `None` is unassigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::ProfileId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_membership: Option<SwarmMembership>,
     pub agent_id: AgentId,
@@ -5571,6 +5587,9 @@ pub enum TaskTokenUsageUnavailableReason {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAgentPayload {
+    /// Person who owns this chat; `None` is unassigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::ProfileId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_membership: Option<SwarmMembership>,
     pub agent_id: AgentId,
@@ -11987,5 +12006,8 @@ pub struct BoardCardNavigation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardToolReadResult {
     pub own_card_id: BoardCardId,
+    /// People who can own the cards. Empty when the host has no profiles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<crate::ProfileRef>,
     pub board: BoardStatePayload,
 }

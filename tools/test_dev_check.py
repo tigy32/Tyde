@@ -3749,6 +3749,8 @@ class WasmToolScriptTests(unittest.TestCase):
             '"${CARGO_PROFILE_DEV_DEBUG-<unset>}"\n'
             "  printf 'CARGO_PROFILE_TEST_DEBUG=%s\\n' "
             '"${CARGO_PROFILE_TEST_DEBUG-<unset>}"\n'
+            "  printf 'TARGET_RUSTFLAGS=%s\\n' "
+            '"${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS-<unset>}"\n'
             "  printf 'RUNNER=%s\\n' \"${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER-<unset>}\"\n"
             "  printf 'TARGET_DIR=%s\\n' \"${CARGO_TARGET_DIR-<unset>}\"\n"
             "  printf '=== end ===\\n'\n"
@@ -3775,6 +3777,7 @@ class WasmToolScriptTests(unittest.TestCase):
             "CARGO_ENCODED_RUSTFLAGS",
             "CARGO_PROFILE_DEV_DEBUG",
             "CARGO_PROFILE_TEST_DEBUG",
+            "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
             "CARGO_FAIL_IN",
             "CARGO_TARGET_DIR",
             "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER",
@@ -3977,6 +3980,12 @@ class WasmToolScriptTests(unittest.TestCase):
                 self.assertEqual(invocation["CARGO_ENCODED_RUSTFLAGS"], "<unset>")
                 self.assertEqual(invocation["CARGO_PROFILE_DEV_DEBUG"], "0")
                 self.assertEqual(invocation["CARGO_PROFILE_TEST_DEBUG"], "0")
+                # Symbol names push the module past Chrome's 1 GiB limit.
+                self.assertEqual(
+                    invocation["TARGET_RUSTFLAGS"],
+                    "-C link-arg=--strip-all"
+                    " -C link-arg=--keep-section=target_features",
+                )
 
                 self.assertEqual(invocation["RUNNER"], "<unset>")
                 self.assertEqual(invocation["TARGET_DIR"], "<unset>")

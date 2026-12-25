@@ -31,6 +31,7 @@ pub mod launch_menu;
 pub mod learning_change;
 mod markdown_review;
 pub mod orchestration_view;
+pub mod people;
 pub mod project_page;
 pub mod project_rail;
 pub mod references_panel;

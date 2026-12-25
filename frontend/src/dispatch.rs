@@ -40,7 +40,7 @@ use crate::state::{
     NativeSettingsSaveState, OpenFile, OrchestrationRecord, PaneId, PendingFileOpen, ProjectInfo,
     ProjectReferencesMode, ProjectReferencesUiState, ReviewActionTarget, SessionHistoryState,
     SessionInfo, StreamingState, StreamingToolRequest, TabContent, TabId, TerminalInfo, ToolCallId,
-    ToolRequestEntry, WorkflowPanelError, reduce_diff_response, sort_project_infos,
+    ToolRequestEntry, WorkflowPanelError, reduce_diff_response,
 };
 use settings_model::{HostBootstrapPayload, HostSettingsPayload};
 
@@ -151,6 +151,7 @@ pub fn prime_host_with_bootstrap_for_tests(
         mobile_client_bootstrap: None,
     };
     let mut bootstrap = BootstrapHostPayload {
+        profiles: Default::default(),
         workbench_support: Default::default(),
         self_improvement: Default::default(),
         tychat: protocol::TychatStatePayload::default(),
@@ -1245,6 +1246,7 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                 let fp_custom_agent_id = payload.custom_agent_id.clone();
                 let fp_backend_kind = payload.backend_kind;
                 let info = AgentInfo {
+                    owner: payload.owner,
                     tyde_permissions: payload.tyde_permissions,
                     host_id: host_id.to_string(),
                     agent_id: payload.agent_id,
@@ -1462,6 +1464,7 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                     &payload.agent_id,
                     payload.tyde_permissions,
                 );
+                apply_agent_owner(state, host_id, &payload.agent_id, payload.owner);
                 apply_agent_started(state, host_id, &payload.agent_id, payload.session_id);
             }
             Err(error) => report_dispatch_error(
@@ -1520,6 +1523,28 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                     &envelope.stream,
                     envelope.kind,
                     format!("failed to parse permission request: {error}"),
+                ),
+            }
+        }
+        FrameKind::ProfilesState => match envelope.parse_payload::<protocol::ProfilesState>() {
+            Ok(payload) => state.apply_profiles(host_id, payload),
+            Err(error) => report_dispatch_error(
+                state,
+                host_id,
+                &envelope.stream,
+                envelope.kind,
+                format!("failed to parse profiles_state payload: {error}"),
+            ),
+        },
+        FrameKind::AgentOwnerChanged => {
+            match envelope.parse_payload::<protocol::AgentOwnerChangedPayload>() {
+                Ok(payload) => apply_agent_owner(state, host_id, &payload.agent_id, payload.owner),
+                Err(error) => report_dispatch_error(
+                    state,
+                    host_id,
+                    &envelope.stream,
+                    envelope.kind,
+                    format!("failed to parse agent_owner_changed payload: {error}"),
                 ),
             }
         }
@@ -1963,7 +1988,7 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                             project,
                         });
                     }
-                    sort_project_infos(projects);
+                    state.sort_projects(projects);
                 });
             }
             Ok(ProjectNotifyPayload::Delete { project }) => {
@@ -4774,6 +4799,22 @@ fn resolve_agent_id(state: &AppState, host_id: &str, stream: &StreamPath) -> Opt
     })
 }
 
+fn apply_agent_owner(
+    state: &AppState,
+    host_id: &str,
+    agent_id: &AgentId,
+    owner: Option<protocol::ProfileId>,
+) {
+    state.agents.update(|agents| {
+        if let Some(agent) = agents
+            .iter_mut()
+            .find(|agent| agent.host_id == host_id && agent.agent_id == *agent_id)
+        {
+            agent.owner = owner;
+        }
+    });
+}
+
 fn apply_agent_tyde_permissions(
     state: &AppState,
     host_id: &str,
@@ -7115,6 +7156,7 @@ fn apply_host_bootstrap(state: &AppState, host_id: &str, payload: HostBootstrapP
     state.host_settings_by_host.update(|map| {
         map.insert(host_id.to_string(), payload.settings);
     });
+    state.apply_profiles(host_id, payload.profiles);
     state.host_settings_schema_by_host.update(|schemas| {
         schemas.insert(host_id.to_string(), payload.settings_schema);
     });
@@ -7203,7 +7245,7 @@ fn apply_host_bootstrap(state: &AppState, host_id: &str, payload: HostBootstrapP
             host_id: host_id.to_string(),
             project,
         }));
-        sort_project_infos(projects);
+        state.sort_projects(projects);
     });
     state.restore_active_project_after_host_bootstrap(host_id);
     state.mcp_servers.update(|map| {
@@ -7619,6 +7661,7 @@ fn set_agent_activity(state: &AppState, agent_id: &AgentId, activity: protocol::
 fn agent_info_from_payload(host_id: &str, payload: NewAgentPayload) -> AgentInfo {
     let started = payload.session_id.is_some();
     AgentInfo {
+        owner: payload.owner,
         tyde_permissions: payload.tyde_permissions,
         host_id: host_id.to_string(),
         agent_id: payload.agent_id,
@@ -7752,6 +7795,7 @@ fn apply_agent_bootstrap(
         match event {
             AgentBootstrapEvent::AgentStart(inner) => {
                 apply_agent_tyde_permissions(state, host_id, &agent_id, inner.tyde_permissions);
+                apply_agent_owner(state, host_id, &agent_id, inner.owner);
                 apply_agent_started(state, host_id, &agent_id, inner.session_id);
             }
             AgentBootstrapEvent::AgentError(inner) => {
@@ -7878,7 +7922,7 @@ fn apply_project_bootstrap(
                 host_id: host_id.to_string(),
                 project: payload.project,
             });
-            sort_project_infos(projects);
+            state.sort_projects(projects);
         }
     });
 
@@ -8029,6 +8073,7 @@ pub(crate) mod restore_fixtures {
             FrameKind::HostBootstrap,
             seq,
             &HostBootstrapPayload {
+                profiles: Default::default(),
                 workbench_support: Default::default(),
                 self_improvement: Default::default(),
                 tychat: protocol::TychatStatePayload::default(),
@@ -8156,6 +8201,7 @@ pub(crate) mod restore_fixtures {
         session: Option<&str>,
     ) -> NewAgentPayload {
         NewAgentPayload {
+            owner: None,
             tyde_permissions: Default::default(),
             swarm_membership: None,
             agent_id: AgentId(agent.to_owned()),
@@ -8262,6 +8308,7 @@ mod wasm_tests {
         crate::state::SessionInfo {
             host_id: host.to_owned(),
             summary: protocol::SessionSummary {
+                owner: None,
                 id: protocol::SessionId(id.to_owned()),
                 backend_kind: protocol::BackendKind::Hermes,
                 launch_profile_id: None,
@@ -10006,6 +10053,7 @@ mod wasm_tests {
         let stream = StreamPath("/agent/history-malformed-agent/inst".to_owned());
         state.agents.update(|agents| {
             agents.push(AgentInfo {
+                owner: None,
                 tyde_permissions: Default::default(),
                 host_id: host_id.to_owned(),
                 agent_id: agent_id.clone(),

@@ -139,6 +139,13 @@ pub async fn list_configured_hosts() -> Result<ConfiguredHostStore, String> {
     serde_wasm_bindgen::from_value(value).map_err(|e| e.to_string())
 }
 
+pub async fn client_device() -> Result<protocol::ClientDevice, String> {
+    let value = tauri_invoke("client_device", JsValue::NULL)
+        .await
+        .map_err(|e| tauri_error_message("client_device", e))?;
+    serde_wasm_bindgen::from_value(value).map_err(|e| e.to_string())
+}
+
 pub async fn upsert_configured_host(
     request: UpsertConfiguredHostRequest,
 ) -> Result<ConfiguredHostStore, String> {

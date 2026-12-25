@@ -6,6 +6,7 @@ pub(crate) mod legacy_backend_kind;
 pub mod mcp_servers;
 pub mod mobile_pairings;
 pub(crate) mod permissions;
+pub(crate) mod profiles;
 pub mod project;
 pub mod review;
 pub mod session;

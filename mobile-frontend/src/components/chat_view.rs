@@ -1741,6 +1741,7 @@ mod wasm_tests {
 
     fn make_agent(host: &LocalHostId, name: &str) -> AgentInfo {
         AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: AgentId("agent-1".to_owned()),
             name: name.to_owned(),
@@ -2081,6 +2082,7 @@ mod wasm_tests {
                     protocol::FrameKind::NewAgent,
                     seq,
                     &protocol::NewAgentPayload {
+                        owner: None,
                         agent_id: AgentId("child-2".to_owned()),
                         name: name.to_owned(),
                         origin: AgentOrigin::BackendNative,

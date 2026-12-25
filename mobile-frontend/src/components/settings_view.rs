@@ -305,6 +305,8 @@ pub fn SettingsView() -> impl IntoView {
 
                 <PairedHostSection />
 
+                <super::people::PeopleSection />
+
                 <Show when=|| !crate::native::is_native()><NotificationsSection /></Show>
 
                 <super::host_settings_editor::HostSettingsEditor />

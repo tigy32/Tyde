@@ -159,6 +159,11 @@ pub fn SessionSettingsSheet() -> impl IntoView {
         }
     });
 
+    let owned_chat = Signal::derive(move || match binding.get().map(|(_, _, target)| target) {
+        Some(SettingsTarget::Agent(active)) => Some(active),
+        Some(SettingsTarget::Draft) | None => None,
+    });
+
     let close_state = state.clone();
     let on_close = Callback::new(move |_: ()| close_state.session_settings_open.set(false));
 
@@ -210,6 +215,7 @@ pub fn SessionSettingsSheet() -> impl IntoView {
                             "Done"
                         </button>
                     </div>
+                    <super::people::OwnerField chat=owned_chat />
                     <p class="session-settings-scope" data-mobile-test="session-settings-scope">
                         {move || match binding.get().map(|(_, _, target)| target) {
                             Some(SettingsTarget::Agent(_)) => "Applies to this chat from the next message.",
@@ -661,6 +667,7 @@ mod wasm_tests {
         let host = host_id();
         let agent_id = AgentId("settings-agent".to_owned());
         state.agents.set(vec![AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: agent_id.clone(),
             name: "Agent".to_owned(),

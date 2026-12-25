@@ -3,7 +3,7 @@ use leptos::prelude::*;
 
 use super::agents_view::{persist_bool_pref, restore_bool_pref};
 use crate::actions::{begin_new_chat, clear_active_project, open_new_chat, select_project};
-use crate::state::{ActiveProjectRef, AppState, ProjectInfo, sort_project_infos};
+use crate::state::{ActiveProjectRef, AppState, ProjectInfo};
 use protocol::ProjectId;
 
 /// The project sheet that stands between "New chat" and the composer.
@@ -48,7 +48,7 @@ pub fn ProjectPicker() -> impl IntoView {
             .into_iter()
             .filter(|info| info.local_host_id == host)
             .collect();
-        sort_project_infos(&mut projects);
+        projects_state.sort_projects(&mut projects);
         let query = query.get().trim().to_lowercase();
         let show_workbenches = show_workbenches.get();
         // The current scope stays listed so its selection is never hidden.

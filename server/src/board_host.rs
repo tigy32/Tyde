@@ -401,6 +401,7 @@ pub(super) fn start_live_updates(
                 .state
                 .with(move |state| {
                     state.board_membership_changes.send_replace(());
+                    super::profiles_host::request_project_people(state);
                     let mut projects = state
                         .board_subscriptions
                         .values()

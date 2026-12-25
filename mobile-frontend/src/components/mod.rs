@@ -16,6 +16,7 @@ mod onboarding_view;
 mod paired_hosts_picker;
 mod pairing_flow;
 pub mod pending_submissions;
+mod people;
 mod project_board;
 mod project_picker;
 mod session_settings;

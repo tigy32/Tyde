@@ -1,18 +1,19 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::components::people::{HiddenProjects, PeopleFilterBar, owner_mark};
 use crate::components::swarms_view::{LegacyTeams, SwarmsView};
 use crate::components::ui::{
     Button, ButtonSize, ButtonVariant, Card, EmptyState, Pill, PillTone, Spinner, StatusDot,
     StatusTone,
 };
+use crate::profiles::{awaiting_label, can_be_assigned};
 use crate::state::{
     ActiveAgentRef, ActiveProjectRef, AgentInfo, AgentRef, AppState, LocalHostId, ProjectInfo,
-    sort_project_infos,
 };
 use leptos::prelude::*;
 use protocol::{
-    AgentControlStatus, AgentId, AgentOrigin, ProjectId, Swarm, SwarmId, SwarmLifecycle,
-    SwarmMemberState,
+    AgentControlStatus, AgentId, AgentOrigin, AgentsSidebarPreferences, ProfileViewUpdate,
+    ProjectId, Swarm, SwarmId, SwarmLifecycle, SwarmMemberState,
 };
 use wasm_bindgen::JsCast;
 
@@ -75,6 +76,15 @@ pub(crate) fn restore_bool_pref(key: &str, default: bool) -> bool {
     }
 }
 
+/// This phone's own list switches, used wherever it joined nobody.
+pub(crate) fn own_sidebar_preferences() -> AgentsSidebarPreferences {
+    AgentsSidebarPreferences {
+        hide_sub_agents: restore_bool_pref(STORAGE_HIDE_SUB_AGENTS, true),
+        show_workbenches: restore_bool_pref(STORAGE_SHOW_WORKBENCHES, false),
+        ..Default::default()
+    }
+}
+
 /// Per-host agent list. Status dots carry semantic labels so screen
 /// readers (and color-blind users) get the same information sighted
 /// users get from color. Empty state guides a first-time user to
@@ -87,8 +97,41 @@ pub(crate) fn restore_bool_pref(key: &str, default: bool) -> bool {
 pub fn AgentsView() -> impl IntoView {
     let state = use_context::<AppState>().unwrap();
     let segment: RwSignal<AgentsSegment> = RwSignal::new(AgentsSegment::Agents);
-    let hide_sub_agents = RwSignal::new(restore_bool_pref(STORAGE_HIDE_SUB_AGENTS, true));
-    let show_workbenches = RwSignal::new(restore_bool_pref(STORAGE_SHOW_WORKBENCHES, false));
+    let own_sidebar = RwSignal::new(own_sidebar_preferences());
+    // A person's switches travel with them; without one the phone keeps its own.
+    let sidebar = {
+        let state = state.clone();
+        Memo::new(move |_| {
+            state
+                .active_local_host_id
+                .get()
+                .and_then(|host| {
+                    state.with_profiles(&host, |profiles| {
+                        profiles.view().map(|view| view.sidebar.clone())
+                    })
+                })
+                .unwrap_or_else(|| own_sidebar.get())
+        })
+    };
+    let save_sidebar = {
+        let state = state.clone();
+        Callback::new(move |next: AgentsSidebarPreferences| {
+            let joined = state
+                .active_local_host_id
+                .get_untracked()
+                .filter(|host| untrack(|| state.joined_host(host)));
+            match joined {
+                Some(host) => {
+                    state.change_view(&host, ProfileViewUpdate::SetSidebar { sidebar: next })
+                }
+                None => {
+                    persist_bool_pref(STORAGE_HIDE_SUB_AGENTS, next.hide_sub_agents);
+                    persist_bool_pref(STORAGE_SHOW_WORKBENCHES, next.show_workbenches);
+                    own_sidebar.set(next);
+                }
+            }
+        })
+    };
     let search = RwSignal::new(String::new());
     let collapsed_parents: RwSignal<HashSet<AgentId>> = RwSignal::new(HashSet::new());
     let selected_swarm = RwSignal::new(None::<(LocalHostId, SwarmId)>);
@@ -130,7 +173,10 @@ pub fn AgentsView() -> impl IntoView {
                     on_click=on_new_chat
                 />
                 </Show>
-                {(!crate::native::is_native()).then(|| view! { <AgentFilters hide_sub_agents show_workbenches /> })}
+                {(!crate::native::is_native()).then(|| view! {
+                    <PeopleFilterBar />
+                    <AgentFilters sidebar save_sidebar />
+                })}
                 </Show>
             </header>
             {crate::native::is_native().then(|| view! {
@@ -139,7 +185,8 @@ pub fn AgentsView() -> impl IntoView {
                         autocapitalize="none" autocomplete="off" spellcheck="false"
                         data-mobile-test="agents-search" prop:value=move || search.get()
                         on:input=move |event| search.set(event_target_value(&event)) />
-                    <AgentFilters hide_sub_agents show_workbenches />
+                    <PeopleFilterBar />
+                    <AgentFilters sidebar save_sidebar />
                 </div>
             })}
             <Show when=move || has_swarms.get()>
@@ -183,7 +230,7 @@ pub fn AgentsView() -> impl IntoView {
                     }
                     view! {
                         <AgentRestorationNotice />
-                        {render_agents_body(&state, hide_sub_agents, show_workbenches, collapsed_parents, open_swarm, search)}
+                        {render_agents_body(&state, sidebar, collapsed_parents, open_swarm, search)}
                         <Show when=move || !has_swarms.get()>
                             <LegacyTeams />
                         </Show>
@@ -267,19 +314,19 @@ pub(super) fn FilterPopover(
 
 #[component]
 fn AgentFilters(
-    hide_sub_agents: RwSignal<bool>,
-    show_workbenches: RwSignal<bool>,
+    sidebar: Memo<AgentsSidebarPreferences>,
+    save_sidebar: Callback<AgentsSidebarPreferences>,
 ) -> impl IntoView {
-    let toggle_sub_agents = move |_| {
-        hide_sub_agents.update(|hidden| {
-            *hidden = !*hidden;
-            persist_bool_pref(STORAGE_HIDE_SUB_AGENTS, *hidden);
+    let toggle_sub_agents = move |event| {
+        save_sidebar.run(AgentsSidebarPreferences {
+            hide_sub_agents: !event_target_checked(&event),
+            ..sidebar.get_untracked()
         });
     };
-    let toggle_workbenches = move |_| {
-        show_workbenches.update(|shown| {
-            *shown = !*shown;
-            persist_bool_pref(STORAGE_SHOW_WORKBENCHES, *shown);
+    let toggle_workbenches = move |event| {
+        save_sidebar.run(AgentsSidebarPreferences {
+            show_workbenches: event_target_checked(&event),
+            ..sidebar.get_untracked()
         });
     };
     view! {
@@ -289,16 +336,17 @@ fn AgentFilters(
                 <span>"Sub-agents"</span>
                 <input type="checkbox" aria-label="Show sub-agents"
                     data-mobile-test="agents-filter-sub-agents"
-                    prop:checked=move || !hide_sub_agents.get()
+                    prop:checked=move || !sidebar.with(|sidebar| sidebar.hide_sub_agents)
                     on:change=toggle_sub_agents />
             </label>
             <label class="agents-filter-option">
                 <span>"Workbenches"</span>
                 <input type="checkbox" aria-label="Show workbenches"
                     data-mobile-test="agents-filter-workbenches"
-                    prop:checked=move || show_workbenches.get()
+                    prop:checked=move || sidebar.with(|sidebar| sidebar.show_workbenches)
                     on:change=toggle_workbenches />
             </label>
+            <HiddenProjects />
         </FilterPopover>
     }
 }
@@ -545,8 +593,7 @@ fn project_sections(
 
 fn render_agents_body(
     state: &AppState,
-    hide_sub_agents: RwSignal<bool>,
-    show_workbenches: RwSignal<bool>,
+    sidebar: Memo<AgentsSidebarPreferences>,
     collapsed_parents: RwSignal<HashSet<AgentId>>,
     open_swarm: Callback<(LocalHostId, SwarmId)>,
     search: RwSignal<String>,
@@ -569,14 +616,23 @@ fn render_agents_body(
                     let swarm_owned = swarm_owned_agents(&agents);
                     let agents: Vec<_> = agents
                         .into_iter()
-                        .filter(|agent| !swarm_owned.contains(&agent.agent_id))
+                        .filter(|agent| !swarm_owned.contains(&agent.agent_id) && state.shows_agent(agent))
                         .collect();
                     let mut swarms: Vec<Swarm> = active_host
                         .as_ref()
                         .and_then(|host| {
                             state
                                 .swarms_by_host
-                                .with(|by_host| by_host.get(host).map(|swarms| swarms.values().cloned().collect()))
+                                .with(|by_host| by_host.get(host).map(|swarms| {
+                                    let shown = state.with_profiles(host, |profiles| profiles.shows_chat_of(None));
+                                    swarms
+                                        .values()
+                                        .filter(|swarm| {
+                                            shown && !state.hides_project_id(host, &swarm.constraints.project_id)
+                                        })
+                                        .cloned()
+                                        .collect()
+                                }))
                         })
                         .unwrap_or_default();
                     swarms.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.0.cmp(&b.id.0)));
@@ -597,6 +653,11 @@ fn render_agents_body(
                                 </div>
                             }.into_any();
                         }
+                        if let Some(name) = state.shown_person_name() {
+                            return view! {
+                                <EmptyState title=format!("No agents for {name}") data_mobile_test="agents-person-empty" />
+                            }.into_any();
+                        }
                         let on_cta = crate::components::new_chat_callback(&state);
                         return view! {
                             <EmptyState
@@ -610,7 +671,7 @@ fn render_agents_body(
                         }.into_any();
                     }
 
-                    let visible_agents: Vec<_> = if hide_sub_agents.get() {
+                    let visible_agents: Vec<_> = if sidebar.with(|sidebar| sidebar.hide_sub_agents) {
                         agents
                             .into_iter()
                             .filter(|agent| agent.parent_agent_id.is_none())
@@ -627,11 +688,11 @@ fn render_agents_body(
                                 .into_iter()
                                 .filter(|info| info.local_host_id == *host)
                                 .collect();
-                            sort_project_infos(&mut projects);
+                            state.sort_projects(&mut projects);
                             projects
                         })
                         .unwrap_or_default();
-                    let mut sections = project_sections(visible_agents, swarms, &projects, show_workbenches.get());
+                    let mut sections = project_sections(visible_agents, swarms, &projects, sidebar.with(|sidebar| sidebar.show_workbenches));
                     let query = search.get().trim().to_lowercase();
                     if !query.is_empty() {
                         for section in &mut sections {
@@ -843,10 +904,11 @@ fn agent_row(
     } else {
         StatusTone::Muted
     };
+    let awaiting = awaiting_label(state, &host_id, agent.owner.as_ref());
     let status_label = if has_error {
         "Error"
     } else if awaiting_user {
-        "Needs your answer"
+        awaiting.as_str()
     } else if turn_active {
         "Thinking"
     } else if background_work {
@@ -855,7 +917,8 @@ fn agent_row(
         "Idle"
     } else {
         "Stopped"
-    };
+    }
+    .to_owned();
 
     // A bare colored dot makes the user pick the one state they're hunting
     // for out of a column of near-identical glyphs. Pair it with a readable
@@ -910,6 +973,10 @@ fn agent_row(
                 .is_some_and(|active| active.as_agent_ref() == selected_agent))
         .then_some("page")
     };
+    // A sub-agent belongs to whoever owns the chat above it.
+    let mark = (!is_sub && can_be_assigned(&agent))
+        .then(|| owner_mark(state, &host_id, agent.owner.as_ref()))
+        .flatten();
     let row_class = if indent {
         "list-row list-row-flush agent-child-row"
     } else {
@@ -961,6 +1028,7 @@ fn agent_row(
                         </div>
                     </Show>
                 </div>
+                {mark}
                 {(child_count > 0).then(|| {
                     let agent_id_for_toggle = agent_id.clone();
                     let agent_id_for_icon = agent_id.clone();
@@ -1056,6 +1124,7 @@ mod wasm_tests {
 
     fn fixture(host: &LocalHostId, id: &str, name: &str, fatal: Option<&str>) -> AgentInfo {
         AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: AgentId(id.to_owned()),
             name: name.to_owned(),

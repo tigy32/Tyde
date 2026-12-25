@@ -141,6 +141,7 @@ async fn handshake_rejects_invalid_stream_or_sequence() {
             tyde_version: TYDE_VERSION,
             client_name: "test-client".to_owned(),
             platform: "test-platform".to_owned(),
+            device: None,
         };
         let frame =
             Envelope::from_payload(stream, FrameKind::Hello, seq, &payload).expect("invalid hello");

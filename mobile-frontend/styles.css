@@ -6434,3 +6434,27 @@ button.settings-record-button:disabled {
     min-width: var(--hit-area);
     padding: 0;
 }
+
+/* ── People ─────────────────────────────────────────────────────────── */
+
+.person-avatar { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; color: #fff; font-size: 12px; font-weight: 600; letter-spacing: normal; line-height: 1; text-transform: uppercase; }
+.person-avatar-none { border: 1px dashed var(--text-tertiary); }
+.chat-owner { display: inline-flex; flex: none; }
+.people-filter { display: flex; flex: 0 1 auto; align-items: center; min-width: var(--hit-area); overflow-x: auto; scrollbar-width: none; }
+.person-filter { display: grid; flex: none; place-items: center; width: var(--hit-area); height: var(--hit-area); padding: 0; border: 0; background: none; }
+.person-filter .person-avatar { width: 28px; height: 28px; font-size: 14px; }
+.person-filter[aria-pressed="true"] .person-avatar { box-shadow: 0 0 0 2px var(--bg-base), 0 0 0 4px var(--text-primary); }
+.person-filter-off { opacity: 0.45; }
+.person-filter:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: -2px; border-radius: var(--radius-sm); }
+.view-header > .people-filter { margin-left: auto; }
+.view-header:has(> .people-filter) > :not(.people-filter) { flex: none; }
+.section-heading-trailing:has(> .people-filter) { min-width: 0; }
+.mobile-project-page > .shell-header > .people-filter { padding: var(--space-2) 12px 0; }
+.sessions-view .search-bar:has(> .people-filter) { display: flex; align-items: center; gap: var(--space-2); }
+.sessions-view .search-bar > input:where([type="search"]) { flex: 1; min-width: 0; }
+.agents-filter-action { width: 100%; border: 0; background: none; text-align: left; }
+.person-row > .person-avatar { width: 32px; height: 32px; font-size: 15px; }
+.person-text { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.person-devices { overflow: hidden; color: var(--text-secondary); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.person-add > input { flex: 1; min-width: 0; }
+.chat-owner-field { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); min-height: 44px; font-size: var(--text-base); color: var(--text-primary); }

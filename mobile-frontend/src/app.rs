@@ -1242,6 +1242,8 @@ pub(crate) fn apply_connection_status(
                         tyde_version: protocol::TYDE_VERSION,
                         client_name: "tyde-mobile".to_string(),
                         platform: "ios".to_string(),
+                        // The host already knows this phone by its pairing.
+                        device: None,
                     },
                 )
                 .await;
@@ -2829,6 +2831,7 @@ mod wasm_tests {
             state.agents.set([("entry-loose", "Loose agent", None),
                 ("entry-project-agent", "Project agent", Some(protocol::ProjectId("entry-project".into())))]
                 .into_iter().map(|(id, name, project_id)| crate::state::AgentInfo {
+                    owner: None,
                     local_host_id: host_id.clone(),
                     agent_id: protocol::AgentId(id.into()),
                     name: name.into(),
@@ -3507,6 +3510,7 @@ mod wasm_tests {
             }]);
             let agent_id = protocol::AgentId("sidebar-agent".into());
             state.agents.set(vec![crate::state::AgentInfo {
+                owner: None,
                 local_host_id: host_id.clone(),
                 agent_id: agent_id.clone(),
                 name: "Sidebar task".into(),
@@ -4107,6 +4111,7 @@ mod wasm_tests {
             let superseded_fork = state.native_chat_destination.get_untracked().ok_or("The later Fork owns a distinct operation before Resume")?;
             state.sessions.set(vec![crate::state::SessionInfo {
                 local_host_id: host_id.clone(), summary: protocol::SessionSummary {
+                    owner: None,
                     id: protocol::SessionId("requested-session".into()), backend_kind: protocol::BackendKind::Claude,
                     launch_profile_id: None, workspace_roots: Vec::new(), project_id: None,
                     alias: Some("Retained search".into()), user_alias: None, parent_id: None,
@@ -5629,6 +5634,7 @@ mod wasm_tests {
 
     fn fixture_user_agent(id: &str, session_id: &str) -> protocol::NewAgentPayload {
         protocol::NewAgentPayload {
+            owner: None,
             swarm_membership: None,
             agent_id: protocol::AgentId(id.into()),
             name: id.into(),
@@ -5656,6 +5662,7 @@ mod wasm_tests {
         crate::state::SessionInfo {
             local_host_id: host.clone(),
             summary: protocol::SessionSummary {
+                owner: None,
                 id: protocol::SessionId(id.into()),
                 backend_kind: protocol::BackendKind::Claude,
                 launch_profile_id: None,
@@ -5757,6 +5764,7 @@ mod wasm_tests {
             streams.insert(host.clone(), host_stream);
         });
         state.agents.set(vec![crate::state::AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: agent_id.clone(),
             name: "Composer agent".to_owned(),
@@ -7433,6 +7441,7 @@ mod wasm_tests {
                 );
             });
             state.agents.set(vec![crate::state::AgentInfo {
+                owner: None,
                 local_host_id: host_for_mount.clone(),
                 agent_id: protocol::AgentId("agent-1".to_owned()),
                 name: "Coder".to_owned(),

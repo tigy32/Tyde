@@ -8,6 +8,7 @@ mod dispatch;
 mod fixtures;
 mod markdown;
 mod native;
+mod profiles;
 mod push;
 mod quick_launch;
 mod recovery;

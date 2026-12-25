@@ -737,6 +737,9 @@ fn send_tags_update(state: &AppState, update: AgentTagsUpdate) {
 /// pure projection of the server snapshot's pins, so this only sends the frame;
 /// the confirming snapshot floats/unfloats the row (dev-docs/26 §4.7).
 pub(crate) fn send_pins_update(state: &AppState, update: AgentPinsUpdate) {
+    let Some(update) = state.save_personal_pin(update) else {
+        return;
+    };
     let Some(host_id) = state.agents_view_preferences_host.get_untracked() else {
         log::warn!("pin change with no primary host; ignored");
         return;
@@ -974,7 +977,7 @@ pub fn AgentMonitorView() -> impl IntoView {
         // sections recompute when a tag/pin mutation's notify lands.
         let snapshot = rows_state.agents_view_preferences.get();
         let tags = snapshot.tags;
-        let pinned_targets = snapshot.pins.pinned;
+        let pinned_targets = rows_state.effective_pins().pinned;
         let host_labels: HashMap<String, String> = rows_state
             .configured_hosts
             .get()
@@ -2440,9 +2443,7 @@ fn AgentMonitorRowView(
     let pin_lookup_target = target.clone();
     let is_pinned = Memo::new(move |_| {
         pin_lookup_state
-            .agents_view_preferences
-            .get()
-            .pins
+            .effective_pins()
             .pinned
             .contains(&pin_lookup_target)
     });
@@ -2450,14 +2451,7 @@ fn AgentMonitorRowView(
     let pin_click_target = target.clone();
     let toggle_pin = move |ev: web_sys::MouseEvent| {
         ev.stop_propagation();
-        let pinned = pin_click_state
-            .agents_view_preferences
-            .get_untracked()
-            .pins
-            .pinned
-            .iter()
-            .any(|pinned| pinned == &pin_click_target);
-        let update = if pinned {
+        let update = if is_pinned.get_untracked() {
             AgentPinsUpdate::Unpin {
                 target: pin_click_target.clone(),
             }
@@ -2827,6 +2821,7 @@ mod wasm_tests {
 
     fn agent(name: &str, created_at_ms: u64, fatal: bool) -> AgentInfo {
         AgentInfo {
+            owner: None,
             tyde_permissions: Default::default(),
             host_id: HOST.to_owned(),
             agent_id: AgentId(format!("agent-{name}")),

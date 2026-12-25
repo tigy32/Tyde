@@ -232,7 +232,8 @@ pub fn request_scope(host: &str, stream: &StreamPath, kind: FrameKind) -> Option
         | FrameKind::MobilePairingStart
         | FrameKind::MobilePairingCancel
         | FrameKind::MobileDeviceRevoke
-        | FrameKind::MobileDeviceRename => Some(NoticeScope::Settings(Some(host.to_owned()))),
+        | FrameKind::MobileDeviceRename
+        | FrameKind::ProfileCommand => Some(NoticeScope::Settings(Some(host.to_owned()))),
         FrameKind::ListSessions | FrameKind::DeleteSession => {
             Some(NoticeScope::Sessions(host.to_owned()))
         }
@@ -306,6 +307,12 @@ pub fn report_command_error(state: &AppState, host: &str, error: &CommandErrorPa
         owner == host && matches!(&operation.state, protocol::ProjectOperationState::Failed { message, .. } if message == &error.message)
     }));
     if duplicate {
+        return;
+    }
+    // Filters, pins and assignments also change people outside Settings, where
+    // a Settings notice would go unseen.
+    if error.request_kind == FrameKind::ProfileCommand && !state.settings_open.get_untracked() {
+        crate::components::header::report_user_error(error.message.clone());
         return;
     }
     let scope = request_scope(host, &error.stream, error.request_kind);

@@ -50,6 +50,8 @@ impl ReviewDeliveryOutcome {
 pub(crate) struct ReviewDeliveryRequest {
     pub target: ReviewSubmitTarget,
     pub bundle: ReviewFeedbackBundle,
+    /// Connection whose person owns an agent started for this feedback.
+    pub submitter: ConnectionId,
     pub reply: oneshot::Sender<ReviewDeliveryOutcome>,
 }
 
@@ -1343,6 +1345,7 @@ impl ReviewState {
         let request = ReviewDeliveryRequest {
             target,
             bundle,
+            submitter: conn.clone(),
             reply,
         };
         self.pending_delivery = Some((operation, conn));

@@ -2493,6 +2493,7 @@ mod wasm_tests {
         let container = make_container();
         let state = AppState::new();
         let help = AgentInfo {
+            owner: None,
             tyde_permissions: protocol::AgentTydePermissions::Root,
             host_id: "home-host".to_owned(),
             agent_id: AgentId("help".to_owned()),
@@ -7006,6 +7007,7 @@ mod wasm_tests {
             let state = AppState::new();
             state.agents.update(|agents| {
                 agents.push(AgentInfo {
+                    owner: None,
                     tyde_permissions: Default::default(),
                     host_id: host_for_mount.clone(),
                     agent_id: agent_id_for_mount.clone(),
@@ -7107,6 +7109,7 @@ mod wasm_tests {
 
     fn make_target_agent(host_id: &str, agent_id: &str, project_id: Option<&str>) -> AgentInfo {
         AgentInfo {
+            owner: None,
             tyde_permissions: Default::default(),
             host_id: host_id.to_owned(),
             agent_id: AgentId(agent_id.to_owned()),
@@ -7171,6 +7174,7 @@ mod wasm_tests {
             ] {
                 crate::dispatch::prime_host_with_bootstrap_for_tests(&state, host, |bootstrap| {
                     bootstrap.agents.push(protocol::NewAgentPayload {
+                        owner: None,
                         swarm_membership: None,
                         agent_id: AgentId("same-agent".to_owned()),
                         name: "same-agent".to_owned(),
@@ -7319,6 +7323,7 @@ mod wasm_tests {
                 "role-host-a",
                 &StreamPath("/agent/same-agent".to_owned()),
                 &protocol::AgentStartPayload {
+                    owner: None,
                     swarm_membership: None,
                     agent_id: AgentId("same-agent".to_owned()),
                     name: "same-agent".to_owned(),

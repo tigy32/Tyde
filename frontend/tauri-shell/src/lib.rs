@@ -1108,6 +1108,13 @@ async fn list_configured_hosts(
 }
 
 #[tauri::command]
+async fn client_device(
+    state: tauri::State<'_, ShellState>,
+) -> Result<protocol::ClientDevice, String> {
+    state.host_store.device().await
+}
+
+#[tauri::command]
 async fn upsert_configured_host(
     state: tauri::State<'_, ShellState>,
     request: UpsertConfiguredHostRequest,
@@ -1360,6 +1367,7 @@ macro_rules! other_production_invoke_handler {
             ensure_configured_host_ready,
             force_upgrade_managed_host,
             list_configured_hosts,
+            client_device,
             upsert_configured_host,
             remove_configured_host,
             set_selected_host,
@@ -1393,6 +1401,7 @@ macro_rules! other_production_invoke_handler {
             ensure_configured_host_ready,
             force_upgrade_managed_host,
             list_configured_hosts,
+            client_device,
             upsert_configured_host,
             remove_configured_host,
             set_selected_host,

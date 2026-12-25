@@ -70,6 +70,7 @@ pub struct ClientConfig {
     pub tyde_version: Version,
     pub client_name: String,
     pub platform: String,
+    pub device: Option<protocol::ClientDevice>,
 }
 
 impl ClientConfig {
@@ -79,6 +80,7 @@ impl ClientConfig {
             tyde_version: TYDE_VERSION,
             client_name: "tyde-desktop".to_owned(),
             platform: std::env::consts::OS.to_owned(),
+            device: None,
         }
     }
 }
@@ -1813,6 +1815,14 @@ impl Connection {
                     let _: protocol::AgentTydePermissionRequestChangedPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;
                 }
+                FrameKind::AgentOwnerChanged => {
+                    let _: protocol::AgentOwnerChangedPayload =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                }
+                FrameKind::ProfilesState => {
+                    let _: protocol::ProfilesState =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                }
                 FrameKind::AgentTydePermissionsChanged => {
                     let _: protocol::AgentTydePermissionsChangedPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;
@@ -1882,6 +1892,14 @@ impl Connection {
                 FrameKind::AgentTydePermissionRequestChanged => {
                     let _: protocol::AgentTydePermissionRequestChangedPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;
+                }
+                FrameKind::AgentOwnerChanged => {
+                    let payload: protocol::AgentOwnerChangedPayload =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                    assert!(
+                        payload.agent_id == parse_agent_stream(&envelope.stream).agent_id,
+                        "Chat owner must target the agent on its stream"
+                    );
                 }
                 FrameKind::AgentTydePermissionsChanged => {
                     let payload: protocol::AgentTydePermissionsChangedPayload =
@@ -2535,6 +2553,7 @@ where
         tyde_version: config.tyde_version,
         client_name: config.client_name.clone(),
         platform: config.platform.clone(),
+        device: config.device.clone(),
     };
     let hello_envelope = Envelope::from_payload(stream_path.clone(), FrameKind::Hello, 0, &hello)
         .map_err(HandshakeError::InvalidPayload)?;

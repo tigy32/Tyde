@@ -3,6 +3,8 @@ pub use self_improvement::*;
 #[cfg(feature = "framing")]
 pub mod framing;
 pub mod hermes_config;
+pub mod profiles;
+pub use profiles::*;
 pub mod types;
 pub mod validator;
 

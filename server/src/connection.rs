@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Connection;
 use crate::error::AppError;
-use crate::host::{AgentReplayMode, HostHandle};
+use crate::host::{AgentReplayMode, ConnectedDevice, HostHandle};
 use crate::project_stream::ProjectFileDelivery;
 use crate::router::{parse_agent_id, reject_agent_request, route_client_envelope};
 use crate::stream::{OutputLane, OutputQueue, QueuedOutput, SchedulerToken, Stream};
@@ -23,8 +23,12 @@ use crate::stream::{OutputLane, OutputQueue, QueuedOutput, SchedulerToken, Strea
 /// device rather than one the client named.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ConnectionOrigin {
-    Desktop,
-    Mobile { device_id: MobileDeviceId },
+    Desktop {
+        device: Option<protocol::ClientDevice>,
+    },
+    Mobile {
+        device_id: MobileDeviceId,
+    },
 }
 
 impl ConnectionOrigin {
@@ -33,7 +37,14 @@ impl ConnectionOrigin {
     }
 
     fn is_desktop(&self) -> bool {
-        matches!(self, Self::Desktop)
+        matches!(self, Self::Desktop { .. })
+    }
+
+    pub(crate) fn device(&self) -> Option<ConnectedDevice> {
+        match self {
+            Self::Desktop { device } => device.clone().map(ConnectedDevice::Client),
+            Self::Mobile { device_id } => Some(ConnectedDevice::Paired(device_id.clone())),
+        }
     }
 }
 
@@ -125,10 +136,13 @@ impl VoiceIngressState {
 }
 
 pub async fn run_connection(connection: Connection, host: HostHandle) -> Result<(), FrameError> {
+    let origin = ConnectionOrigin::Desktop {
+        device: connection.device.clone(),
+    };
     run_connection_with_origin(
         connection,
         host,
-        ConnectionOrigin::Desktop,
+        origin,
         crate::voice::VoiceProviders {
             nova: Arc::new(crate::voice_aws::AwsNovaProvider),
             dictation: Arc::new(crate::voice_aws::AwsTranscribeProvider),
@@ -145,10 +159,13 @@ pub async fn run_connection_observing_replay(
     host: HostHandle,
     observer: oneshot::Sender<crate::stream::ReplayAdmissionProbe>,
 ) -> Result<(), FrameError> {
+    let origin = ConnectionOrigin::Desktop {
+        device: connection.device.clone(),
+    };
     run_connection_with_origin(
         connection,
         host,
-        ConnectionOrigin::Desktop,
+        origin,
         crate::voice::VoiceProviders {
             nova: Arc::new(crate::voice_aws::AwsNovaProvider),
             dictation: Arc::new(crate::voice_aws::AwsTranscribeProvider),
@@ -182,10 +199,13 @@ pub async fn run_connection_with_synthetic_voice(
     connection: Connection,
     host: HostHandle,
 ) -> Result<(), FrameError> {
+    let origin = ConnectionOrigin::Desktop {
+        device: connection.device.clone(),
+    };
     run_connection_with_origin(
         connection,
         host,
-        ConnectionOrigin::Desktop,
+        origin,
         crate::voice::VoiceProviders {
             nova: Arc::new(crate::voice::SyntheticNovaProvider),
             dictation: Arc::new(crate::voice::SyntheticDictationProvider),
@@ -264,6 +284,7 @@ async fn supervise_connection_scope(
         writer,
         incoming_seq,
         outgoing_seq,
+        device: _,
     } = connection;
 
     let output_queue = OutputQueue::new(mobile_connection);
@@ -280,7 +301,7 @@ async fn supervise_connection_scope(
     let host_output_stream = Stream::new(host_stream.clone(), output_queue.clone());
 
     let agent_replay = match origin {
-        ConnectionOrigin::Desktop => AgentReplayMode::Eager,
+        ConnectionOrigin::Desktop { .. } => AgentReplayMode::Eager,
         ConnectionOrigin::Mobile { .. } => AgentReplayMode::Lazy,
     };
     // Mobile has no file browser and no code intelligence, so it never reads a
@@ -288,7 +309,7 @@ async fn supervise_connection_scope(
     // all projects and repeatedly exhausted the transport's receiver-credit
     // window, which kills the connection outright.
     let project_files = match origin {
-        ConnectionOrigin::Desktop => ProjectFileDelivery::Full,
+        ConnectionOrigin::Desktop { .. } => ProjectFileDelivery::Full,
         ConnectionOrigin::Mobile { .. } => ProjectFileDelivery::Off,
     };
     let deferred_attachments = tokio::select! {
@@ -300,6 +321,7 @@ async fn supervise_connection_scope(
         },
         attachments = host.register_connection_host_stream(
             host_output_stream.clone(), agent_replay, origin.is_desktop(), project_files,
+            origin.device(),
         ) => attachments,
     };
     // Replay may be held independently on each actor. Awaiting one attach

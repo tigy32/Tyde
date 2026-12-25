@@ -25,6 +25,7 @@ enum StoreCommand {
     Upsert(UpsertConfiguredHostRequest, Reply<ConfiguredHostStore>),
     Remove(String, Reply<ConfiguredHostStore>),
     Select(Option<String>, Reply<ConfiguredHostStore>),
+    Device(Reply<protocol::ClientDevice>),
 }
 
 struct DiskStore {
@@ -69,6 +70,9 @@ impl HostStore {
                         }
                         StoreCommand::Select(id, reply) => {
                             let _ = reply.send(store.set_selected_host(id));
+                        }
+                        StoreCommand::Device(reply) => {
+                            let _ = reply.send(store.device());
                         }
                     }
                 }
@@ -121,6 +125,11 @@ impl HostStore {
     ) -> Result<ConfiguredHostStore, String> {
         self.request(|reply| StoreCommand::Select(host_id, reply))
             .await
+    }
+
+    /// This installation's permanent identity, created on first use.
+    pub async fn device(&self) -> Result<protocol::ClientDevice, String> {
+        self.request(StoreCommand::Device).await
     }
 
     pub fn default_path() -> Result<PathBuf, String> {
@@ -216,6 +225,25 @@ impl DiskStore {
         })
     }
 
+    fn device(&self) -> Result<protocol::ClientDevice, String> {
+        let path = self.path.with_file_name("client_device_id");
+        let id = match std::fs::read_to_string(&path) {
+            Ok(id) => Uuid::parse_str(id.trim())
+                .map_err(|error| format!("Failed to read {}: {error}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let id = Uuid::new_v4();
+                write_atomically(&path, id.to_string().as_bytes())?;
+                id
+            }
+            Err(error) => return Err(format!("Failed to read {}: {error}", path.display())),
+        };
+        let name = gethostname::gethostname().to_string_lossy().into_owned();
+        Ok(protocol::ClientDevice {
+            id: protocol::ClientDeviceId(id.to_string()),
+            name: name.strip_suffix(".local").unwrap_or(&name).to_owned(),
+        })
+    }
+
     fn read_modify_write<F>(&self, modify: F) -> Result<ConfiguredHostStore, String>
     where
         F: FnOnce(&mut ConfiguredHostStore) -> Result<(), String>,
@@ -263,32 +291,34 @@ impl DiskStore {
         })
         .map_err(|err| format!("Failed to serialize host store: {err}"))?;
 
-        let parent = path
-            .parent()
-            .ok_or_else(|| format!("Host store path has no parent: {}", path.display()))?;
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("Failed to create host store directory: {err}"))?;
-
-        let tmp_path = parent.join(format!(
-            ".{}.tmp",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("configured_hosts.json")
-        ));
-        let mut file = std::fs::File::create(&tmp_path)
-            .map_err(|err| format!("Failed to create temp host store file: {err}"))?;
-        file.write_all(json.as_bytes())
-            .map_err(|err| format!("Failed to write temp host store file: {err}"))?;
-        file.sync_all()
-            .map_err(|err| format!("Failed to sync temp host store file: {err}"))?;
-        std::fs::rename(&tmp_path, path).map_err(|err| {
-            format!(
-                "Failed to atomically replace host store {}: {err}",
-                path.display()
-            )
-        })?;
-        Ok(())
+        write_atomically(path, json.as_bytes())
     }
+}
+
+fn write_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Host store path has no parent: {}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("Host store path has no file name: {}", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|err| format!("Failed to create host store directory: {err}"))?;
+
+    let tmp_path = parent.join(format!(".{name}.tmp"));
+    let mut file = std::fs::File::create(&tmp_path)
+        .map_err(|err| format!("Failed to create temp host store file: {err}"))?;
+    file.write_all(contents)
+        .map_err(|err| format!("Failed to write temp host store file: {err}"))?;
+    file.sync_all()
+        .map_err(|err| format!("Failed to sync temp host store file: {err}"))?;
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        format!(
+            "Failed to atomically replace host store {}: {err}",
+            path.display()
+        )
+    })
 }
 
 fn normalize_store(store: &mut ConfiguredHostStore) {

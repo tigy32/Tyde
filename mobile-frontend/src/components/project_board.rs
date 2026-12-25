@@ -1,12 +1,17 @@
+use std::collections::HashSet;
+
 use leptos::prelude::*;
 use protocol::{
     BoardCard, BoardCardId, BoardCommandPayload, BoardDestination, BoardLaneId, BoardLocation,
-    BoardMovePayload, BoardNavigationTarget, BoardReadPayload, BoardStatePayload,
+    BoardMovePayload, BoardNavigationTarget, BoardReadPayload, BoardStatePayload, HiddenLane,
+    ProfileViewUpdate,
 };
 use wasm_bindgen_futures::spawn_local;
 
 use super::agents_view::FilterPopover;
+use super::people::{HideProjectOption, PeopleFilterBar, owner_mark};
 use super::ui::{Button, ButtonSize, ButtonVariant, Spinner};
+use crate::profiles::{awaiting_label, can_be_assigned};
 use crate::state::{ActiveAgentRef, ActiveProjectRef, AgentRef, AppState, LocalHostId};
 
 fn send(
@@ -86,11 +91,39 @@ pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
     let filter_menu = RwSignal::new(false);
     let preferences = state.hidden_board_lanes;
     let filter_target = target.clone();
+    let filter_state = state.clone();
     let hidden = Memo::new(move |_| {
-        preferences.with(|projects| projects.get(&filter_target).cloned().unwrap_or_default())
+        filter_state
+            .with_profiles(&filter_target.local_host_id, |profiles| {
+                profiles.view().map(|view| {
+                    view.hidden_lanes
+                        .iter()
+                        .filter(|lane| lane.project_id == filter_target.project_id)
+                        .map(|lane| lane.lane_id.clone())
+                        .collect::<HashSet<_>>()
+                })
+            })
+            .unwrap_or_else(|| {
+                preferences
+                    .with(|projects| projects.get(&filter_target).cloned().unwrap_or_default())
+            })
     });
     let filter_target = target.clone();
+    let filter_state = state.clone();
     let toggle_lane = Callback::new(move |(lane, visible): (BoardLaneId, bool)| {
+        if untrack(|| filter_state.joined_host(&filter_target.local_host_id)) {
+            filter_state.change_view(
+                &filter_target.local_host_id,
+                ProfileViewUpdate::SetLaneHidden {
+                    lane: HiddenLane {
+                        project_id: filter_target.project_id.clone(),
+                        lane_id: lane,
+                    },
+                    hidden: !visible,
+                },
+            );
+            return;
+        }
         preferences.update(|projects| {
             if visible {
                 if let Some(lanes) = projects.get_mut(&filter_target) {
@@ -150,6 +183,38 @@ pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
             }
         });
     });
+    let person_state = state.clone();
+    let person_target = target.clone();
+    let person_cards = Memo::new(move |_| {
+        let host = &person_target.local_host_id;
+        let person =
+            person_state.with_profiles(host, |profiles| profiles.shown_person().cloned())?;
+        let owned = person_state.agents.with(|agents| {
+            agents
+                .iter()
+                .filter(|agent| {
+                    agent.local_host_id == *host && agent.owner.as_ref() == Some(&person)
+                })
+                .map(|agent| agent.agent_id.clone())
+                .collect::<HashSet<_>>()
+        });
+        Some(
+            board
+                .get()
+                .map(|snapshot| {
+                    snapshot
+                        .navigation
+                        .into_iter()
+                        .filter(|entry| {
+                            matches!(&entry.target, BoardNavigationTarget::Live { agent_id } if owned.contains(agent_id))
+                        })
+                        .map(|entry| entry.card_id)
+                        .collect::<HashSet<_>>()
+                })
+                .unwrap_or_default(),
+        )
+    });
+    let menu_target = StoredValue::new(target.clone());
     let content_state = state.clone();
     let content_target = target.clone();
     view! {
@@ -161,9 +226,13 @@ pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
                             on_click=go_back />
                     </Show>
                     <h1 class="board-title" class:view-title=move || !shell_toolbar.get()>{title}</h1>
+                    <Show when=move || shell_toolbar.get()><PeopleFilterBar /></Show>
                     <Show when=move || board.get().is_some_and(|snapshot| !snapshot.lanes.is_empty())>
                         <span class="board-count" data-mobile-test="board-total-count">
-                            {move || board.get().map(|snapshot| snapshot.cards.len())}
+                            {move || board.get().map(|snapshot| person_cards.with(|shown| match shown {
+                                Some(shown) => shown.len(),
+                                None => snapshot.cards.len(),
+                            }))}
                         </span>
                         <FilterPopover open=filter_menu active=filter_applied label="Filter lanes" group_label="Visible lanes"
                             test_toggle="board-filter-toggle" test_popover="board-filter-popover">
@@ -178,12 +247,15 @@ pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
                                     </label>
                                 }
                             }).collect_view())}
+                            <HideProjectOption host=menu_target.with_value(|target| target.local_host_id.clone())
+                                project_id=menu_target.with_value(|target| target.project_id.clone()) />
                         </FilterPopover>
                     </Show>
                     <Show when=move || !shell_toolbar.get()>
                         <Button label="New agent" variant=ButtonVariant::Primary size=ButtonSize::Compact on_click=new_chat />
                     </Show>
                 </header>
+                <Show when=move || !shell_toolbar.get()><PeopleFilterBar /></Show>
                 <super::ConnectionBanner inline=true />
                 {move || error_text().map(|message| view! {
                     <div class="board-error" role="alert"><span>{message}</span>
@@ -197,18 +269,26 @@ pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
                     None => view! { <Spinner aria_label="Loading board".to_owned() /> }.into_any(),
                     Some(snapshot) => {
                         let hidden = hidden.get();
+                        let shown = person_cards.get();
+                        let shows = |card: &BoardCard| {
+                            shown.as_ref().is_none_or(|shown| shown.contains(&card.id))
+                        };
+                        // A card nested under someone else's keeps its place.
+                        let children_of = |id: &BoardCardId| {
+                            snapshot.cards.iter().filter(|child| matches!(&child.location,
+                                BoardLocation::Parent { card_id } if card_id == id) && shows(child)).cloned().collect::<Vec<_>>()
+                        };
                         snapshot.lanes.iter().filter(|lane| !hidden.contains(&lane.id)).map(|lane| {
                             let roots = snapshot.cards.iter().filter(|card| matches!(&card.location,
-                                BoardLocation::Lane { lane_id, .. } if lane_id == &lane.id)).cloned().collect::<Vec<_>>();
-                            let count = roots.len() + snapshot.cards.iter().filter(|card| matches!(&card.location,
-                                BoardLocation::Parent { card_id } if roots.iter().any(|root| &root.id == card_id))).count();
+                                BoardLocation::Lane { lane_id, .. } if lane_id == &lane.id)
+                                && (shows(card) || !children_of(&card.id).is_empty())).cloned().collect::<Vec<_>>();
+                            let count = roots.len() + roots.iter().map(|root| children_of(&root.id).len()).sum::<usize>();
                             let name = lane.name.clone();
                             view! { <section class="board-lane" aria-label=name.clone()>
                                 <h2 class="board-lane-heading"><span>{name.clone()}</span><span class="board-count">{count}</span></h2>
                                 {if roots.is_empty() { view! { <p class="board-empty">"No cards"</p> }.into_any() } else {
                                     roots.into_iter().map(|card| {
-                                        let children = snapshot.cards.iter().filter(|child| matches!(&child.location,
-                                            BoardLocation::Parent { card_id } if card_id == &card.id)).cloned().collect::<Vec<_>>();
+                                        let children = children_of(&card.id);
                                         view! { <article class="board-card-group">
                                             {card_row(&content_state, &content_target, &snapshot, card, moving, note, error)}
                                             {(!children.is_empty()).then(|| view! { <div class="board-children">
@@ -257,7 +337,8 @@ fn card_row(
                 "Chat unavailable"
             } else {
                 "Closed"
-            };
+            }
+            .to_owned();
         }
         let agent_ref = AgentRef {
             local_host_id: host_for_status.clone(),
@@ -269,16 +350,16 @@ fn card_row(
                 .find(|agent| agent.agent_ref() == agent_ref)
                 .cloned()
         });
-        match info {
+        let label = match info {
             None => "Status unavailable",
             Some(agent) if agent.fatal_error.is_some() => "Failed",
             Some(agent) if !agent.started => "Starting",
-            Some(_)
+            Some(agent)
                 if state_for_status
                     .agent_awaiting_user
                     .with(|agents| agents.contains(&agent_ref)) =>
             {
-                "Needs your answer"
+                return awaiting_label(&state_for_status, &host_for_status, agent.owner.as_ref());
             }
             Some(_)
                 if state_for_status
@@ -295,9 +376,25 @@ fn card_row(
                 "Background work"
             }
             Some(_) => "Idle",
-        }
+        };
+        label.to_owned()
     };
     let status = Signal::derive(status);
+    let mark_state = state.clone();
+    let mark_ref = AgentRef {
+        local_host_id: target.local_host_id.clone(),
+        agent_id: card.agent_id.clone(),
+    };
+    let mark = move || {
+        let owner = mark_state.agents.with(|agents| {
+            agents
+                .iter()
+                .find(|agent| live && agent.agent_ref() == mark_ref)
+                .filter(|agent| can_be_assigned(agent))
+                .map(|agent| agent.owner.clone())
+        })?;
+        owner_mark(&mark_state, &mark_ref.local_host_id, owner.as_ref())
+    };
     let row_id = card.id.0.clone();
     let open_state = state.clone();
     let open_target = target.clone();
@@ -347,6 +444,7 @@ fn card_row(
             <span class="board-card-title">{card.title}</span>
             <span class="board-card-status" data-status=move || status.get()>{move || status.get()}</span>
         </button>
+        {mark}
         <button class="board-card-move" aria-label=move_label on:click=move |_| {
             note.set(String::new()); moving.set(Some((card.id.clone(), card.version)));
         }>"Move"</button>

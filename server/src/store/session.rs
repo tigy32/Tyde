@@ -126,6 +126,8 @@ pub(crate) struct AgentRestorationSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StartupReservation {
     #[serde(default)]
+    pub owner: Option<protocol::ProfileId>,
+    #[serde(default)]
     pub input_origin: Option<protocol::MessageOrigin>,
     #[serde(default)]
     pub swarm_membership: Option<protocol::SwarmMembership>,
@@ -199,6 +201,9 @@ pub struct SessionRecord {
     pub accounting_session_shared: bool,
     #[serde(default)]
     pub tyde_permissions: protocol::AgentTydePermissions,
+    // merge_record preserves omitted keys. Persist null to unassign the chat.
+    #[serde(default)]
+    pub owner: Option<protocol::ProfileId>,
     #[serde(default)]
     pub origin: Option<protocol::AgentOrigin>,
     #[serde(default)]
@@ -276,6 +281,14 @@ where
             name,
         )),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SavedChatOwner {
+    pub(crate) id: SessionId,
+    pub(crate) parent_id: Option<SessionId>,
+    pub(crate) project_id: Option<ProjectId>,
+    pub(crate) owner: Option<protocol::ProfileId>,
 }
 
 #[derive(Debug)]
@@ -543,6 +556,7 @@ impl SessionStore {
                     accounting_history_incomplete: false,
                     accounting_session_shared: false,
                     tyde_permissions: Default::default(),
+                    owner: None,
                     origin: None,
                     swarm_membership: swarm_membership.clone(),
                     turn_recovery: None,
@@ -657,6 +671,46 @@ impl SessionStore {
                 return Ok(((), false));
             };
             update(record);
+            Ok(((), true))
+        })
+    }
+
+    /// Every saved chat's place in its tree, project and owner.
+    pub(crate) fn chat_owners(&self) -> Result<Vec<SavedChatOwner>, String> {
+        let connection = self.reader()?;
+        let mut query = connection
+            .prepare(
+                "SELECT id, json_extract(record,'$.parent_id'), \
+                 json_extract(record,'$.project_id'), json_extract(record,'$.owner') FROM sessions",
+            )
+            .map_err(sql_error)?;
+        query
+            .query_map([], |row| {
+                Ok(SavedChatOwner {
+                    id: SessionId(row.get(0)?),
+                    parent_id: row.get::<_, Option<String>>(1)?.map(SessionId),
+                    project_id: row.get::<_, Option<String>>(2)?.map(ProjectId),
+                    owner: row.get::<_, Option<String>>(3)?.map(protocol::ProfileId),
+                })
+            })
+            .map_err(sql_error)?
+            .collect::<Result<_, _>>()
+            .map_err(sql_error)
+    }
+
+    pub(crate) fn set_owner(
+        &self,
+        sessions: &[SessionId],
+        owner: Option<protocol::ProfileId>,
+    ) -> Result<(), String> {
+        // An empty ID list means every session to `cas`.
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        self.cas(&sessions.iter().collect::<Vec<_>>(), |records| {
+            for record in records.values_mut() {
+                record.owner = owner.clone();
+            }
             Ok(((), true))
         })
     }
@@ -1736,6 +1790,7 @@ impl SessionStore {
                     return Err("session record ID differs from its key".to_owned());
                 }
                 let summary = SessionSummary {
+                    owner: record.owner,
                     id: record.id,
                     backend_kind: record.backend_kind,
                     launch_profile_id: record.launch_profile_id,

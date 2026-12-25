@@ -170,6 +170,7 @@ where
         writer: Box::new(write_half),
         incoming_seq,
         outgoing_seq,
+        device: hello.device,
     })
 }
 

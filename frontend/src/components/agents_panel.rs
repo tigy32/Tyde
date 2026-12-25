@@ -11,8 +11,9 @@ use wasm_bindgen_futures::spawn_local;
 use protocol::{
     AgentAnnotationTarget, AgentGroup, AgentGroupId, AgentGroupsSnapshot, AgentGroupsUpdate,
     AgentId, AgentOrigin, AgentPinsSnapshot, AgentPinsUpdate, AgentsSidebarPreferences,
-    AgentsSidebarProjectVisibility, AgentsViewPreferencesUpdate, FrameKind, ProjectId,
-    SetAgentNamePayload, Swarm, SwarmId, SwarmLifecycle, SwarmMemberState,
+    AgentsSidebarProjectVisibility, AgentsViewPreferencesUpdate, FrameKind, ProfileViewUpdate,
+    ProjectId, SetAgentNamePayload, SidebarFolder, Swarm, SwarmId, SwarmLifecycle,
+    SwarmMemberState,
 };
 
 use crate::components::agent_monitor_view::{agent_annotation_target, send_pins_update};
@@ -20,11 +21,12 @@ use crate::components::card_menu::{
     CardContextMenu, CardMenuPosition, open_card_menu, open_card_menu_below,
 };
 use crate::components::launch_menu::LaunchDestination;
+use crate::components::people::{AssignTarget, ChatOwnerMark, PeopleFilterBar, chat_status_label};
 use crate::components::swarm_view::{lifecycle_label, member_is_working, open_swarm_tab};
 use crate::send::{close_agent, send_frame};
 use crate::state::{
     ActiveAgentRef, ActiveProjectRef, AgentInfo, AgentsPanelFilters, AppState, CompactionOldInfo,
-    ContextCompactionUiState, ProjectInfo, TabContent, agent_ui_project_id, sort_project_infos,
+    ContextCompactionUiState, ProjectInfo, TabContent, agent_ui_project_id,
 };
 
 fn agent_passes_filters(
@@ -241,6 +243,10 @@ fn sidebar_to_panel_filters(sidebar: &AgentsSidebarPreferences) -> AgentsPanelFi
 /// fans out a full snapshot that reconciles (drops) the overlay.
 fn persist_sidebar(state: &AppState, sidebar: AgentsSidebarPreferences) {
     state.set_agents_view_overlay(|overlay| overlay.sidebar = Some(sidebar.clone()));
+    if let Some(host_id) = untrack(|| state.sidebar_profile_host()) {
+        state.change_view(&host_id, ProfileViewUpdate::SetSidebar { sidebar });
+        return;
+    }
     let Some(host_id) = state.agents_view_preferences_host.get_untracked() else {
         log::warn!("sidebar preference change with no primary host; overlay only");
         return;
@@ -851,7 +857,7 @@ fn build_sidebar_sections(
     groups: Vec<AgentTreeGroup>,
     swarms: Vec<SidebarSwarmRef>,
     configured_hosts: Vec<crate::bridge::ConfiguredHost>,
-    mut projects: Vec<ProjectInfo>,
+    projects: Vec<ProjectInfo>,
 ) -> Vec<AgentHostSection> {
     let host_labels: HashMap<String, String> = configured_hosts
         .iter()
@@ -862,7 +868,6 @@ fn build_sidebar_sections(
         .map(|host| host.id.clone())
         .collect();
 
-    sort_project_infos(&mut projects);
     let project_labels: HashMap<(String, ProjectId), String> = projects
         .iter()
         .map(|project| {
@@ -1398,11 +1403,134 @@ fn load_collapsed_folders() -> HashSet<String> {
     HashSet::new()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FolderKey {
+    Group(AgentGroupId),
+    Host {
+        host_id: String,
+        folder: SidebarFolder,
+    },
+}
+
+impl FolderKey {
+    fn project(host_id: &str, project_id: Option<ProjectId>) -> Self {
+        Self::Host {
+            host_id: host_id.to_owned(),
+            folder: match project_id {
+                Some(project_id) => SidebarFolder::Project { project_id },
+                None => SidebarFolder::NoProject,
+            },
+        }
+    }
+
+    fn storage_key(&self) -> String {
+        match self {
+            Self::Group(id) => format!("group:{}", id.0),
+            Self::Host { host_id, folder } => match folder {
+                SidebarFolder::Project { project_id } => {
+                    format!("project:{host_id}:{}", project_id.0)
+                }
+                SidebarFolder::NoProject => format!("project:{host_id}:no-project"),
+                SidebarFolder::Workbench { project_id } => {
+                    format!("workbench:{host_id}:{}", project_id.0)
+                }
+            },
+        }
+    }
+}
+
+/// The folders of `host_id` this device keeps collapsed.
+pub(crate) fn collapsed_folders_on(host_id: &str) -> Vec<SidebarFolder> {
+    let project = format!("project:{host_id}:");
+    let workbench = format!("workbench:{host_id}:");
+    load_collapsed_folders()
+        .into_iter()
+        .filter_map(|key| {
+            if let Some(id) = key.strip_prefix(&project) {
+                Some(match id {
+                    "no-project" => SidebarFolder::NoProject,
+                    id => SidebarFolder::Project {
+                        project_id: ProjectId(id.to_owned()),
+                    },
+                })
+            } else {
+                key.strip_prefix(&workbench)
+                    .map(|id| SidebarFolder::Workbench {
+                        project_id: ProjectId(id.to_owned()),
+                    })
+            }
+        })
+        .collect()
+}
+
+/// Collapsed folders belong to the person on a host this device joined, and to
+/// this device everywhere else.
+#[derive(Clone, Copy)]
+struct CollapsedFolders {
+    state: StoredValue<AppState>,
+    own: RwSignal<HashSet<String>>,
+}
+
+impl CollapsedFolders {
+    fn contains(self, key: &FolderKey) -> bool {
+        self.personal(key).unwrap_or_else(|| {
+            self.own
+                .with(|folders| folders.contains(&key.storage_key()))
+        })
+    }
+
+    fn personal(self, key: &FolderKey) -> Option<bool> {
+        let FolderKey::Host { host_id, folder } = key else {
+            return None;
+        };
+        self.state.with_value(|state| {
+            state.with_profiles(host_id, |profiles| {
+                profiles
+                    .view()
+                    .map(|view| view.collapsed_folders.contains(folder))
+            })
+        })
+    }
+
+    fn toggle(self, key: &FolderKey) {
+        if let FolderKey::Host { host_id, folder } = key
+            && let Some(collapsed) = untrack(|| self.personal(key))
+        {
+            self.state.with_value(|state| {
+                state.change_view(
+                    host_id,
+                    ProfileViewUpdate::SetFolderCollapsed {
+                        folder: folder.clone(),
+                        collapsed: !collapsed,
+                    },
+                );
+            });
+            return;
+        }
+        self.own.update(|folders| {
+            let key = key.storage_key();
+            if !folders.remove(&key) {
+                folders.insert(key);
+            }
+        });
+        if let Some(storage) =
+            web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+        {
+            let encoded = self.own.with_untracked(|folders| {
+                serde_json::to_string(folders).expect("folder keys serialize")
+            });
+            if let Err(error) = storage.set_item(COLLAPSED_FOLDERS_STORAGE_KEY, &encoded) {
+                log::warn!("failed to persist collapsed agent folders: {error:?}");
+            }
+        }
+    }
+}
+
 static NEXT_FOLDER_COUNT_ID: AtomicUsize = AtomicUsize::new(1);
 
 fn folder_toggle(
-    collapsed: RwSignal<HashSet<String>>,
-    key: String,
+    collapsed: CollapsedFolders,
+    key: FolderKey,
     label: String,
     display_label: String,
     folder_count: FolderCount,
@@ -1411,7 +1539,7 @@ fn folder_toggle(
 ) -> impl IntoView {
     let count = folder_count.rows();
     let toggle_key = key.clone();
-    let expanded = Memo::new(move |_| !collapsed.with(|folders| folders.contains(&key)));
+    let expanded = Memo::new(move |_| !collapsed.contains(&key));
     let count_id = (count > 0).then(|| {
         format!(
             "agent-folder-count-{}",
@@ -1439,17 +1567,7 @@ fn folder_toggle(
             }
             on:click=move |ev: web_sys::MouseEvent| {
                 ev.stop_propagation();
-                collapsed.update(|folders| {
-                    if !folders.remove(&toggle_key) {
-                        folders.insert(toggle_key.clone());
-                    }
-                });
-                if let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
-                    let encoded = collapsed.with_untracked(|folders| serde_json::to_string(folders).expect("folder keys serialize"));
-                    if let Err(error) = storage.set_item(COLLAPSED_FOLDERS_STORAGE_KEY, &encoded) {
-                        log::warn!("failed to persist collapsed agent folders: {error:?}");
-                    }
-                }
+                collapsed.toggle(&toggle_key);
             }
         >
             {disclosure_chevron(move || expanded.get())}
@@ -1539,10 +1657,10 @@ fn folder_members(
     state: AppState,
     rows: Memo<FolderRows>,
     interactions: AgentsPanelInteractions,
-    collapsed: RwSignal<HashSet<String>>,
-    key: String,
+    collapsed: CollapsedFolders,
+    key: FolderKey,
 ) -> impl IntoView {
-    let expanded = Memo::new(move |_| !collapsed.with(|folders| folders.contains(&key)));
+    let expanded = Memo::new(move |_| !collapsed.contains(&key));
     let swarms = Memo::new(move |_| rows.with(|rows| rows.swarms.clone()));
     let groups = Memo::new(move |_| rows.with(|rows| rows.groups.clone()));
     move || {
@@ -1635,10 +1753,24 @@ fn AgentRestorationNotice() -> impl IntoView {
     }
 }
 
+/// Projects and workbenches this person put away on their hosts.
+fn hidden_project_ids(state: &AppState, projects: &[ProjectInfo]) -> HashSet<(String, ProjectId)> {
+    projects
+        .iter()
+        .filter(|info| {
+            state.with_profiles(&info.host_id, |profiles| {
+                profiles.hides_project(&info.project)
+            })
+        })
+        .map(|info| (info.host_id.clone(), info.project.id.clone()))
+        .collect()
+}
+
 fn sidebar_agents(state: &AppState, filters: &AgentsPanelFilters, query: &str) -> Vec<AgentInfo> {
     let active_project = state.active_project.get();
     let projects = state.projects.get();
-    let pins = state.agents_view_preferences.get().pins.pinned;
+    let pins = state.effective_pins().pinned;
+    let hidden_projects = hidden_project_ids(state, &projects);
 
     state.agents_with_background_work.with(|background_work| {
         state.agent_turn_active.with(|turn_active_map| {
@@ -1648,10 +1780,19 @@ fn sidebar_agents(state: &AppState, filters: &AgentsPanelFilters, query: &str) -
                     agents
                         .iter()
                         .filter(|a| {
+                            if !state.with_profiles(&a.host_id, |profiles| {
+                                profiles.shows_chat_of(a.owner.as_ref())
+                            }) {
+                                return false;
+                            }
                             if pins.contains(&agent_annotation_target(a)) {
                                 return query.is_empty() || a.name.to_lowercase().contains(query);
                             }
                             !swarm_owned.contains(&agent_ref(a))
+                                && !a.project_id.as_ref().is_some_and(|project_id| {
+                                    hidden_projects
+                                        .contains(&(a.host_id.clone(), project_id.clone()))
+                                })
                                 && agent_passes_filters(
                                     a,
                                     filters,
@@ -1691,19 +1832,23 @@ fn sidebar_swarms(
 ) -> Vec<SidebarSwarmRef> {
     let active_project = state.active_project.get();
     let projects = state.projects.get();
+    let hidden_projects = hidden_project_ids(state, &projects);
     state.swarms.with(|by_host| {
         let mut refs: Vec<(String, SidebarSwarmRef)> = by_host
             .iter()
             .flat_map(|(host_id, swarms)| swarms.values().map(move |swarm| (host_id, swarm)))
             .filter(|(host_id, swarm)| {
-                swarm_passes_filters(
-                    host_id,
-                    swarm,
-                    filters,
-                    active_project.as_ref(),
-                    &projects,
-                    query,
-                )
+                state.with_profiles(host_id, |profiles| profiles.shows_chat_of(None))
+                    && !hidden_projects
+                        .contains(&((*host_id).clone(), swarm.constraints.project_id.clone()))
+                    && swarm_passes_filters(
+                        host_id,
+                        swarm,
+                        filters,
+                        active_project.as_ref(),
+                        &projects,
+                        query,
+                    )
             })
             .map(|(host_id, swarm)| {
                 (
@@ -1728,7 +1873,10 @@ fn sidebar_swarms(
 pub fn AgentsPanel() -> impl IntoView {
     let state = expect_context::<AppState>();
     let search = RwSignal::new(String::new());
-    let collapsed_folders = RwSignal::new(load_collapsed_folders());
+    let collapsed_folders = CollapsedFolders {
+        state: StoredValue::new(state.clone()),
+        own: RwSignal::new(load_collapsed_folders()),
+    };
     // Disclosure state is presentation only; children start collapsed.
     let expanded_parents = RwSignal::new(HashSet::new());
     let inactive_parents = RwSignal::new(HashSet::new());
@@ -1842,14 +1990,35 @@ pub fn AgentsPanel() -> impl IntoView {
         let mut span =
             crate::perf::UiSpan::new(crate::perf::UiOperation::AgentsSidebarProjection, 0, 0);
         let snapshot = section_state.agents_view_preferences.get();
+        let pins = section_state.effective_pins();
+        let agents = filtered_agents.get();
         let projects = section_state.projects.get();
         let active = section_state.active_project.get();
         let show_other = current_filters.get().show_other_projects;
         let hide_empty = section_state
             .effective_agents_sidebar_preferences()
             .hide_empty_projects;
+        // A chat can change owner before its project does, so a listed chat keeps
+        // its project listed.
+        let occupied: HashSet<_> = agents
+            .iter()
+            .filter_map(|agent| Some((&agent.host_id, agent.project_id.as_ref()?)))
+            .collect();
         let scoped_projects: Vec<_> = projects
             .iter()
+            .filter(|info| {
+                section_state.with_profiles(&info.host_id, |profiles| {
+                    profiles.shows_project(&info.project)
+                        || !profiles.hides_project(&info.project)
+                            && projects.iter().any(|other| {
+                                other.host_id == info.host_id
+                                    && (other.project.id == info.project.id
+                                        || other.project.parent_project_id()
+                                            == Some(&info.project.id))
+                                    && occupied.contains(&(&other.host_id, &other.project.id))
+                            })
+                })
+            })
             .filter(|project| {
                 show_other
                     || active.as_ref().is_some_and(|active| {
@@ -1881,16 +2050,16 @@ pub fn AgentsPanel() -> impl IntoView {
                 section_state.configured_hosts.get(),
                 scoped_projects.clone(),
                 snapshot.groups.clone(),
-                snapshot.pins.clone(),
+                pins.clone(),
             )
         });
         let mut projection = build_sidebar_projection(
-            filtered_agents.get(),
+            agents,
             filtered_swarms.get(),
             section_state.configured_hosts.get(),
             scoped_projects,
             snapshot.groups,
-            snapshot.pins,
+            pins,
         );
         if let Some(occupancy) = occupancy {
             for host in &mut projection.hosts {
@@ -1926,6 +2095,37 @@ pub fn AgentsPanel() -> impl IntoView {
                 .hosts
                 .retain(|host| !host.projects.is_empty() || !host.custom_groups.is_empty());
         }
+        // The host header holds the person filter, so it stays when the shown
+        // person has nothing to list.
+        section_state.configured_hosts.with(|hosts| {
+            for (index, host) in hosts.iter().enumerate() {
+                let filtered = section_state
+                    .with_profiles(&host.id, |profiles| profiles.shown_person().is_some());
+                if !filtered
+                    || projection
+                        .hosts
+                        .iter()
+                        .any(|section| section.key == host.id)
+                {
+                    continue;
+                }
+                let before = |key: &str| hosts[..index].iter().any(|host| host.id == key);
+                let position = projection
+                    .hosts
+                    .iter()
+                    .take_while(|section| before(&section.key))
+                    .count();
+                projection.hosts.insert(
+                    position,
+                    AgentHostSection {
+                        key: host.id.clone(),
+                        label: host.label.clone(),
+                        custom_groups: Vec::new(),
+                        projects: Vec::new(),
+                    },
+                );
+            }
+        });
         span.set_items(projection.agent_rows());
         projection
     });
@@ -2123,6 +2323,28 @@ pub fn AgentsPanel() -> impl IntoView {
         persist_sidebar(&toggle_icons_state, sidebar);
     };
     let toolbar_state = state.clone();
+    let hidden_state = state.clone();
+    let hidden_projects = Memo::new(move |_| {
+        hidden_state.projects.with(|projects| {
+            projects
+                .iter()
+                .filter(|info| {
+                    !info.project.is_workbench()
+                        && hidden_state.with_profiles(&info.host_id, |profiles| {
+                            profiles.hides_project(&info.project)
+                        })
+                })
+                .map(|info| {
+                    (
+                        info.host_id.clone(),
+                        info.project.id.clone(),
+                        info.project.name.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let unhide_state = state.clone();
 
     view! {
         <div class="panel agents-panel" node_ref=panel_ref
@@ -2220,6 +2442,19 @@ pub fn AgentsPanel() -> impl IntoView {
                             on:change=toggle_backend_icons />
                         <span class="settings-toggle-slider" aria-hidden="true"></span>
                     </label>
+                    <For each=move || hidden_projects.get() key=|hidden| hidden.clone() let:hidden>
+                        {
+                            let (host_id, project_id, name) = hidden;
+                            let state = unhide_state.clone();
+                            view! {
+                                <button type="button" class="agents-filter-option agents-filter-unhide"
+                                    on:click=move |_| state.change_view(&host_id, ProfileViewUpdate::SetProjectHidden {
+                                        project_id: project_id.clone(),
+                                        hidden: false,
+                                    })>{format!("Show {name}")}</button>
+                            }
+                        }
+                    </For>
                 </div>
             </details>
             <AgentRestorationNotice />
@@ -2262,7 +2497,7 @@ pub fn AgentsPanel() -> impl IntoView {
                             move |custom_group: Memo<AgentCustomGroupSection>| {
                                             let group_id = custom_group.with_untracked(|custom_group| custom_group.group.id.clone());
                                             let group_id_attr = group_id.0.clone();
-                                            let folder_key = format!("group:{}", group_id.0);
+                                            let folder_key = FolderKey::Group(group_id.clone());
                                             let destination = LaunchDestination::Group {
                                                 host_id: group_host.clone(),
                                                 group_id: group_id.clone(),
@@ -2471,7 +2706,12 @@ pub fn AgentsPanel() -> impl IntoView {
                             let no_project_host = host_key.clone();
                             move |project: Memo<AgentProjectSection>| {
                                 let project_key = project.with_untracked(|project| project.key.clone());
-                                let folder_key = format!("project:{project_key}");
+                                let folder_key = FolderKey::project(
+                                    &no_project_host,
+                                    project.with_untracked(|project| {
+                                        project.project.as_ref().map(|project| project.project_id.clone())
+                                    }),
+                                );
                                 let header = Memo::new(move |_| {
                                     project.with(|project| (project.label.clone(), project.project.clone(), project.folder_count()))
                                 });
@@ -2517,12 +2757,15 @@ pub fn AgentsPanel() -> impl IntoView {
                                 }
                             }
                         };
+                        let shown_name = host_state.shown_person_name(&host_key);
+                        let nothing_shown = Memo::new(move |_| host.with(|host| host.projects.is_empty() && host.custom_groups.is_empty()));
                         view! {
                             <section class="agent-sidebar-host-section" data-host-id=host_key>
                                 <div class="agent-sidebar-host-header">
                                     <span aria-label=move || format!("Host: {}", host_label.get())>{move || host_label.get()}</span>
                                     <button type="button" class="agent-new-project" aria-label=move || format!("New project on {}", host_label.get())
                                         on:click=move |_| crate::components::host_browser::open_project_browser_for_host(&add_project_state, &add_project_host)>"+ Project"</button>
+                                    <PeopleFilterBar host_id=host.with_untracked(|host| host.key.clone()) />
                                 </div>
                                 <div
                                     class="agent-sidebar-default-tree"
@@ -2531,6 +2774,9 @@ pub fn AgentsPanel() -> impl IntoView {
                                     {keyed_rows(projects, |project| project.key.clone(), render_project)}
                                 </div>
                                 {keyed_rows(custom_groups, |custom_group| custom_group.group.id.clone(), render_custom_group)}
+                                {move || nothing_shown.get().then(|| shown_name.get()).flatten().map(|name| view! {
+                                    <div class="panel-empty">{format!("No agents for {name}")}</div>
+                                })}
                             </section>
                         }
                         };
@@ -2591,14 +2837,13 @@ fn project_members(
     state: AppState,
     project: Memo<AgentProjectSection>,
     interactions: AgentsPanelInteractions,
-    collapsed: RwSignal<HashSet<String>>,
-    key: String,
+    collapsed: CollapsedFolders,
+    key: FolderKey,
     show_workbenches: Memo<bool>,
     launch: Callback<LaunchDestination>,
 ) -> impl IntoView {
     let expanded_key = key.clone();
-    let project_expanded =
-        Memo::new(move |_| !collapsed.with(|folders| folders.contains(&expanded_key)));
+    let project_expanded = Memo::new(move |_| !collapsed.contains(&expanded_key));
     let all_rows = Memo::new(move |_| {
         project.with(|project| FolderRows {
             swarms: project.swarms.clone(),
@@ -2678,7 +2923,12 @@ fn project_members(
                 host_id: workbench.workbench.host_id.clone(),
                 project_id: workbench.workbench.project.id.clone(),
             });
-            let folder_key = format!("workbench:{}:{}", target.host_id, target.project_id.0);
+            let folder_key = FolderKey::Host {
+                host_id: target.host_id.clone(),
+                folder: SidebarFolder::Workbench {
+                    project_id: target.project_id.clone(),
+                },
+            };
             let header = Memo::new(move |_| {
                 workbench.with(|workbench| {
                     (
@@ -2920,14 +3170,7 @@ fn agent_card(
             agents
                 .iter()
                 .find(|agent| agent_ref(agent) == pin_ref)
-                .is_some_and(|agent| {
-                    pin_state.agents_view_preferences.with(|snapshot| {
-                        snapshot
-                            .pins
-                            .pinned
-                            .contains(&agent_annotation_target(agent))
-                    })
-                })
+                .is_some_and(|agent| pin_state.is_pinned(agent))
         })
     });
     let pin_host_id = agent.host_id.clone();
@@ -3147,8 +3390,14 @@ fn agent_card(
 
     let status_class_sig = move || status_class(&derived.get());
     let status_icon_sig = move || status_icon(&derived.get());
-    let status_title_sig = move || status_label(&derived.get());
-    let status_label_sig = move || status_label(&derived.get());
+    let status_text = {
+        let state = state.clone();
+        let host_id = agent.host_id.clone();
+        let owner = agent.owner.clone();
+        Memo::new(move |_| chat_status_label(&state, &host_id, owner.as_ref(), &derived.get()))
+    };
+    let status_title_sig = move || status_text.get();
+    let status_label_sig = move || status_text.get();
     let status_label_visible_sig = move || status_label_visible(&derived.get());
 
     // Compact action.
@@ -3199,6 +3448,23 @@ fn agent_card(
         let agent_id = agent_id.clone();
         move || state.compaction_errors.with(|m| m.get(&agent_id).cloned())
     };
+
+    let assignable = crate::profiles::can_be_assigned(&agent);
+    let has_people = {
+        let state = state.clone();
+        let host_id = agent.host_id.clone();
+        Memo::new(move |_| {
+            assignable && state.with_profiles(&host_id, |profiles| !profiles.people().is_empty())
+        })
+    };
+    let assigning = state.assigning_owner;
+    let assign_target = StoredValue::new(AssignTarget::Chat {
+        host_id: agent.host_id.clone(),
+        chat: protocol::ChatRef::Agent {
+            agent_id: agent.agent_id.clone(),
+        },
+        owner: agent.owner.clone(),
+    });
 
     let edit_ref_for_block = agent_ref(&agent);
     let card_anchor = NodeRef::<leptos::html::Div>::new();
@@ -3386,6 +3652,9 @@ fn agent_card(
                 })}
                 </div>
                 <span class="agent-card-tools-anchor">
+                    {assignable.then(|| view! {
+                        <ChatOwnerMark host_id=agent.host_id.clone() owner=agent.owner.clone() />
+                    })}
                     <span class="agent-card-tools">
                     <button
                         type="button"
@@ -3478,6 +3747,14 @@ fn agent_card(
                 >
                     "Rename agent"
                 </button>
+                <Show when=move || has_people.get()>
+                    <button type="button" class="context-menu-item" role="menuitem"
+                        on:click=move |ev: web_sys::MouseEvent| {
+                            ev.stop_propagation();
+                            card_menu.set(None);
+                            assigning.set(Some(assign_target.get_value()));
+                        }>"Assign…"</button>
+                </Show>
                 <button
                     type="button"
                     class="context-menu-item"
@@ -4215,6 +4492,7 @@ mod wasm_tests {
     ) {
         state.agents.update(|agents| {
             agents.push(AgentInfo {
+                owner: None,
                 tyde_permissions: Default::default(),
                 host_id: host_id.to_owned(),
                 agent_id: AgentId(agent_id.to_owned()),
@@ -4476,6 +4754,7 @@ mod wasm_tests {
         state.sessions.set(vec![SessionInfo {
             host_id: "local".to_owned(),
             summary: SessionSummary {
+                owner: None,
                 id: SessionId("saved-card-full-id".to_owned()),
                 backend_kind: BackendKind::Codex,
                 launch_profile_id: None,
@@ -7847,6 +8126,7 @@ mod wasm_tests {
             FrameKind::AgentProjectChanged,
             0,
             &protocol::AgentStartPayload {
+                owner: None,
                 tyde_permissions: agent.tyde_permissions,
                 swarm_membership: None,
                 agent_id: agent.agent_id,
@@ -8201,6 +8481,7 @@ mod wasm_tests {
             .unwrap(),
         );
         let start = protocol::AgentStartPayload {
+            owner: None,
             tyde_permissions: Default::default(),
             swarm_membership: None,
             agent_id: AgentId("fresh-agent".to_owned()),
@@ -8222,6 +8503,7 @@ mod wasm_tests {
             1,
             FrameKind::NewAgent,
             serde_json::to_value(NewAgentPayload {
+                owner: None,
                 tyde_permissions: Default::default(),
                 swarm_membership: None,
                 agent_id: start.agent_id.clone(),
@@ -11423,6 +11705,7 @@ mod wasm_tests {
             .find(|(kind, _, _)| kind == "agent_move")
             .unwrap();
         let start = protocol::AgentStartPayload {
+            owner: None,
             tyde_permissions: Default::default(),
             swarm_membership: None,
             agent_id: AgentId("move-me".to_owned()),
@@ -11563,6 +11846,7 @@ mod wasm_tests {
                 request_id: payload["request_id"].as_str().unwrap().to_owned(),
                 agent_id: AgentId("move-me".to_owned()),
                 result: Ok(protocol::AgentStartPayload {
+                    owner: None,
                     tyde_permissions: Default::default(),
                     swarm_membership: None,
                     project_id: None,
@@ -11771,6 +12055,7 @@ mod wasm_tests {
             FrameKind::NewAgent,
             host_seq,
             &NewAgentPayload {
+                owner: None,
                 tyde_permissions: Default::default(),
                 swarm_membership: None,
                 agent_id: AgentId(agent_id.to_owned()),
@@ -11801,6 +12086,7 @@ mod wasm_tests {
             host_id,
             &agent_stream(agent_id),
             &protocol::AgentStartPayload {
+                owner: None,
                 tyde_permissions: Default::default(),
                 swarm_membership: None,
                 agent_id: AgentId(agent_id.to_owned()),
@@ -12258,6 +12544,7 @@ mod wasm_tests {
         state.finish_compaction_success(
             &AgentId("a-old".to_owned()),
             &AgentInfo {
+                owner: None,
                 tyde_permissions: Default::default(),
                 host_id: "h-clean".to_owned(),
                 agent_id: AgentId("a-new".to_owned()),
@@ -12288,6 +12575,7 @@ mod wasm_tests {
         state.finish_compaction_success(
             &AgentId("a-old".to_owned()),
             &AgentInfo {
+                owner: None,
                 tyde_permissions: Default::default(),
                 host_id: "h-clean".to_owned(),
                 agent_id: AgentId("a-new".to_owned()),
@@ -13025,6 +13313,7 @@ mod wasm_tests {
                 .is_none()
         );
         let payload = protocol::AgentStartPayload {
+            owner: None,
             tyde_permissions: Default::default(),
             swarm_membership: None,
             agent_id: AgentId("worker".to_owned()),

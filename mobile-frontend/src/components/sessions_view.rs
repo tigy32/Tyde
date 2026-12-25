@@ -1,6 +1,7 @@
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::components::people::{PeopleFilterBar, owner_mark};
 use crate::components::ui::{
     Button, ButtonSize, ButtonVariant, Card, EmptyState, Pill, PillTone, Spinner,
 };
@@ -23,7 +24,12 @@ pub fn SessionsView() -> impl IntoView {
             .sessions
             .get()
             .into_iter()
-            .filter(|s| active_host.as_ref().is_some_and(|h| s.local_host_id == *h))
+            .filter(|s| {
+                active_host.as_ref().is_some_and(|h| s.local_host_id == *h)
+                    && s_for_filter.with_profiles(&s.local_host_id, |profiles| {
+                        profiles.shows_chat_of(s.summary.owner.as_ref())
+                    })
+            })
             .collect();
         if !query_trimmed.is_empty() {
             sessions.retain(|s| {
@@ -55,9 +61,10 @@ pub fn SessionsView() -> impl IntoView {
             <div class="shell-header tws-header">
             <header class="view-header">
                 <h1 class="view-title">"Sessions"</h1>
+                {(!crate::native::is_native()).then(|| view! { <PeopleFilterBar /> })}
                 {move || {
                     let filtered_count = filtered.get().len() as u32;
-                    let count = if search.get().trim().is_empty() {
+                    let count = if search.get().trim().is_empty() && state_for_count.shown_person_name().is_none() {
                         state_for_count
                             .active_session_list_state()
                             .map(|list| list.page.total_count)
@@ -86,6 +93,7 @@ pub fn SessionsView() -> impl IntoView {
                     prop:value=move || search.get()
                     on:input=on_search_input
                 />
+                {crate::native::is_native().then(|| view! { <PeopleFilterBar /> })}
             </div>
             </div>
             <div class="view-body">
@@ -94,6 +102,15 @@ pub fn SessionsView() -> impl IntoView {
                     let sessions = filtered.get();
                     if sessions.is_empty() {
                         if search.get().trim().is_empty() {
+                            // Older pages may still hold this person's chats.
+                            if let Some(name) = state.shown_person_name() {
+                                return view! {
+                                    <div>
+                                        <EmptyState title=format!("No sessions for {name}") data_mobile_test="sessions-person-empty" />
+                                        {load_more_affordance(&state)}
+                                    </div>
+                                }.into_any();
+                            }
                             if state
                                 .active_session_list_state()
                                 .is_some_and(|list| list.loading_more || list.page.total_count > 0)
@@ -173,6 +190,8 @@ pub fn SessionsView() -> impl IntoView {
                                     .compaction_summary_preview
                                     .clone();
 
+                                let mark = owner_mark(&state, &host_id, session.summary.owner.as_ref());
+
                                 let s_resume = state.clone();
                                 let host_resume = host_id.clone();
                                 let sid_resume = session_id.clone();
@@ -216,6 +235,7 @@ pub fn SessionsView() -> impl IntoView {
                                                 </div>
                                             </div>
                                             <div class="list-row-meta">
+                                                {mark}
                                                 <span>{modified}</span>
                                             </div>
                                         </div>
@@ -442,6 +462,7 @@ mod wasm_tests {
         SessionInfo {
             local_host_id: host.clone(),
             summary: SessionSummary {
+                owner: None,
                 id: SessionId(id.to_owned()),
                 backend_kind: BackendKind::Claude,
                 launch_profile_id: None,

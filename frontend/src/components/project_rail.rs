@@ -148,19 +148,21 @@ pub fn ProjectRail() -> impl IntoView {
                         let host_id_for_top_filter = host.id.clone();
                         let top_level = {
                             let host_id = host_id_for_top_filter.clone();
+                            let state = state.clone();
                             move || {
                                 state.projects.with(|projects| {
-                                    projects
+                                    state.with_profiles(&host_id, |profiles| projects
                                         .iter()
                                         .filter(|project| {
                                             project.host_id == host_id
+                                                && profiles.shows_project(&project.project)
                                                 && matches!(
                                                     project.project.source,
                                                     ProjectSource::Standalone { .. }
                                                 )
                                         })
                                         .map(|info| info.project.id.clone())
-                                        .collect::<Vec<_>>()
+                                        .collect::<Vec<_>>())
                                 })
                             }
                         };
@@ -1407,6 +1409,23 @@ fn ProjectEditorDialog(project: ActiveProjectRef) -> impl IntoView {
     let close = state.project_editor;
     let roots_state = state.clone();
     let roots_project = project.clone();
+    // `None` for a workbench, which follows its project, and when this device
+    // joined nobody.
+    let visibility = {
+        let state = state.clone();
+        let project = project.clone();
+        Memo::new(move |_| {
+            if info.with(|info| info.as_ref().is_none_or(|info| info.project.is_workbench())) {
+                return None;
+            }
+            state.with_profiles(&project.host_id, |profiles| {
+                profiles
+                    .view()
+                    .map(|view| view.hidden_projects.contains(&project.project_id))
+            })
+        })
+    };
+    let hide_target = StoredValue::new((state.clone(), project.clone()));
     let dialog_ref = NodeRef::<leptos::html::Div>::new();
     let input = NodeRef::<leptos::html::Input>::new();
     let previous_focus = web_sys::window()
@@ -1493,6 +1512,15 @@ fn ProjectEditorDialog(project: ActiveProjectRef) -> impl IntoView {
                 </Show>
                 <crate::notices::ProjectOperationDetails host=project.host_id.clone() project=project.project_id.clone() />
                 <div class="modal-actions">
+                    {move || visibility.get().map(|hidden| view! {
+                        <button class="modal-button" on:click=move |_| hide_target.with_value(|(state, target)| {
+                            state.change_view(&target.host_id, protocol::ProfileViewUpdate::SetProjectHidden {
+                                project_id: target.project_id.clone(),
+                                hidden: !hidden,
+                            });
+                            close.set(None);
+                        })>{if hidden { "Show project" } else { "Hide project" }}</button>
+                    })}
                     <button class="modal-button danger" aria-describedby=move || delete_blocked.get().map(|_| "project-delete-blocked")
                         disabled=move || confirming.get() || busy.get() || info.get().is_none() || delete_blocked.get().is_some()
                         on:click=on_delete>"Delete project"</button>
@@ -1683,7 +1711,7 @@ mod wasm_tests {
                 project: standalone("p-orphan", "OrphanProj", 1, "/tmp/orphan"),
             },
         ];
-        sort_project_infos(&mut projects);
+        sort_project_infos(&mut projects, &Default::default());
         state.projects.set(projects);
         state
     }

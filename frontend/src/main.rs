@@ -12,6 +12,7 @@ mod line_source;
 mod markdown;
 mod notices;
 mod perf;
+mod profiles;
 mod send;
 mod sidebar_layout;
 mod state;

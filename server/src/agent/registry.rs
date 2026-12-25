@@ -34,6 +34,11 @@ const AGENT_STATUS_TRANSITION_CAPACITY: usize = 256;
 
 pub(crate) struct AgentRegistry {
     agents: HashMap<AgentId, AgentEntry>,
+    /// Owners the actors have not saved yet. They already count, so a sub-agent
+    /// spawned meanwhile inherits the new owner. Kept when an agent closes:
+    /// its saved chat must still change hands.
+    pending_owners: HashMap<AgentId, PendingOwner>,
+    owner_changes: u64,
     /// Published with every registration and removal, before an agent's
     /// actor can start, so agent-control discovery never waits on HostState.
     discovery_tx: watch::Sender<AgentControlDiscoveryCatalog>,
@@ -903,6 +908,8 @@ pub(crate) enum InitialAgentAliasPersistence {
 }
 
 pub(crate) struct ResolvedSpawnRequest {
+    /// Owner of a top-level chat. A sub-agent takes its live parent's owner.
+    pub owner: Option<protocol::ProfileId>,
     pub tyde_permissions: protocol::AgentTydePermissions,
     pub restoration: Option<Arc<RestorationAdmission>>,
     pub name: String,
@@ -999,12 +1006,36 @@ struct AgentEntry {
     parent_agent_id: Option<AgentId>,
 }
 
+struct PendingOwner {
+    change: u64,
+    owner: Option<protocol::ProfileId>,
+    handle: AgentHandle,
+}
+
+/// One live agent's part of an ownership change, until it is saved.
+pub(crate) struct OwnerChange {
+    pub agent_id: AgentId,
+    pub owner: Option<protocol::ProfileId>,
+    pub handle: AgentHandle,
+    /// Closes without an answer when the agent stopped before saving.
+    pub saved: oneshot::Receiver<Result<(), String>>,
+    change: u64,
+}
+
+pub(crate) struct LiveChat {
+    pub agent_id: AgentId,
+    pub start: AgentStartPayload,
+    pub owner: Option<protocol::ProfileId>,
+}
+
 impl AgentRegistry {
     pub fn new() -> Self {
         let (status_change_tx, _status_change_rx) = watch::channel(0);
         let (transition_tx, _transition_rx) = broadcast::channel(AGENT_STATUS_TRANSITION_CAPACITY);
         Self {
             agents: HashMap::new(),
+            pending_owners: HashMap::new(),
+            owner_changes: 0,
             discovery_tx: watch::channel(AgentControlDiscoveryCatalog::new()).0,
             status_change_tx,
             status_change_counter: Arc::new(AtomicU64::new(0)),
@@ -1059,6 +1090,7 @@ impl AgentRegistry {
             }
         }
         let start = AgentStartPayload {
+            owner: self.owner_of(request.parent_agent_id.as_ref(), request.owner.take()),
             tyde_permissions: request.tyde_permissions,
             swarm_membership: request
                 .resolved_spawn_config
@@ -1125,6 +1157,7 @@ impl AgentRegistry {
     ) -> SpawnedRelayAgent {
         let agent_id = AgentId(Uuid::new_v4().to_string());
         let start = AgentStartPayload {
+            owner: self.owner_of(Some(&request.parent_agent_id), None),
             tyde_permissions: Default::default(),
             swarm_membership: None,
             agent_id: agent_id.clone(),
@@ -1171,6 +1204,89 @@ impl AgentRegistry {
         );
 
         SpawnedRelayAgent { start, handle }
+    }
+
+    fn owner_of(
+        &self,
+        parent: Option<&AgentId>,
+        requested: Option<protocol::ProfileId>,
+    ) -> Option<protocol::ProfileId> {
+        match parent.and_then(|parent| self.live_chat(parent)) {
+            Some(parent) => parent.owner,
+            None => requested,
+        }
+    }
+
+    fn live_chat(&self, agent_id: &AgentId) -> Option<LiveChat> {
+        let start = self.agents.get(agent_id)?.handle.snapshot();
+        Some(LiveChat {
+            agent_id: agent_id.clone(),
+            owner: match self.pending_owners.get(agent_id) {
+                Some(pending) => pending.owner.clone(),
+                None => start.owner.clone(),
+            },
+            start,
+        })
+    }
+
+    pub fn live_chats(&self) -> Vec<LiveChat> {
+        self.agents
+            .keys()
+            .filter_map(|agent_id| self.live_chat(agent_id))
+            .collect()
+    }
+
+    /// Asks a live agent to save and publish its new owner. The caller must
+    /// settle the returned change.
+    pub fn change_owner(
+        &mut self,
+        agent_id: &AgentId,
+        owner: Option<protocol::ProfileId>,
+    ) -> Option<OwnerChange> {
+        let handle = self.agents.get(agent_id)?.handle.clone();
+        if let Some(session) = handle.snapshot().session_id {
+            self.supersede_owner_changes(&HashSet::from([session]));
+        }
+        self.owner_changes += 1;
+        self.pending_owners.insert(
+            agent_id.clone(),
+            PendingOwner {
+                change: self.owner_changes,
+                owner: owner.clone(),
+                handle: handle.clone(),
+            },
+        );
+        Some(OwnerChange {
+            agent_id: agent_id.clone(),
+            saved: handle.set_owner(owner.clone()),
+            owner,
+            handle,
+            change: self.owner_changes,
+        })
+    }
+
+    /// A later change to these saved chats wins over any still being saved.
+    pub fn supersede_owner_changes(&mut self, sessions: &HashSet<SessionId>) {
+        self.pending_owners.retain(|_, pending| {
+            pending
+                .handle
+                .snapshot()
+                .session_id
+                .is_none_or(|session| !sessions.contains(&session))
+        });
+    }
+
+    /// From here on the agent's own owner counts again. False when a later
+    /// change already took over.
+    pub fn settle_owner_change(&mut self, change: &OwnerChange) -> bool {
+        let current = self
+            .pending_owners
+            .get(&change.agent_id)
+            .is_some_and(|pending| pending.change == change.change);
+        if current {
+            self.pending_owners.remove(&change.agent_id);
+        }
+        current
     }
 
     fn publish_discovery(

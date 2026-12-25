@@ -384,6 +384,7 @@ mod wasm_tests {
         let agent_id = AgentId("agent-1".to_owned());
         state.agents.update(|agents| {
             agents.push(AgentInfo {
+                owner: None,
                 tyde_permissions: Default::default(),
                 host_id: host_id.clone(),
                 agent_id: agent_id.clone(),
@@ -425,6 +426,7 @@ mod wasm_tests {
 
     fn agent_info(agent_ref: ActiveAgentRef, stream: &str) -> AgentInfo {
         AgentInfo {
+            owner: None,
             tyde_permissions: Default::default(),
             host_id: agent_ref.host_id,
             agent_id: agent_ref.agent_id,

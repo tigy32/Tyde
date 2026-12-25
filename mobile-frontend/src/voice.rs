@@ -1281,6 +1281,7 @@ mod wasm_tests {
             map.insert(host.clone(), settings);
         });
         state.agents.set(vec![crate::state::AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: agent_id.clone(),
             name: "Voice agent".to_owned(),

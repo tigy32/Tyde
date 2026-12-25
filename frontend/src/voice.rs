@@ -2195,6 +2195,7 @@ mod wasm_tests {
 
     fn gate_test_agent(started: bool) -> AgentInfo {
         AgentInfo {
+            owner: None,
             tyde_permissions: Default::default(),
             host_id: "local".to_owned(),
             agent_id: AgentId("voice-agent".to_owned()),

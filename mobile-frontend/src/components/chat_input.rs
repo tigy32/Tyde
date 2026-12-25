@@ -3301,6 +3301,7 @@ mod wasm_tests {
         let state = AppState::new();
         state.active_local_host_id.set(Some(host.clone()));
         state.agents.set(vec![AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: agent_id.clone(),
             name: "Agent".to_owned(),
@@ -4530,6 +4531,7 @@ mod wasm_tests {
             let state = mount_state;
             state.active_local_host_id.set(Some(host_for_mount.clone()));
             state.agents.set(vec![AgentInfo {
+                owner: None,
                 local_host_id: host_for_mount.clone(),
                 agent_id: AgentId("agent-1".to_owned()),
                 name: "Agent".to_owned(),
@@ -5368,6 +5370,7 @@ mod wasm_tests {
                 agent_id: agent_id.clone(),
             }));
             state.agents.set(vec![AgentInfo {
+                owner: None,
                 local_host_id: host,
                 agent_id,
                 name: "Agent".to_owned(),
@@ -5710,6 +5713,7 @@ mod wasm_tests {
         let state = AppState::new();
         state.active_local_host_id.set(Some(host.clone()));
         state.agents.set(vec![AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: agent_id.clone(),
             name: "Agent".to_owned(),
@@ -5812,6 +5816,7 @@ mod wasm_tests {
         let state = AppState::new();
         state.active_local_host_id.set(Some(host.clone()));
         state.agents.set(vec![AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: agent_id.clone(),
             name: "Agent".to_owned(),
@@ -5946,6 +5951,7 @@ mod wasm_tests {
         let _h = mount_to(container.clone(), move || {
             let state = AppState::new();
             state.agents.set(vec![AgentInfo {
+                owner: None,
                 local_host_id: host_clone.clone(),
                 agent_id: AgentId("agent-1".to_owned()),
                 name: "Agent".to_owned(),
@@ -6048,6 +6054,7 @@ mod wasm_tests {
         let _h = mount_to(container.clone(), move || {
             let state = AppState::new();
             state.agents.set(vec![AgentInfo {
+                owner: None,
                 local_host_id: host_clone.clone(),
                 agent_id: AgentId("agent-1".to_owned()),
                 name: "Agent".to_owned(),
@@ -6126,6 +6133,7 @@ mod wasm_tests {
                 agent_id: AgentId("agent-1".to_owned()),
             };
             state.agents.set(vec![AgentInfo {
+                owner: None,
                 local_host_id: host_clone.clone(),
                 agent_id: AgentId("agent-1".to_owned()),
                 name: "Agent".to_owned(),
@@ -6242,6 +6250,7 @@ mod wasm_tests {
                 m.insert(host.clone(), StreamPath("/host/h1".to_owned()));
             });
             state.agents.set(vec![AgentInfo {
+                owner: None,
                 local_host_id: host.clone(),
                 agent_id: agent_id.clone(),
                 name: "Agent".to_owned(),
@@ -6493,6 +6502,7 @@ mod wasm_tests {
         let h = mount_to(container.clone(), move || {
             let state = AppState::new();
             let dead = AgentInfo {
+                owner: None,
                 local_host_id: dead_host_m.clone(),
                 agent_id: id_m.clone(),
                 name: "Dead".to_owned(),
@@ -6887,6 +6897,7 @@ mod wasm_tests {
             agent_id: agent_ref.agent_id.clone(),
         }));
         state.agents.set(vec![AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: agent_ref.agent_id.clone(),
             name: "Photo agent".to_owned(),

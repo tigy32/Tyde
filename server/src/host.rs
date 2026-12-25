@@ -188,6 +188,7 @@ use crate::store::agents_view_preferences::AgentsViewPreferencesStore;
 use crate::store::custom_agents::CustomAgentStore;
 use crate::store::mcp_servers::{McpServerStore, RESERVED_MCP_SERVER_NAMES};
 use crate::store::mobile_pairings::MobilePairingsStore;
+use crate::store::profiles::{DeviceKey, ProfilesHandle};
 use crate::store::project::{ProjectStore, ProjectStoreError};
 use crate::store::review::ReviewStore;
 use crate::store::session::{
@@ -263,6 +264,8 @@ type ProjectSubscriptionReady =
     futures_util::future::Shared<futures_util::future::BoxFuture<'static, Result<(), String>>>;
 
 struct HostSubscriber {
+    device: Option<ConnectedDevice>,
+    last_profiles: protocol::ProfilesState,
     project_readiness: HashMap<ProjectId, ProjectSubscriptionReady>,
     stream: Stream,
     voice_desktop: Option<bool>,
@@ -572,6 +575,7 @@ struct TeamSpawnContext {
 
 #[derive(Debug)]
 struct ReviewTargetAgentRequest {
+    owner: Option<protocol::ProfileId>,
     review_id: ReviewId,
     project_id: ProjectId,
     backend_kind: protocol::BackendKind,
@@ -931,6 +935,9 @@ pub(crate) struct HostState {
     dots: crate::dots::DotsHandle,
     board: crate::board::BoardHandle,
     board_requests: mpsc::Sender<board_host::BoardRequest>,
+    profiles: Arc<ProfilesHandle>,
+    profile_work: mpsc::UnboundedSender<profiles_host::ProfileWorkRequest>,
+    project_people: Vec<protocol::ProjectPeople>,
     /// Board projects each host stream follows, with the last state payload
     /// published to it. Fan-out skips a subscriber whose board did not change.
     board_subscriptions: HashMap<StreamPath, HashMap<ProjectId, Option<serde_json::Value>>>,
@@ -1213,6 +1220,7 @@ fn spawn_settings_apply_actor(
 
 pub struct HostHandle {
     pub(crate) project_catalog: Arc<ProjectCatalogHandle>,
+    pub(crate) profiles: Arc<ProfilesHandle>,
     pub(crate) config: crate::self_improvement::ConfigHandle,
     restart: Arc<RestartShutdown>,
     state: Arc<StateOwner<HostState>>,
@@ -1362,6 +1370,7 @@ struct SpawnOperationHandle {
 
 struct SpawnOperation {
     payload: SpawnAgentPayload,
+    owner: Option<protocol::ProfileId>,
     request_stream: StreamPath,
     output_stream: Stream,
 }
@@ -1497,6 +1506,7 @@ impl SpawnOperationTerminalClaim {
 #[derive(Clone)]
 pub(crate) struct WeakHostHandle {
     project_catalog: Weak<ProjectCatalogHandle>,
+    profiles: Weak<ProfilesHandle>,
     config: crate::self_improvement::ConfigHandle,
     restart: Weak<RestartShutdown>,
     state: Weak<StateOwner<HostState>>,
@@ -1513,6 +1523,7 @@ impl WeakHostHandle {
         Self {
             config: host.config.clone(),
             project_catalog: Arc::downgrade(&host.project_catalog),
+            profiles: Arc::downgrade(&host.profiles),
             restart: Arc::downgrade(&host.restart),
             state: Arc::downgrade(&host.state),
             workflow_save_lock: Arc::downgrade(&host.workflow_save_lock),
@@ -1527,6 +1538,7 @@ impl WeakHostHandle {
     pub(crate) fn upgrade(&self) -> Option<HostHandle> {
         Some(HostHandle {
             project_catalog: self.project_catalog.upgrade()?,
+            profiles: self.profiles.upgrade()?,
             config: self.config.clone(),
             restart: self.restart.upgrade()?,
             state: self.state.upgrade()?,
@@ -1545,6 +1557,7 @@ impl Clone for HostHandle {
     fn clone(&self) -> Self {
         Self {
             project_catalog: self.project_catalog.clone(),
+            profiles: self.profiles.clone(),
             config: self.config.clone(),
             restart: Arc::clone(&self.restart),
             state: Arc::clone(&self.state),
@@ -3647,9 +3660,16 @@ impl HostHandle {
         agent_replay: AgentReplayMode,
         desktop: bool,
         project_files: ProjectFileDelivery,
+        device: Option<ConnectedDevice>,
     ) -> Vec<DeferredAgentAttachment> {
-        self.register_host_stream_inner(host_stream, agent_replay, Some(desktop), project_files)
-            .await
+        self.register_host_stream_inner(
+            host_stream,
+            agent_replay,
+            Some(desktop),
+            project_files,
+            device,
+        )
+        .await
     }
 
     async fn register_host_stream_inner(
@@ -3658,6 +3678,7 @@ impl HostHandle {
         agent_replay: AgentReplayMode,
         voice_desktop: Option<bool>,
         project_files: ProjectFileDelivery,
+        device: Option<ConnectedDevice>,
     ) -> Vec<DeferredAgentAttachment> {
         let bootstrap_started = Instant::now();
         let cached_setup = {
@@ -3701,6 +3722,8 @@ impl HostHandle {
         let previous = state.host_streams.insert(
             host_path.clone(),
             HostSubscriber {
+                device,
+                last_profiles: protocol::ProfilesState::default(),
                 project_readiness: HashMap::new(),
                 stream: host_stream,
                 voice_desktop,
@@ -3996,6 +4019,7 @@ impl HostHandle {
             };
             let instance_stream = new_instance_stream(&start.agent_id);
             let new_agent = NewAgentPayload {
+                owner: start.owner.clone(),
                 tyde_permissions: start.tyde_permissions,
                 swarm_membership: start.swarm_membership.clone(),
                 agent_id: start.agent_id.clone(),
@@ -4054,7 +4078,20 @@ impl HostHandle {
             let store = Arc::clone(&settings_store_for_projection);
             settings_wire_projection(&store, &settings)
         };
+        let profiles = {
+            let device = state
+                .host_streams
+                .get(&host_path)
+                .and_then(|subscriber| subscriber.device.clone());
+            let profiles = profiles_host::profiles_state(state, device.as_ref());
+            if let Some(subscriber) = state.host_streams.get_mut(&host_path) {
+                // Later changes queue behind this bootstrap as their own frame.
+                subscriber.last_profiles = profiles.clone();
+            }
+            profiles
+        };
         let bootstrap = HostBootstrapPayload {
+            profiles,
             workbench_support,
             self_improvement: host.config.projection(),
             tychat: tychat_snapshot,
@@ -4577,12 +4614,14 @@ impl HostHandle {
     async fn spawn_agent_for_operation(
         &self,
         payload: SpawnAgentPayload,
+        owner: Option<protocol::ProfileId>,
         terminal_claim: SpawnOperationTerminalClaim,
     ) -> AppResult<AgentId> {
         self.spawn_agent_with_origin_config_and_team(
             payload,
             SpawnAgentContext {
                 human_input: true,
+                owner,
                 operation_terminal_claim: Some(terminal_claim),
                 ..Default::default()
             },
@@ -4701,6 +4740,7 @@ impl HostHandle {
     pub(crate) fn start_spawn_agent_operation(
         &self,
         payload: SpawnAgentPayload,
+        requester: Option<&ConnectedDevice>,
         request_stream: StreamPath,
         output_stream: Stream,
     ) -> AppResult<()> {
@@ -4730,6 +4770,9 @@ impl HostHandle {
             .tx
             .try_send(SpawnOperation {
                 payload,
+                owner: self
+                    .profiles
+                    .profile_of(requester.map(ConnectedDevice::key).as_ref()),
                 request_stream,
                 output_stream,
             })
@@ -4950,6 +4993,9 @@ impl HostHandle {
                         && let Err(error) = preferences.shutdown().await
                     {
                         tracing::error!(%error, "preferences owner shutdown failed");
+                    }
+                    if let Err(error) = host.profiles.shutdown().await {
+                        tracing::error!(%error, "profiles owner shutdown failed");
                     }
                     if let Err(error) = workflows.shutdown().await {
                         tracing::error!(%error, "workflow-run owner shutdown failed");
@@ -5869,6 +5915,7 @@ impl HostHandle {
             .spawn_agent_with_origin_config_and_team(
                 replacement_payload,
                 SpawnAgentContext {
+                    owner: start.owner.clone(),
                     origin: start.origin,
                     team_context: team_context.clone(),
                     ..Default::default()
@@ -6096,6 +6143,7 @@ impl HostHandle {
         }
         let SpawnAgentContext {
             human_input,
+            owner,
             mut origin,
             input_origin,
             resolved_spawn_config_override,
@@ -6526,6 +6574,7 @@ impl HostHandle {
                     }
                 };
                 ResolvedSpawnRequest {
+                    owner,
                     tyde_permissions: Default::default(),
                     restoration: restoration.clone(),
                     name: resolved_name,
@@ -6577,6 +6626,7 @@ impl HostHandle {
                     return self
                         .spawn_resolved_agent(
                             ResolvedSpawnRequest {
+                                owner,
                                 tyde_permissions: Default::default(),
                                 restoration: restoration.clone(),
                                 name: resolved_name,
@@ -6646,6 +6696,7 @@ impl HostHandle {
                     return self
                         .spawn_resolved_agent(
                             ResolvedSpawnRequest {
+                                owner: record.owner.clone(),
                                 tyde_permissions: Default::default(),
                                 restoration: restoration.clone(),
                                 name: resolved_name,
@@ -6926,6 +6977,7 @@ let custom_agents = &state.custom_agent_store;
                     .join("; ");
                 let combined_startup_warning = (!warnings.is_empty()).then_some(warnings);
                 ResolvedSpawnRequest {
+                    owner: record.owner.or_else(|| owner.filter(|_| prompt.is_some())),
                     tyde_permissions: record.tyde_permissions,
                     restoration: restoration.clone(),
                     name: resolved_name,
@@ -6991,6 +7043,7 @@ let custom_agents = &state.custom_agent_store;
                     return self
                         .spawn_resolved_agent(
                             ResolvedSpawnRequest {
+                                owner,
                                 tyde_permissions: Default::default(),
                                 restoration: restoration.clone(),
                                 name: resolved_name,
@@ -7325,6 +7378,7 @@ let custom_agents = &state.custom_agent_store;
                     }
                 };
                 ResolvedSpawnRequest {
+                    owner,
                     tyde_permissions: Default::default(),
                     restoration: restoration.clone(),
                     name: resolved_name,
@@ -9826,6 +9880,7 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue((spawned_result, swarm_startup
                 if let ProjectNotifyPayload::Delete { project } = &change {
                     for projects in state.board_subscriptions.values_mut() { projects.remove(&project.id); }
                     state.lane_keep_working.send_if_modified(|projects| projects.remove(&project.id).is_some());
+                    profiles_host::forget_project(state, project.id.clone());
                 }
                 fan_out_project_notify(state, change);
             }
@@ -12797,7 +12852,11 @@ std::ops::ControlFlow::Continue((
                 .with(move |state| state.mobile_access.clone())
                 .await
         };
-        mobile_access.revoke_device(payload).await
+        let device_id = payload.device_id.clone();
+        mobile_access.revoke_device(payload).await?;
+        self.forget_paired_device(device_id)
+            .await
+            .map_err(|error| AppError::invalid("mobile_device_revoke", error))
     }
 
     pub(crate) async fn rename_mobile_device(
@@ -12809,7 +12868,11 @@ std::ops::ControlFlow::Continue((
                 .with(move |state| state.mobile_access.clone())
                 .await
         };
-        mobile_access.rename_device(payload).await
+        let (device_id, label) = (payload.device_id.clone(), payload.label.clone());
+        mobile_access.rename_device(payload).await?;
+        self.rename_paired_device(device_id, label)
+            .await
+            .map_err(|error| AppError::invalid("mobile_device_rename", error))
     }
 
     pub(crate) async fn register_mobile_push(
@@ -13974,48 +14037,21 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue(state
             .await
             .ok_or_else(|| "Agent is no longer live".to_owned())?;
         handle.set_tyde_permissions(access).await?;
-        {
-            let agent_id = agent_id.to_owned();
-            self.state
-                .with(move |state| {
-                    let agent_id = &agent_id;
-
-                    let payload = protocol::AgentTydePermissionsChangedPayload {
-                        agent_id: agent_id.clone(),
-                        access: handle.snapshot().tyde_permissions,
-                    };
-                    let payload =
-                        serde_json::to_value(payload).map_err(|error| error.to_string())?;
-                    let prefix = format!("/agent/{agent_id}/");
-                    let mut dead_paths = Vec::new();
-                    for (path, subscriber) in state.host_streams.iter_mut() {
-                        let Some(stream) = subscriber
-                            .known_agent_streams
-                            .iter()
-                            .find(|stream| stream.0.starts_with(&prefix))
-                        else {
-                            continue;
-                        };
-                        if subscriber.attached_agent_streams.contains(stream) {
-                            continue;
-                        }
-                        if emit_or_queue_host_frame(
-                            subscriber,
-                            FrameKind::AgentTydePermissionsChanged,
-                            payload.clone(),
-                        )
-                        .is_err()
-                        {
-                            dead_paths.push(path.clone());
-                        }
-                    }
-                    for path in dead_paths {
-                        state.host_streams.remove(&path);
-                    }
-                    Ok(())
-                })
-                .await
-        }
+        let agent_id = agent_id.to_owned();
+        self.state
+            .with(move |state| {
+                let payload = protocol::AgentTydePermissionsChangedPayload {
+                    agent_id: agent_id.clone(),
+                    access: handle.snapshot().tyde_permissions,
+                };
+                profiles_host::fan_out_unattached_agent_frame(
+                    state,
+                    &agent_id,
+                    FrameKind::AgentTydePermissionsChanged,
+                    &payload,
+                )
+            })
+            .await
     }
 
     pub(crate) async fn interrupt_agent(&self, agent_id: &AgentId) -> InterruptOutcome {
@@ -16405,8 +16441,15 @@ let project_id = &project_id;
         }
     }
 
-    pub(crate) async fn trigger_workflow(&self, payload: TriggerWorkflowPayload) -> AppResult<()> {
+    pub(crate) async fn trigger_workflow(
+        &self,
+        payload: TriggerWorkflowPayload,
+        device: Option<&ConnectedDevice>,
+    ) -> AppResult<()> {
         const OPERATION: &str = "trigger_workflow";
+        let owner = self
+            .profiles
+            .profile_of(device.map(ConnectedDevice::key).as_ref());
         let _project_binding = match payload.project_id.as_ref() {
             Some(id) => Some(
                 self.project_catalog
@@ -16591,6 +16634,7 @@ let project_id = &project_id;
             resolved_spawn_config.unwrap_or_else(|_| ResolvedSpawnConfig::failed_startup());
         resolved_spawn_config.access_mode = definition.summary.coordinator.access_mode;
         let request = ResolvedSpawnRequest {
+            owner,
             tyde_permissions: Default::default(),
             restoration: None,
             name: format!("Workflow: {}", definition.summary.name),
@@ -19274,6 +19318,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
         &self,
         target: ReviewSubmitTarget,
         bundle: ReviewFeedbackBundle,
+        submitter: StreamPath,
     ) -> ReviewDeliveryOutcome {
         let review_id = bundle.review_id.clone();
         let project_id = bundle.project_id.clone();
@@ -19367,6 +19412,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
                 instructions,
             } => match self
                 .spawn_review_target_agent(ReviewTargetAgentRequest {
+                    owner: self.connection_profile(&submitter).await,
                     review_id: review_id.clone(),
                     project_id: project_id.clone(),
                     backend_kind,
@@ -19393,6 +19439,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
         request: ReviewTargetAgentRequest,
     ) -> Result<AgentId, String> {
         let ReviewTargetAgentRequest {
+            owner,
             review_id,
             project_id,
             backend_kind,
@@ -19511,6 +19558,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| "Review Feedback".to_owned());
         let request = ResolvedSpawnRequest {
+            owner,
             tyde_permissions: Default::default(),
             restoration: None,
             name: name.clone(),
@@ -21184,6 +21232,9 @@ fn spawn_host_inner(
         paths.workflow_runs,
     )?)?);
     let review_routes = session_store.initialize_reviews(&paths.review)?;
+    let profiles = Arc::new(ProfilesHandle::spawn(
+        paths.settings.with_file_name("profiles.json"),
+    )?);
     let settings_store = HostSettingsStore::load(paths.settings)?;
     let agents_view_preferences_store = runtime_config
         .agents_view_preferences_primary
@@ -21358,6 +21409,7 @@ fn spawn_host_inner(
         board_agents.clone(),
     );
     let (board_requests, board_request_rx) = mpsc::channel(32);
+    let (profile_work, profile_work_rx) = mpsc::unbounded_channel();
     let agent_control_discovery = crate::agent_control_mcp::AgentControlDiscovery::new(
         board.clone(),
         project_store.clone(),
@@ -21370,6 +21422,9 @@ fn spawn_host_inner(
         workbench_support,
         board,
         board_requests,
+        profiles: Arc::clone(&profiles),
+        profile_work,
+        project_people: Vec::new(),
         board_subscriptions: HashMap::new(),
         board_membership_changes: watch::channel(()).0,
         lane_keep_working: watch::channel(LaneKeepWorking::default()).0,
@@ -21552,6 +21607,7 @@ fn spawn_host_inner(
     let (backend_setup_refresh_tx, backend_setup_refresh_rx) = mpsc::unbounded_channel();
     let host = HostHandle {
         project_catalog: project_store.clone(),
+        profiles,
         config,
         restart: Arc::new(RestartShutdown {
             stopped,
@@ -21574,6 +21630,7 @@ fn spawn_host_inner(
         board_request_rx,
         board_agents,
     )?;
+    profiles_host::start_profile_work(WeakHostHandle::downgrade(&host), profile_work_rx)?;
     debug_host_binding.bind_host(&host)?;
     project_catalog_actor.start(WeakHostHandle::downgrade(&host))?;
     spawn_settings_apply_actor(WeakHostHandle::downgrade(&host), settings_apply_rx);
@@ -21582,6 +21639,7 @@ fn spawn_host_inner(
         WeakHostHandle {
             config: host.config.clone(),
             project_catalog: Arc::downgrade(&host.project_catalog),
+            profiles: Arc::downgrade(&host.profiles),
             restart: Arc::downgrade(&host.restart),
             state: Arc::downgrade(&host.state),
             workflow_save_lock: Arc::downgrade(&host.workflow_save_lock),
@@ -21611,6 +21669,7 @@ fn spawn_host_inner(
         WeakHostHandle {
             config: host.config.clone(),
             project_catalog: Arc::downgrade(&host.project_catalog),
+            profiles: Arc::downgrade(&host.profiles),
             restart: Arc::downgrade(&host.restart),
             state: Arc::downgrade(&host.state),
             workflow_save_lock: Arc::downgrade(&host.workflow_save_lock),
@@ -21774,6 +21833,8 @@ fn spawn_host_inner(
 /// Everything a spawn needs beyond the request itself.
 struct SpawnAgentContext {
     human_input: bool,
+    /// Person behind the request; owns a new top-level chat.
+    owner: Option<protocol::ProfileId>,
     origin: AgentOrigin,
     input_origin: Option<protocol::MessageOrigin>,
     resolved_spawn_config_override: Option<ResolvedSpawnConfig>,
@@ -21794,6 +21855,7 @@ impl Default for SpawnAgentContext {
     fn default() -> Self {
         Self {
             human_input: false,
+            owner: None,
             origin: AgentOrigin::User,
             input_origin: None,
             resolved_spawn_config_override: None,
@@ -22400,6 +22462,7 @@ impl HostHandle {
                 .spawn_agent_with_origin_config_and_team(
                     spawn,
                     SpawnAgentContext {
+                        owner: reservation.owner,
                         origin: reservation.origin,
                         input_origin: reservation.input_origin,
                         workflow: reservation.workflow,
@@ -23520,6 +23583,7 @@ fn spawn_host_spawn_operation_task(
                             wait_for_spawn_operation_test_gate(&start_test_gate).await;
                             let agent_id = host.spawn_agent_for_operation(
                                 operation.payload,
+                                operation.owner,
                                 terminal_claim.clone(),
                             ).await?;
                             if terminal_claim.terminal.group_session {
@@ -23776,7 +23840,7 @@ fn spawn_host_review_delivery_task(
                 "review delivery worker received request"
             );
             let outcome = host
-                .deliver_review_payload(request.target, request.bundle)
+                .deliver_review_payload(request.target, request.bundle, request.submitter)
                 .await;
             tracing::debug!(
                 review_id = %review_id,
@@ -24959,6 +25023,7 @@ fn emit_new_agent_for_stream(
     activity: AgentActivity,
 ) -> Result<Option<DeferredAgentAttachment>, StreamClosed> {
     let new_agent = NewAgentPayload {
+        owner: start.owner.clone(),
         tyde_permissions: start.tyde_permissions,
         swarm_membership: start.swarm_membership.clone(),
         agent_id: start.agent_id.clone(),
@@ -29116,3 +29181,6 @@ fn spawn_learning_projection(
 
 #[path = "board_host.rs"]
 mod board_host;
+#[path = "profiles_host.rs"]
+mod profiles_host;
+pub(crate) use profiles_host::ConnectedDevice;

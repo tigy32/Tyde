@@ -118,6 +118,7 @@ pub enum NativeSettingsSaveState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentInfo {
+    pub owner: Option<protocol::ProfileId>,
     pub tyde_permissions: protocol::AgentTydePermissions,
     pub host_id: String,
     pub agent_id: AgentId,
@@ -3447,10 +3448,20 @@ pub fn display_path_name(path: &str) -> String {
         .to_owned()
 }
 
-pub fn sort_project_infos(projects: &mut [ProjectInfo]) {
+/// Display order: a person's own arrangement first, then the host's.
+pub fn sort_project_infos(
+    projects: &mut [ProjectInfo],
+    profiles: &HashMap<String, protocol::ProfilesState>,
+) {
+    let rank = |info: &ProjectInfo| {
+        profiles.get(&info.host_id).map_or(usize::MAX, |profiles| {
+            profiles.project_rank(&info.project.id)
+        })
+    };
     projects.sort_by(|left, right| {
         left.host_id
             .cmp(&right.host_id)
+            .then_with(|| rank(left).cmp(&rank(right)))
             .then(left.project.sort_order.cmp(&right.project.sort_order))
             .then(left.project.name.cmp(&right.project.name))
             .then(left.project.id.0.cmp(&right.project.id.0))
@@ -4266,6 +4277,10 @@ pub struct AppState {
     pub self_improvement_by_host: RwSignal<HashMap<String, protocol::SelfImprovementState>>,
     pub workbench_support_by_host: RwSignal<HashMap<String, protocol::WorkbenchSupport>>,
     pub host_settings_by_host: RwSignal<HashMap<String, HostSettings>>,
+    /// People on each host and what this device joined. Kept while a host
+    /// reconnects, so a person's view does not flicker.
+    pub profiles_by_host: RwSignal<HashMap<String, protocol::ProfilesState>>,
+    pub assigning_owner: RwSignal<Option<crate::components::people::AssignTarget>>,
     pub host_settings_schema_by_host: RwSignal<HashMap<String, serde_json::Value>>,
     pub configured_secrets_by_host: RwSignal<HashMap<String, Vec<protocol::ConfiguredSecret>>>,
     pub backend_setup_by_host: RwSignal<HashMap<String, Vec<BackendSetupInfo>>>,
@@ -4772,6 +4787,8 @@ impl AppState {
             self_improvement_by_host: RwSignal::new(HashMap::new()),
             workbench_support_by_host: RwSignal::new(HashMap::new()),
             host_settings_by_host: RwSignal::new(HashMap::new()),
+            profiles_by_host: RwSignal::new(HashMap::new()),
+            assigning_owner: RwSignal::new(None),
             host_settings_schema_by_host: RwSignal::new(HashMap::new()),
             configured_secrets_by_host: RwSignal::new(HashMap::new()),
             backend_setup_by_host: RwSignal::new(HashMap::new()),
@@ -5536,10 +5553,17 @@ impl AppState {
     /// inactive / hide sub-agents / project visibility): the durable server
     /// snapshot with the optimistic overlay layered on top. Reads both signals,
     /// so callers inside a reactive closure re-run when either changes.
+    /// The host's saved settings for this person replace this device's own.
     pub fn effective_agents_sidebar_preferences(&self) -> AgentsSidebarPreferences {
         self.pending_agents_view_overlay
             .get()
             .sidebar
+            .or_else(|| {
+                let host_id = self.sidebar_profile_host()?;
+                self.with_profiles(&host_id, |profiles| {
+                    profiles.view().map(|view| view.sidebar.clone())
+                })
+            })
             .unwrap_or_else(|| self.agents_view_preferences.get().sidebar)
     }
 
@@ -7612,6 +7636,9 @@ impl AppState {
         });
         self.host_settings_by_host.update(|settings| {
             settings.remove(host_id);
+        });
+        self.profiles_by_host.update(|profiles| {
+            profiles.remove(host_id);
         });
         self.workbench_support_by_host.update(|support| {
             support.remove(host_id);

@@ -4830,6 +4830,7 @@ mod wasm_tests {
         let state = mounted.borrow().clone().unwrap();
         state.agents.update(|agents| {
             agents.push(crate::state::AgentInfo {
+                owner: None,
                 tyde_permissions: Default::default(),
                 host_id: "h1".to_owned(),
                 agent_id: AgentId("implementer".to_owned()),

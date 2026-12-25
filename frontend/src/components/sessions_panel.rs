@@ -8,6 +8,7 @@ use protocol::{
 
 use crate::actions::resume_session;
 use crate::components::card_menu::{CardContextMenu, CardMenuPosition, open_card_menu};
+use crate::components::people::{AssignTarget, ChatOwnerMark, PeopleFilterBar};
 use crate::send::send_frame;
 use std::collections::HashSet;
 
@@ -141,7 +142,11 @@ pub fn SessionsPanel() -> impl IntoView {
         filter_state.sessions.with(|sessions| {
             sessions
                 .iter()
-                .filter(|s| session_passes_filters(s, &filters, active_project.as_ref(), &query))
+                .filter(|s| {
+                    filter_state.with_profiles(&s.host_id, |profiles| {
+                        profiles.shows_chat_of(s.summary.owner.as_ref())
+                    }) && session_passes_filters(s, &filters, active_project.as_ref(), &query)
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         })
@@ -482,11 +487,19 @@ pub fn SessionsPanel() -> impl IntoView {
                 >
                     "Refresh"
                 </button>
+                <For each=move || rendered_hosts.get() key=|host_id| host_id.clone() let:host_id>
+                    <PeopleFilterBar host_id=host_id />
+                </For>
             </div>
             <div class="panel-content" node_ref=content>
                 {move || {
                     if sessions_empty.get() {
-                        let msg = if search.get().is_empty() {
+                        let by_person = rendered_hosts.with(|hosts| {
+                            hosts.iter().any(|host_id| {
+                                state.with_profiles(host_id, |profiles| profiles.shown_person().is_some())
+                            })
+                        });
+                        let msg = if search.get().is_empty() && !by_person {
                             "No saved sessions"
                         } else {
                             "No matching sessions"
@@ -784,6 +797,30 @@ fn session_card(
         }
     };
 
+    let owner = Memo::new(move |_| {
+        session.with(|session| {
+            session
+                .as_ref()
+                .and_then(|session| session.summary.owner.clone())
+        })
+    });
+    let has_people = {
+        let state = state.clone();
+        let host_id = session_host_id.clone();
+        Memo::new(move |_| state.with_profiles(&host_id, |profiles| !profiles.people().is_empty()))
+    };
+    let assigning = state.assigning_owner;
+    let assign_host = session_host_id.clone();
+    let on_assign = Callback::new(move |()| {
+        assigning.set(Some(AssignTarget::Chat {
+            host_id: assign_host.clone(),
+            chat: protocol::ChatRef::Session {
+                session_id: session_id.clone(),
+            },
+            owner: owner.get_untracked(),
+        }));
+    });
+
     let card_anchor = NodeRef::<leptos::html::Div>::new();
     // Same shape as an agent row: one line, with details and actions behind the
     // chevron and behind right-click. Nothing opens on hover.
@@ -843,6 +880,7 @@ fn session_card(
                 <Show when=move || show_backend_labels.get()>
                     <span class=move || backend.get().map(|backend| format!("{} sidebar-backend-label", backend_class(backend)))>{move || backend.get().map(backend_label)}</span>
                 </Show>
+                <ChatOwnerMark host_id=session_host_id.clone() owner />
             </div>
             <div class="sidebar-card-details"
                 on:click=|ev: web_sys::MouseEvent| ev.stop_propagation()
@@ -907,6 +945,14 @@ fn session_card(
                         })
                     }
                 }
+                <Show when=move || is_connected.get() && has_people.get()>
+                    <button type="button" class="context-menu-item" role="menuitem"
+                        on:click=move |ev: web_sys::MouseEvent| {
+                            ev.stop_propagation();
+                            card_menu.set(None);
+                            on_assign.run(());
+                        }>"Assign…"</button>
+                </Show>
                 {
                     let delete = menu_delete.clone();
                     move || {
@@ -1027,6 +1073,7 @@ mod wasm_tests {
         SessionInfo {
             host_id: host.to_owned(),
             summary: SessionSummary {
+                owner: None,
                 id: SessionId(id.to_owned()),
                 backend_kind: BackendKind::Hermes,
                 launch_profile_id: None,
@@ -1826,7 +1873,7 @@ mod wasm_tests {
                 host_id: "host-b".to_owned(),
                 project: reconnect,
             });
-            sort_project_infos(projects);
+            sort_project_infos(projects, &Default::default());
         });
         settle().await;
         assert_eq!(

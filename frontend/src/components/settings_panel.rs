@@ -446,6 +446,7 @@ enum SettingsTab {
     Tychat,
     ChatgptDots,
     Mobile,
+    People,
     Debug,
 }
 
@@ -488,6 +489,7 @@ impl SettingsTab {
             Self::ChatgptDots => "Integrations",
             Self::Tychat => "Tychat",
             Self::Mobile => "Mobile",
+            Self::People => "People",
             Self::Debug => "Debug",
         }
     }
@@ -512,6 +514,7 @@ impl SettingsTab {
             | Self::ChatgptDots
             | Self::Tychat
             | Self::Mobile
+            | Self::People
             | Self::Debug => PageScope::Whole(SettingsScope::Host),
         }
     }
@@ -785,6 +788,7 @@ impl SettingsTab {
             Self::Tychat => &[
                 "Tychat", "Pairing", "Bot", "Owner", "Agent", "Operator", "Reset",
             ],
+            Self::People => &["People", "Person", "Profile", "User", "Add person"],
             Self::Mobile => &[
                 "Mobile",
                 "Mobile connections",
@@ -826,6 +830,7 @@ impl SettingsTab {
 const SYSTEM_TABS: &[SettingsTab] = &[SettingsTab::Appearance, SettingsTab::Updates];
 const REMOTE_TABS: &[SettingsTab] = &[
     SettingsTab::Hosts,
+    SettingsTab::People,
     SettingsTab::Mobile,
     SettingsTab::Tychat,
     SettingsTab::ChatgptDots,
@@ -853,6 +858,7 @@ const ALL_TABS: &[SettingsTab] = &[
     SettingsTab::Updates,
     SettingsTab::Backends,
     SettingsTab::Hosts,
+    SettingsTab::People,
     SettingsTab::Mobile,
     SettingsTab::Tychat,
     SettingsTab::ChatgptDots,
@@ -1090,6 +1096,7 @@ pub fn SettingsPanel() -> impl IntoView {
                                     SettingsTab::ChatgptDots => view! { <super::dots_settings::DotsTab /> }.into_any(),
                                     SettingsTab::Tychat => view! { <super::tychat_settings::TychatTab /> }.into_any(),
                                     SettingsTab::Mobile => view! { <MobileTab /> }.into_any(),
+                                    SettingsTab::People => view! { <super::people::PeopleTab /> }.into_any(),
                                     SettingsTab::Debug => view! { <DebugTab /> }.into_any(),
                                 },
                                 SettingsPage::Backend(kind) => {
@@ -10722,6 +10729,7 @@ mod wasm_tests {
             );
         });
         state.agents.set(vec![AgentInfo {
+            owner: None,
             tyde_permissions: Default::default(),
             host_id: active.host_id.clone(),
             agent_id: active.agent_id.clone(),
@@ -16232,7 +16240,10 @@ mod wasm_tests {
         let expected = [
             ("System", vec!["Appearance", "Updates"]),
             ("Backends", vec!["Backends", "Launch Profiles", "Usage"]),
-            ("Remote", vec!["Hosts", "Mobile", "Tychat", "Integrations"]),
+            (
+                "Remote",
+                vec!["Hosts", "People", "Mobile", "Tychat", "Integrations"],
+            ),
             (
                 "Features",
                 vec!["Code Intelligence", "Voice", "AI Summaries", "Workbenches"],
@@ -18404,6 +18415,7 @@ mod wasm_tests {
                     window.__retry_attempts.push(performance.now());
                     if (!window.__retry_available) return Promise.reject('Permission denied (publickey)');
                 }
+                if (cmd === 'client_device') return Promise.resolve({ id: 'laptop-id', name: 'Laptop' });
                 if (cmd === 'send_host_line') {
                     const frame = JSON.parse(args.line);
                     if (frame.kind === 'hello') window.__retry_hello = frame;
@@ -18583,6 +18595,7 @@ mod wasm_tests {
                 if (cmd === 'retry_host') return new Promise((resolve, reject) => {
                     window.__reject_manual_host_retry = reject;
                 });
+                if (cmd === 'client_device') return Promise.resolve({ id: 'laptop-id', name: 'Laptop' });
                 if (cmd === 'disconnect_host') return new Promise(resolve => {
                     window.__finish_manual_host_disconnect = resolve;
                 });
@@ -18626,6 +18639,7 @@ mod wasm_tests {
             project: project.clone(),
         }]);
         state.agents.set(vec![AgentInfo {
+            owner: None,
             tyde_permissions: Default::default(),
             host_id: "manual-host".into(),
             agent_id: protocol::AgentId("manual-agent".into()),

@@ -1,10 +1,10 @@
+use crate::components::people::{PeopleFilterBar, owner_mark};
 use crate::components::ui::{
     Button, ButtonSize, ButtonVariant, Card, EmptyState, Pill, PillTone, Skeleton, StatusDot,
     StatusTone,
 };
 use crate::state::{
     ActiveAgentRef, ActiveProjectRef, AgentInfo, AppState, ConnectionStatus, MobileTab,
-    sort_project_infos,
 };
 use leptos::prelude::*;
 
@@ -92,7 +92,12 @@ pub fn HomeView() -> impl IntoView {
             .agents
             .get()
             .into_iter()
-            .filter(|a| a.local_host_id == active && a.started && a.fatal_error.is_none())
+            .filter(|a| {
+                a.local_host_id == active
+                    && a.started
+                    && a.fatal_error.is_none()
+                    && s_recent.shows_agent(a)
+            })
             .take(5)
             .collect()
     };
@@ -152,14 +157,23 @@ pub fn HomeView() -> impl IntoView {
 
                 {move || {
                     let state = project_state.clone();
-                    let host = state.active_local_host_id.get();
+                    let host = state.active_local_host_id.get()?;
                     let mut projects = state.projects.get().into_iter().filter(|info|
-                        Some(info.local_host_id.clone()) == host && info.project.parent_project_id().is_none()
+                        info.local_host_id == host && info.project.parent_project_id().is_none()
                     ).collect::<Vec<_>>();
-                    sort_project_infos(&mut projects);
-                    (!projects.is_empty()).then(|| view! {
+                    // The heading keeps the person filter in reach when nothing passes it.
+                    let has_projects = !projects.is_empty()
+                        || state.with_profiles(&host, |profiles| !profiles.people().is_empty());
+                    projects.retain(|info| {
+                        state.with_profiles(&host, |profiles| profiles.shows_project(&info.project))
+                    });
+                    state.sort_projects(&mut projects);
+                    has_projects.then(|| view! {
                         <section class="home-projects" aria-label="Projects">
-                            <div class="section-heading">"Projects"</div>
+                            <div class="section-heading">
+                                <span>"Projects"</span>
+                                <span class="section-heading-trailing"><PeopleFilterBar /></span>
+                            </div>
                             <div class="home-project-list">
                                 {projects.into_iter().map(|info| {
                                     let state = state.clone();
@@ -234,6 +248,10 @@ pub fn HomeView() -> impl IntoView {
                                     let host_id = agent.local_host_id.clone();
                                     let name = agent.name.clone();
                                     let backend = format!("{:?}", agent.backend_kind);
+                                    let mark = (agent.parent_agent_id.is_none()
+                                        && crate::profiles::can_be_assigned(&agent))
+                                    .then(|| owner_mark(&s, &host_id, agent.owner.as_ref()))
+                                    .flatten();
                                     let s_row = s.clone();
                                     let on_click = Callback::new(move |_: ()| {
                                         if crate::native::is_native() {
@@ -261,6 +279,7 @@ pub fn HomeView() -> impl IntoView {
                                                     <div class="list-row-title">{name}</div>
                                                     <div class="list-row-subtitle">{backend}</div>
                                                 </div>
+                                                {mark}
                                                 <span class="list-row-chevron" aria-hidden="true">"\u{203A}"</span>
                                             </div>
                                         </Card>
@@ -308,6 +327,7 @@ mod wasm_tests {
 
     fn fixture_agent(host: &LocalHostId, id: &str, name: &str) -> AgentInfo {
         AgentInfo {
+            owner: None,
             local_host_id: host.clone(),
             agent_id: AgentId(id.to_owned()),
             name: name.to_owned(),

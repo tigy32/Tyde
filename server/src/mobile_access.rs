@@ -210,6 +210,15 @@ impl MobileAccessHandle {
         }
     }
 
+    /// The name shown for a paired phone; `None` once it is no longer paired.
+    pub(crate) async fn device_label(&self, device_id: MobileDeviceId) -> Option<String> {
+        let (reply, label) = oneshot::channel();
+        self.tx
+            .send(MobileAccessCommand::DeviceLabel { device_id, reply })
+            .ok()?;
+        label.await.ok()?
+    }
+
     pub(crate) async fn rename_device(&self, payload: MobileDeviceRenamePayload) -> AppResult<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -341,6 +350,10 @@ pub(crate) enum MobileAccessCommand {
         result: Result<(), MobileAccessCommandFailure>,
         reply: oneshot::Sender<Result<(), MobileAccessCommandFailure>>,
     },
+    DeviceLabel {
+        device_id: MobileDeviceId,
+        reply: oneshot::Sender<Option<String>>,
+    },
     RenameDevice {
         device_id: MobileDeviceId,
         label: String,
@@ -357,6 +370,7 @@ pub(crate) enum MobileAccessCommand {
     },
     /// An agent finished a turn and has nothing queued behind it.
     NotifyAgentIdle {
+        owner: Option<protocol::ProfileId>,
         notification: Box<MobilePushNotification>,
     },
     /// A push service reported a stored subscription gone. Recorded so the
@@ -1642,8 +1656,18 @@ impl MobileAccessActor {
                     let result = self.unregister_push(&device_id).await;
                     let _ = reply.send(result);
                 }
-                MobileAccessCommand::NotifyAgentIdle { notification } => {
-                    self.notify_agent_idle(*notification).await;
+                MobileAccessCommand::DeviceLabel { device_id, reply } => {
+                    let label = self
+                        .pairings
+                        .device_mut(&device_id)
+                        .map(|device| device.label.clone());
+                    let _ = reply.send(label);
+                }
+                MobileAccessCommand::NotifyAgentIdle {
+                    owner,
+                    notification,
+                } => {
+                    self.notify_agent_idle(owner, *notification).await;
                 }
                 MobileAccessCommand::PushSubscriptionGone { device_id } => {
                     self.mark_push_expired(&device_id).await;
@@ -2801,6 +2825,7 @@ impl MobileAccessActor {
                 }
 
                 let _ = tx.send(MobileAccessCommand::NotifyAgentIdle {
+                    owner: start.owner,
                     notification: Box::new(MobilePushNotification {
                         agent_id: transition.agent_id,
                         agent_name: start.name,
@@ -2885,8 +2910,14 @@ impl MobileAccessActor {
 
     /// Fans a notification out to every paired device that is not currently
     /// connected. A connected device has the app open and already shows the
-    /// agent, so buzzing it would be noise.
-    async fn notify_agent_idle(&mut self, notification: MobilePushNotification) {
+    /// agent, so buzzing it would be noise. A phone that belongs to someone
+    /// other than the chat's owner is skipped too; a phone without a profile keeps
+    /// every alert.
+    async fn notify_agent_idle(
+        &mut self,
+        owner: Option<protocol::ProfileId>,
+        notification: MobilePushNotification,
+    ) {
         // Mobile access off means no device can connect, so a notification
         // would open an app that cannot reach this host.
         if !self.settings.enable_mobile_connections {
@@ -2899,6 +2930,15 @@ impl MobileAccessActor {
                 return;
             }
         };
+        let others = owner
+            .map(|owner| {
+                self.host
+                    .profiles
+                    .snapshot()
+                    .people
+                    .phones_of_others(&owner)
+            })
+            .unwrap_or_default();
         let targets: Vec<(MobileDeviceId, MobilePushSubscription)> = self
             .pairings
             .push_targets()
@@ -2906,6 +2946,7 @@ impl MobileAccessActor {
             .filter(|(device_id, _, state)| {
                 *state != MobileDeviceState::Revoked
                     && !self.connected_tasks.contains_key(device_id)
+                    && !others.contains(device_id)
             })
             .map(|(device_id, subscription, _)| (device_id, subscription))
             .collect();

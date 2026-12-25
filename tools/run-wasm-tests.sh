@@ -676,7 +676,7 @@ wasm_cargo_test() {
         --target wasm32-unknown-unknown "$@"
 }
 
-# Build the wasm test modules without DWARF.
+# Build the wasm test modules without DWARF or symbol names.
 #
 # Every frontend test runs in ONE browser instance, so the whole module has to
 # be loaded and compiled before any test runs. Debug info dominated it: 1156 MiB
@@ -701,6 +701,13 @@ wasm_cargo_test() {
 # WASM stack size. Profile defaults keep those flags and explicit user settings.
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG-0}"
+
+# The runner demangles the name section, and Rust's v0 names spell out every
+# generic argument of a Leptos view. That grew a 323 MB module to 1080 MB, past
+# Chrome's 1 GiB module limit, where loading hangs without an error. The names
+# only label JS stack frames. The runner reads target_features to choose its
+# bindings, so keep that section. Cargo appends these to the configured flags.
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS--C link-arg=--strip-all -C link-arg=--keep-section=target_features}"
 
 export WASM_BINDGEN_TEST_TIMEOUT=18446744073709551615
 

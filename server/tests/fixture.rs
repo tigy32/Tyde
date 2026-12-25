@@ -873,6 +873,25 @@ impl Fixture {
         connect_client_with_bootstrap(self.host.clone()).await
     }
 
+    /// Connect the way a desktop does, identifying its installation.
+    #[allow(dead_code)]
+    pub async fn connect_as_device(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> (client::Connection, HostBootstrapPayload) {
+        let config = client::ClientConfig {
+            device: Some(protocol::ClientDevice {
+                id: protocol::ClientDeviceId(id.to_owned()),
+                name: name.to_owned(),
+            }),
+            ..client::ClientConfig::current()
+        };
+        let mut client = connect_owned_raw_client(self.host.clone(), &config).await.0;
+        let bootstrap = read_initial_host_bootstrap(&mut client).await;
+        (client, bootstrap)
+    }
+
     // Accounting assertions consume the background worker's real protocol
     // updates; ordinary connection/inventory helpers must never wait for them.
     #[allow(dead_code)]
@@ -924,7 +943,8 @@ impl Fixture {
 
     #[allow(dead_code)]
     pub async fn connect_cancellable(&self) -> (client::Connection, tokio::task::JoinHandle<()>) {
-        let (mut client, task) = connect_owned_raw_client(self.host.clone()).await;
+        let (mut client, task) =
+            connect_owned_raw_client(self.host.clone(), &client::ClientConfig::current()).await;
         read_initial_host_bootstrap(&mut client).await;
         (client, task)
     }
@@ -2470,18 +2490,18 @@ pub async fn send_load_agent_on(client: &mut client::Connection, agent_stream: &
 }
 
 async fn connect_raw_client(host: server::HostHandle) -> client::Connection {
-    connect_owned_raw_client(host).await.0
+    connect_owned_raw_client(host, &client::ClientConfig::current())
+        .await
+        .0
 }
 
 async fn connect_owned_raw_client(
     host: server::HostHandle,
+    config: &client::ClientConfig,
 ) -> (client::Connection, tokio::task::JoinHandle<()>) {
-    let (client, conn) = handshake(
-        &client::ClientConfig::current(),
-        &server::ServerConfig::current(),
-    )
-    .await
-    .expect("client handshake failed");
+    let (client, conn) = handshake(config, &server::ServerConfig::current())
+        .await
+        .expect("client handshake failed");
     let task = tokio::spawn(async move {
         if let Err(err) = server::run_connection(conn, host).await {
             eprintln!("server connection loop failed: {err:?}");

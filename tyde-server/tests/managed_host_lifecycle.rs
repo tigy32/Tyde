@@ -665,6 +665,7 @@ async fn stdio_signals_exit_cleanly_with_the_client_still_connected() {
                 tyde_version: TYDE_VERSION,
                 client_name: "stdio-signal-test".to_owned(),
                 platform: std::env::consts::OS.to_owned(),
+                device: None,
             },
         )
         .expect("encode stdio hello");

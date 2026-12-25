@@ -510,6 +510,7 @@ impl Adapter {
                 tyde_version: config.tyde_version,
                 client_name: config.client_name.clone(),
                 platform: config.platform.clone(),
+                device: config.device.clone(),
             },
         )
         .map_err(|_| "cannot encode Hello")?;

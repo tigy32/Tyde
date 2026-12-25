@@ -3,7 +3,7 @@
 //! Every value is a projection of existing server-owned state. Cards and rows
 //! are keyed by id and look their record up reactively.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use leptos::prelude::*;
@@ -11,13 +11,13 @@ use leptos::tachys::dom::event_target_value;
 use protocol::{
     AgentId, BackendKind, BoardCardId, BoardCommandPayload, BoardDestination, BoardLane,
     BoardLaneId, BoardLanesPayload, BoardLocation, BoardMovePayload, BoardNavigationTarget,
-    BoardReadPayload, BoardStatePayload, FrameKind, ProjectId, ProjectRootPath, ProjectSource,
-    SessionId,
+    BoardReadPayload, BoardStatePayload, FrameKind, HiddenLane, ProfileViewUpdate, ProjectId,
+    ProjectRootPath, ProjectSource, SessionId,
 };
 use wasm_bindgen_futures::spawn_local;
 
 use crate::components::agents_panel::{
-    DerivedAgentState, derive_agent_state_with_background, open_agent_chat, status_label,
+    DerivedAgentState, derive_agent_state_with_background, open_agent_chat,
 };
 use crate::components::card_menu::{
     CardContextMenu, CardMenuPosition, open_card_menu, open_card_menu_below,
@@ -25,6 +25,7 @@ use crate::components::card_menu::{
 use crate::components::file_explorer::confirm_and_remove_root;
 use crate::components::header::report_user_error;
 use crate::components::host_browser::open_add_root_browser_for;
+use crate::components::people::{AssignTarget, ChatOwnerMark, PeopleFilterBar, chat_status_label};
 use crate::components::project_rail::{
     WorkbenchCreateModal, WorkbenchCreatePrompt, failed_workbench_removal, request_delete_project,
     request_remove_workbench,
@@ -58,6 +59,9 @@ const STEERING: &str =
 const SKILLS: &str = r#"<path d="m8.8 2-5 7h3.6l-.2 5 5-7H8.6z"/>"#;
 const WORKFLOWS: &str = r#"<rect x="6.5" y="2.5" width="3" height="3" rx=".5"/><rect x="2.5" y="10.5" width="3" height="3" rx=".5"/><rect x="10.5" y="10.5" width="3" height="3" rx=".5"/><path d="M8 5.5v2.5m-4 2.5V8h8v2.5"/>"#;
 const SWARMS: &str = r#"<circle cx="6" cy="5" r="2"/><path d="M2 13v-1a4 4 0 0 1 8 0v1m1-10a2 2 0 0 1 0 4m1 2a3 3 0 0 1 2 3v1"/>"#;
+const PERSON: &str =
+    r#"<circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.5v-.5a4 4 0 0 1 4-4h2a4 4 0 0 1 4 4v.5"/>"#;
+const HIDE: &str = r#"<path d="M2 8s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4zM3 13 13 3"/>"#;
 const RENAME: &str = r#"<path d="m3 10.5 7.5-7.5 2.5 2.5L5.5 13H3zm6-6 2.5 2.5"/>"#;
 const DELETE: &str =
     r#"<path d="M2.5 4.5h11m-9.5 0 .6 9h6.8l.6-9M6 4.5v-2h4v2m-3.5 2.5v4m3-4v4"/>"#;
@@ -146,12 +150,19 @@ struct BoardView {
     drag: RwSignal<Option<BoardCardId>>,
     drop_target: RwSignal<Option<DropTarget>>,
     now_ms: ReadSignal<u64>,
+    /// Cards of the person the board is filtered to; `None` shows every card.
+    person_cards: Memo<Option<HashSet<BoardCardId>>>,
 }
 
 impl BoardView {
     fn read<T>(self, read: impl FnOnce(&BoardStatePayload) -> T) -> Option<T> {
         let key = (self.host_id.get_value(), self.project_id.get());
         self.boards.with(|boards| boards.get(&key).map(read))
+    }
+
+    fn shows(self, card_id: &BoardCardId) -> bool {
+        self.person_cards
+            .with(|cards| cards.as_ref().is_none_or(|cards| cards.contains(card_id)))
     }
 
     fn read_untracked<T>(self, read: impl FnOnce(&BoardStatePayload) -> T) -> Option<T> {
@@ -203,6 +214,18 @@ impl BoardView {
             project_id: self.project_id.get_untracked(),
             card_id: card_id.clone(),
             expected_version,
+        });
+    }
+
+    fn set_lane_hidden(self, lane_id: BoardLaneId, hidden: bool) {
+        let lane = HiddenLane {
+            project_id: self.project_id.get_untracked(),
+            lane_id,
+        };
+        self.state.with_value(|state| {
+            self.host_id.with_value(|host| {
+                state.change_view(host, ProfileViewUpdate::SetLaneHidden { lane, hidden });
+            });
         });
     }
 
@@ -385,6 +408,31 @@ fn CardShell(
                 .map(|agent| derive_agent_state_with_background(&state, &agent))
         })
     };
+    let owner = Memo::new(move |_| agent.with(|agent| agent.as_ref()?.owner.clone()));
+    let status_text = {
+        let state = state.clone();
+        Memo::new(move |_| {
+            let derived = derived.get()?;
+            Some(owner.with(|owner| {
+                board
+                    .host_id
+                    .with_value(|host| chat_status_label(&state, host, owner.as_ref(), &derived))
+            }))
+        })
+    };
+    let assignable = Memo::new(move |_| {
+        agent.with(|agent| agent.as_ref().is_some_and(crate::profiles::can_be_assigned))
+    });
+    let has_people = {
+        let state = state.clone();
+        Memo::new(move |_| {
+            assignable.get()
+                && board.host_id.with_value(|host| {
+                    state.with_profiles(host, |profiles| !profiles.people().is_empty())
+                })
+        })
+    };
+    let assigning = state.assigning_owner;
     let branch = {
         let projects = state.projects;
         Memo::new(move |_| {
@@ -593,12 +641,15 @@ fn CardShell(
                 >
                     {move || title.get()}
                 </span>
+                <Show when=move || assignable.get()>
+                    <ChatOwnerMark host_id=board.host_id.get_value() owner />
+                </Show>
                 <span class="pp-card-meta">
                     {move || match target.get() {
                         Some(CardTarget::Live(_)) => derived.get().map(|derived| view! {
                             <span class=state_class(derived)>
                                 {glyph(state_glyph(derived))}
-                                {status_label(&derived)}
+                                {move || status_text.get()}
                             </span>
                         }.into_any()),
                         Some(CardTarget::Saved { .. }) => Some(view! { <span class="pp-state">"Closed"</span> }.into_any()),
@@ -667,6 +718,25 @@ fn CardShell(
                         }
                     }
                 </For>
+                <Show when=move || has_people.get()>
+                    <button
+                        type="button"
+                        class="context-menu-item"
+                        role="menuitem"
+                        on:click=move |_| {
+                            menu.set(None);
+                            if let Some(agent) = agent.get_untracked() {
+                                assigning.set(Some(AssignTarget::Chat {
+                                    host_id: agent.host_id,
+                                    chat: protocol::ChatRef::Agent { agent_id: agent.agent_id },
+                                    owner: agent.owner,
+                                }));
+                            }
+                        }
+                    >
+                        "Assign…"
+                    </button>
+                </Show>
                 <Show when=move || removable.get()>
                     <button
                         type="button"
@@ -696,6 +766,7 @@ fn TopCard(board: BoardView, card_id: BoardCardId) -> impl IntoView {
                     .iter()
                     .filter(|card| {
                         matches!(&card.location, BoardLocation::Parent { card_id } if *card_id == children_of)
+                            && board.shows(&card.id)
                     })
                     .map(|card| card.id.clone())
                     .collect::<Vec<_>>()
@@ -745,6 +816,11 @@ fn LaneColumn(board: BoardView, lane_id: BoardLaneId) -> impl IntoView {
                         .iter()
                         .filter(|card| {
                             matches!(&card.location, BoardLocation::Lane { lane_id, .. } if lane_id == id)
+                                && (board.shows(&card.id)
+                                    || payload.cards.iter().any(|child| {
+                                        matches!(&child.location, BoardLocation::Parent { card_id } if *card_id == card.id)
+                                            && board.shows(&child.id)
+                                    }))
                         })
                         .map(|card| card.id.clone())
                         .collect::<Vec<_>>()
@@ -761,12 +837,18 @@ fn LaneColumn(board: BoardView, lane_id: BoardLaneId) -> impl IntoView {
                         .iter()
                         .filter(|card| {
                             matches!(&card.location, BoardLocation::Parent { card_id } if tops.contains(card_id))
+                                && board.shows(&card.id)
                         })
                         .count()
                 })
                 .unwrap_or(0);
             tops.len() + nested
         })
+    });
+    let joined = Memo::new(move |_| {
+        board
+            .state
+            .with_value(|state| board.host_id.with_value(|host| state.joined_host(host)))
     });
     let accepts_drag = move || {
         let Some(dragged) = board.drag.get_untracked() else {
@@ -824,6 +906,17 @@ fn LaneColumn(board: BoardView, lane_id: BoardLaneId) -> impl IntoView {
             <div class="pp-lane-head">
                 <span class="pp-lane-name" title=move || name.get()>{move || name.get()}</span>
                 <span class="pp-count">{move || count.get()}</span>
+                <Show when=move || joined.get()>
+                    <button
+                        type="button"
+                        class="pp-row-act pp-lane-hide"
+                        aria-label=move || format!("Hide {}", name.get())
+                        title="Hide lane"
+                        on:click=move |_| board.set_lane_hidden(lane_id.get_value(), true)
+                    >
+                        {glyph(CLOSE)}
+                    </button>
+                </Show>
             </div>
             <For
                 each=move || cards.get()
@@ -1423,7 +1516,37 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
             })
             .unwrap_or_else(|| target.with_value(|target| target.project_id.clone()))
     });
+    let person_cards = {
+        let state = state.clone();
+        let host_id = host_id.clone();
+        Memo::new(move |_| {
+            let person =
+                state.with_profiles(&host_id, |profiles| profiles.shown_person().cloned())?;
+            let owned = state.agents.with(|agents| {
+                agents
+                    .iter()
+                    .filter(|agent| {
+                        agent.host_id == host_id && agent.owner.as_ref() == Some(&person)
+                    })
+                    .map(|agent| agent.agent_id.clone())
+                    .collect::<HashSet<_>>()
+            });
+            let key = (host_id.clone(), board_project.get());
+            Some(state.boards.with(|boards| {
+                boards
+                    .get(&key)
+                    .into_iter()
+                    .flat_map(|board| &board.navigation)
+                    .filter(|entry| {
+                        matches!(&entry.target, BoardNavigationTarget::Live { agent_id } if owned.contains(agent_id))
+                    })
+                    .map(|entry| entry.card_id.clone())
+                    .collect()
+            }))
+        })
+    };
     let board = BoardView {
+        person_cards,
         state: state_sv,
         boards: state.boards,
         host_id: StoredValue::new(host_id.clone()),
@@ -1446,16 +1569,55 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
             }));
         }
     });
-    let lane_ids = Memo::new(move |_| {
+    let hidden_lane_ids = {
+        let state = state.clone();
+        let host_id = host_id.clone();
+        Memo::new(move |_| {
+            let project_id = board_project.get();
+            state.with_profiles(&host_id, |profiles| {
+                profiles
+                    .view()
+                    .into_iter()
+                    .flat_map(|view| &view.hidden_lanes)
+                    .filter(|lane| lane.project_id == project_id)
+                    .map(|lane| lane.lane_id.clone())
+                    .collect::<HashSet<_>>()
+            })
+        })
+    };
+    let lanes = Memo::new(move |_| {
         board
             .read(|payload| {
                 payload
                     .lanes
                     .iter()
-                    .map(|lane| lane.id.clone())
+                    .map(|lane| (lane.id.clone(), lane.name.clone()))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()
+    });
+    let lane_ids = Memo::new(move |_| {
+        hidden_lane_ids.with(|hidden| {
+            lanes.with(|lanes| {
+                lanes
+                    .iter()
+                    .map(|(id, _)| id)
+                    .filter(|id| !hidden.contains(id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    let hidden_lanes = Memo::new(move |_| {
+        hidden_lane_ids.with(|hidden| {
+            lanes.with(|lanes| {
+                lanes
+                    .iter()
+                    .filter(|(id, _)| hidden.contains(id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        })
     });
     let board_loaded = Memo::new(move |_| board.read(|_| ()).is_some());
     let lanes_open = RwSignal::new(false);
@@ -1512,6 +1674,25 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
         })
     };
     let has_workbenches = Memo::new(move |_| workbenches.with(|ids| !ids.is_empty()));
+
+    let has_people = {
+        let state = state.clone();
+        let host_id = host_id.clone();
+        Memo::new(move |_| state.with_profiles(&host_id, |profiles| !profiles.people().is_empty()))
+    };
+    let assigning = state.assigning_owner;
+    // Whether this person hid the project; `None` when this device joined nobody.
+    let visibility = {
+        let state = state.clone();
+        let host_id = host_id.clone();
+        Memo::new(move |_| {
+            state.with_profiles(&host_id, |profiles| {
+                profiles
+                    .view()
+                    .map(|view| view.hidden_projects.contains(&board_project.get()))
+            })
+        })
+    };
 
     let menu: CardMenuPosition = RwSignal::new(None);
     let menu_anchor = NodeRef::<leptos::html::Div>::new();
@@ -1657,6 +1838,7 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
                     view! { <h1 class="pp-title" title=move || name.get()>{move || name.get()}</h1> }.into_any()
                 }}
                 <div class="pp-actions">
+                    <PeopleFilterBar host_id=target.with_value(|target| target.host_id.clone()) />
                     <button
                         class="pp-btn pp-btn-plain"
                         node_ref=lanes_button
@@ -1700,6 +1882,32 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
                 <ProjectMenuItem label="Workflows" icon=WORKFLOWS on_open=open_workflows />
                 <ProjectMenuItem label="Swarms" icon=SWARMS on_open=open_swarms />
                 <div class="context-menu-separator" role="separator"></div>
+                <Show when=move || has_people.get()>
+                    <ProjectMenuItem label="Assign unassigned chats…" icon=PERSON on_open=Callback::new(move |()| {
+                        close_menu();
+                        assigning.set(Some(AssignTarget::UnassignedChats {
+                            host_id: target.with_value(|target| target.host_id.clone()),
+                            project_id: board_project.get_untracked(),
+                        }));
+                    }) />
+                </Show>
+                {move || visibility.get().map(|hidden| view! {
+                    <ProjectMenuItem
+                        label=if hidden { "Show project" } else { "Hide project" }
+                        icon=HIDE
+                        on_open=Callback::new(move |()| {
+                            close_menu();
+                            state_sv.with_value(|state| {
+                                target.with_value(|target| {
+                                    state.change_view(&target.host_id, ProfileViewUpdate::SetProjectHidden {
+                                        project_id: board_project.get_untracked(),
+                                        hidden: !hidden,
+                                    });
+                                });
+                            });
+                        })
+                    />
+                })}
                 <ProjectMenuItem label="Rename project" icon=RENAME disabled=busy on_open=Callback::new(move |()| {
                     close_menu();
                     renaming.set(true);
@@ -1726,6 +1934,16 @@ pub fn ProjectPage(host_id: String, project_id: ProjectId) -> impl IntoView {
                     <For each=move || lane_ids.get() key=|id| id.clone() let:lane_id>
                         <LaneColumn board=board lane_id=lane_id />
                     </For>
+                    <Show when=move || hidden_lanes.with(|lanes| !lanes.is_empty())>
+                        <div class="pp-hidden-lanes">
+                            <For each=move || hidden_lanes.get() key=|lane| lane.clone() let:lane>
+                                <button type="button" class="pp-btn pp-btn-plain"
+                                    on:click=move |_| board.set_lane_hidden(lane.0.clone(), false)>
+                                    {format!("Show {}", lane.1)}
+                                </button>
+                            </For>
+                        </div>
+                    </Show>
                 </div>
             </div>
             {move || inventory.get().map(|inventory| view! {
@@ -1838,6 +2056,7 @@ mod wasm_tests {
 
     fn agent(id: &str, name: &str, project: &str, created_at_ms: u64) -> AgentInfo {
         AgentInfo {
+            owner: None,
             tyde_permissions: Default::default(),
             host_id: HOST.to_owned(),
             agent_id: AgentId(id.to_owned()),
@@ -2329,6 +2548,157 @@ mod wasm_tests {
             .into_iter()
             .find(|button| text(button) == label)
             .unwrap_or_else(|| panic!("header has no {label} button"))
+    }
+
+    fn profile_commands() -> Vec<protocol::ProfileCommandPayload> {
+        sent_frames()
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::ProfileCommand)
+            .map(|frame| frame.parse_payload().unwrap())
+            .collect()
+    }
+
+    /// The board shows one person's cards, keeps a card above their nested one,
+    /// and hides lanes and projects for that person alone.
+    #[wasm_bindgen_test]
+    async fn board_follows_the_person_this_device_joined() {
+        use protocol::{
+            PeopleFilter, Profile, ProfileColor, ProfileCommandPayload, ProfileId,
+            ProfileMembership, ProfileView, ProfilesState,
+        };
+        install_frame_capture();
+        let container = make_container();
+        let state = seed();
+        let id = |name: &str| ProfileId(name.to_owned());
+        state.agents.update(|agents| {
+            agents[0].owner = Some(id("Ana"));
+            agents[1].owner = Some(id("Ana"));
+            agents[2].owner = Some(id("Ben"));
+        });
+        state.agent_awaiting_user.update(|awaiting| {
+            awaiting.insert(AgentId("child".to_owned()));
+        });
+        let mounted = state.clone();
+        let _handle = mount_to(container.clone(), move || {
+            provide_context(mounted.clone());
+            view! { <ProjectPage host_id=HOST.to_owned() project_id=page_id() /> }
+        });
+        let mut host = HostFrames { state, seq: 0 };
+        host.board(&board_state(
+            1,
+            vec![
+                board_lane("active", "Active", 0),
+                board_lane("done", "Done", 1),
+            ],
+            vec![
+                (
+                    board_card("older", "Older card", in_lane("active"), 1, vec![]),
+                    live("older"),
+                ),
+                (
+                    board_card("child", "Nested card", in_card("older"), 1, vec![]),
+                    live("child"),
+                ),
+                (
+                    board_card("newer", "Workbench card", in_lane("active"), 1, vec![]),
+                    live("newer"),
+                ),
+            ],
+        ))
+        .await;
+        let titles = || {
+            elements(&container, ".pp-card-title")
+                .iter()
+                .map(text)
+                .collect::<Vec<_>>()
+        };
+        let everyone = titles();
+        assert_eq!(everyone.len(), 3);
+        assert!(
+            text(&card_el(&container, "Nested card")).contains("Needs your answer")
+                && elements(&container, "[aria-label='People'] button").is_empty()
+                && elements(&container, "[aria-label='Hide Active']").is_empty(),
+            "a device that joined nobody keeps the plain board"
+        );
+
+        let mut people = ProfilesState {
+            profiles: ["Ana", "Ben"]
+                .map(|name| Profile {
+                    id: id(name),
+                    name: name.to_owned(),
+                    color: ProfileColor::Blue,
+                    devices: Vec::new(),
+                })
+                .to_vec(),
+            membership: Some(ProfileMembership {
+                profile_id: id("Ana"),
+                view: ProfileView::default(),
+            }),
+            ..Default::default()
+        };
+        host.send(FrameKind::ProfilesState, &people).await;
+        assert_eq!(titles(), everyone);
+        let nested = card_el(&container, "Nested card");
+        assert!(
+            text(&nested).contains("Waiting for Ben")
+                && nested.query_selector("[title='Ben']").unwrap().is_some(),
+            "another person's card names them"
+        );
+
+        people.membership.as_mut().unwrap().view.people = PeopleFilter::Person {
+            profile_id: id("Ben"),
+        };
+        host.send(FrameKind::ProfilesState, &people).await;
+        assert_eq!(titles(), ["Older card", "Nested card"]);
+        assert!(
+            text(&lane(&container, "Active")).starts_with("Active2"),
+            "the lane counts what it shows"
+        );
+
+        click(
+            &container
+                .query_selector("[aria-label='Hide Done']")
+                .unwrap()
+                .unwrap(),
+        );
+        settled_commands(&host.state).await;
+        let hidden = HiddenLane {
+            project_id: page_id(),
+            lane_id: BoardLaneId("done".to_owned()),
+        };
+        assert_eq!(
+            profile_commands(),
+            [ProfileCommandPayload::SetView {
+                update: ProfileViewUpdate::SetLaneHidden {
+                    lane: hidden.clone(),
+                    hidden: true
+                }
+            }]
+        );
+        people.membership.as_mut().unwrap().view.hidden_lanes = vec![hidden];
+        host.send(FrameKind::ProfilesState, &people).await;
+        assert!(
+            container
+                .query_selector("section[aria-label='Done']")
+                .unwrap()
+                .is_none()
+                && elements(&container, "button")
+                    .iter()
+                    .any(|button| text(button) == "Show Done"),
+            "a hidden lane leaves a way back"
+        );
+        choose_project_setting(&container, "Hide project").await;
+        settled_commands(&host.state).await;
+        assert_eq!(
+            profile_commands().last(),
+            Some(&ProfileCommandPayload::SetView {
+                update: ProfileViewUpdate::SetProjectHidden {
+                    project_id: page_id(),
+                    hidden: true
+                }
+            })
+        );
+        container.remove();
     }
 
     #[wasm_bindgen_test]
