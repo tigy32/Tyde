@@ -42,19 +42,11 @@ pub fn ProjectBoard(target: ActiveProjectRef) -> impl IntoView {
     let subscription_project = project.clone();
     let connection_state = state.clone();
     let connection_host = host.clone();
-    let connection = Memo::new(move |_| {
-        (
-            connection_state
-                .host_streams
-                .with(|streams| streams.get(&connection_host).cloned()),
-            connection_state
-                .bootstrapped_host_streams
-                .with(|streams| streams.get(&connection_host).cloned()),
-        )
-    });
+    let connection = Memo::new(move |_| connection_state.live_host_stream(&connection_host));
     Effect::new(move |_| {
-        let (stream, ready) = connection.get();
-        if stream.is_some() && stream == ready {
+        if connection.get().is_some() {
+            // Whatever failed on the previous connection no longer applies.
+            error.set(None);
             send(
                 subscription_state.clone(),
                 subscription_host.clone(),
@@ -557,4 +549,164 @@ fn move_options(
                 .map(|parent| { let id = parent.id.clone(); view! { <button class="project-sheet-row" on:click=move |_| action.run(BoardDestination::Parent { card_id: id.clone() })>{parent.title.clone()}</button> }}).collect_view()}
         })}
     }.into_any()
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod wasm_tests {
+    use super::*;
+    use crate::state::ConnectionStatus;
+    use protocol::{Envelope, FrameKind, StreamPath};
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_test::*;
+    use web_sys::HtmlElement;
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    async fn next_tick() {
+        let promise = js_sys::Promise::new(&mut |resolve, _| {
+            web_sys::window()
+                .unwrap()
+                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0)
+                .unwrap();
+        });
+        wasm_bindgen_futures::JsFuture::from(promise).await.unwrap();
+    }
+
+    /// A board opened while its host reconnects waits for the new connection,
+    /// and a move that failed meanwhile stops being reported once it is live.
+    #[wasm_bindgen_test]
+    async fn board_opened_while_reconnecting_recovers_without_a_stale_error() {
+        let host = LocalHostId("board-reconnect".into());
+        let project_id = protocol::ProjectId("board-reconnect-project".into());
+        let state = AppState::new();
+        let connect = |status: ConnectionStatus, stream: &str| {
+            let stream = StreamPath(stream.into());
+            state.host_streams.update(|streams| {
+                streams.insert(host.clone(), stream.clone());
+            });
+            state.bootstrapped_host_streams.update(|streams| {
+                streams.insert(host.clone(), stream);
+            });
+            state.connection_statuses.update(|statuses| {
+                statuses.insert(host.clone(), status);
+            });
+        };
+        connect(ConnectionStatus::Connecting, "/host/board-lost");
+        let card = BoardCard {
+            id: BoardCardId("card".into()),
+            agent_id: protocol::AgentId("agent".into()),
+            session_id: None,
+            retained: true,
+            title: "Kept card".into(),
+            location: BoardLocation::Lane {
+                project_id: project_id.clone(),
+                lane_id: BoardLaneId("Active".into()),
+            },
+            position: 0,
+            version: 1,
+            history: vec![],
+        };
+        state.boards.update(|boards| {
+            boards.insert(
+                (host.clone(), project_id.clone()),
+                BoardStatePayload {
+                    project_id: project_id.clone(),
+                    version: 1,
+                    customized: false,
+                    live_agents: vec![],
+                    lanes: ["Active", "Done"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(position, name)| protocol::BoardLane {
+                            id: BoardLaneId(name.into()),
+                            name: name.into(),
+                            position: position as u64,
+                            instructions: None,
+                            keep_working: false,
+                        })
+                        .collect(),
+                    navigation: vec![protocol::BoardCardNavigation {
+                        card_id: card.id.clone(),
+                        target: BoardNavigationTarget::Unavailable,
+                    }],
+                    cards: vec![card],
+                },
+            );
+        });
+        let lost = crate::bridge::test_reject_sends();
+        let container: HtmlElement = web_sys::window()
+            .unwrap()
+            .document()
+            .unwrap()
+            .create_element("div")
+            .unwrap()
+            .unchecked_into();
+        web_sys::window()
+            .unwrap()
+            .document()
+            .unwrap()
+            .body()
+            .unwrap()
+            .append_child(&container)
+            .unwrap();
+        let mounted = state.clone();
+        let target = ActiveProjectRef {
+            local_host_id: host.clone(),
+            project_id,
+        };
+        let handle = leptos::mount::mount_to(container.clone(), move || {
+            provide_context(mounted);
+            view! { <ProjectBoard target=target /> }
+        });
+        let alert = || {
+            container
+                .query_selector("[role='alert']")
+                .unwrap()
+                .and_then(|alert| alert.text_content())
+        };
+        next_tick().await;
+        next_tick().await;
+        assert!(container.text_content().unwrap().contains("Kept card"));
+        assert_eq!(
+            alert(),
+            None,
+            "opening a board mid-reconnect must not fail against the lost connection"
+        );
+
+        container
+            .query_selector("button[aria-label='Move Kept card']")
+            .unwrap()
+            .unwrap()
+            .unchecked_into::<HtmlElement>()
+            .click();
+        next_tick().await;
+        container
+            .query_selector(".project-sheet-list button")
+            .unwrap()
+            .unwrap()
+            .unchecked_into::<HtmlElement>()
+            .click();
+        next_tick().await;
+        next_tick().await;
+        assert!(alert().is_some(), "a move that was not sent is reported");
+
+        drop(lost);
+        let _live = crate::bridge::test_capture_sends();
+        connect(ConnectionStatus::Connected, "/host/board-live");
+        next_tick().await;
+        next_tick().await;
+        assert_eq!(alert(), None, "reconnecting removes the disconnected error");
+        let reads = crate::bridge::test_sent_lines()
+            .iter()
+            .map(|line| serde_json::from_str::<Envelope>(line).unwrap())
+            .filter(|frame| {
+                frame.kind == FrameKind::BoardCommand
+                    && frame.stream.0 == "/host/board-live"
+                    && matches!(frame.parse_payload(), Ok(BoardCommandPayload::Read(_)))
+            })
+            .count();
+        assert_eq!(reads, 1, "the new connection refreshes the open board");
+        drop(handle);
+        container.remove();
+    }
 }

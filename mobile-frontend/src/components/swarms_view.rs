@@ -190,19 +190,12 @@ fn SwarmConversation(host: LocalHostId, swarm_id: SwarmId, on_back: Callback<()>
             }
         }),
     );
-    let connection = Memo::new(move |_| {
-        let (host, _) = target.get_value();
-        let connected = state
-            .connection_statuses
-            .with(|m| m.get(&host) == Some(&crate::state::ConnectionStatus::Connected));
-        let bootstrapped = state
-            .bootstrapped_host_streams
-            .with(|m| m.get(&host).cloned());
-        let current = state.host_streams.with(|m| m.get(&host).cloned());
-        if connected && bootstrapped == current {
-            bootstrapped
-        } else {
-            None
+    let connection_state = state.clone();
+    let connection = Memo::new(move |_| connection_state.live_host_stream(&target.get_value().0));
+    Effect::new(move |_| {
+        if connection.get().is_some() {
+            // Whatever failed on the previous connection no longer applies.
+            error.set(None);
         }
     });
     Effect::new(move |_| {
@@ -574,18 +567,10 @@ fn SwarmSharedImage(
     });
     Effect::new(move |_| {
         let (host, _) = target.get_value();
-        let Some(stream) = state
-            .bootstrapped_host_streams
-            .with(|streams| streams.get(&host).cloned())
-        else {
+        let Some(stream) = state.live_host_stream(&host) else {
             return;
         };
-        if state
-            .host_streams
-            .with(|streams| streams.get(&host).cloned())
-            != Some(stream.clone())
-            || requested.get_untracked().as_ref() == Some(&stream)
-        {
+        if requested.get_untracked().as_ref() == Some(&stream) {
             return;
         }
         requested.set(Some(stream));
@@ -1764,6 +1749,19 @@ pub(crate) mod wasm_tests {
             m.insert(host.clone(), crate::state::ConnectionStatus::Bootstrapping);
         });
         tick().await;
+        let command_error = || {
+            container
+                .text_content()
+                .unwrap()
+                .contains(&crate::bridge::SendRejected::ConnectionClosed.to_string())
+        };
+        let lost = crate::bridge::test_reject_sends();
+        element(&container, "swarm-pause-resume").click();
+        tick().await;
+        tick().await;
+        assert!(command_error(), "a command that was not sent is reported");
+        drop(lost);
+        let _sends = crate::bridge::test_capture_sends();
         let reads_before = commands()
             .iter()
             .filter(|c| matches!(c, SwarmCommandPayload::ReadBoard { .. }))
@@ -1780,6 +1778,10 @@ pub(crate) mod wasm_tests {
                 .count()
                 > reads_before,
             "reconnected open conversation reloads canonical board state"
+        );
+        assert!(
+            !command_error(),
+            "reconnecting removes the error from the lost connection"
         );
         let mut recovered_page = empty_page(&swarm, SwarmBoard::Briefing);
         recovered_page.posts = vec![recovered];
@@ -1860,7 +1862,21 @@ pub(crate) mod wasm_tests {
             &SwarmPostNotifyPayload { post: link_source },
         );
         tick().await;
+        let set_status = |status| {
+            state.connection_statuses.update(|m| {
+                m.insert(host.clone(), status);
+            });
+        };
+        set_status(crate::state::ConnectionStatus::Connecting);
         element(&container, "swarm-thread").click();
+        tick().await;
+        assert!(
+            !commands()
+                .iter()
+                .any(|command| matches!(command, SwarmCommandPayload::ReadImage { .. })),
+            "a shared image waits for the connection instead of failing against the lost one"
+        );
+        set_status(crate::state::ConnectionStatus::Connected);
         tick().await;
         assert!(commands().iter().any(|command| matches!(command, SwarmCommandPayload::ReadImage { swarm_id, image_id } if *swarm_id == swarm.id && *image_id == shared_image.id)));
         emit(&state, &host, &mut seq, FrameKind::SwarmImageNotify, &protocol::SwarmImageNotifyPayload { swarm_id: swarm.id.clone(), image_id: shared_image.id.clone(), outcome: protocol::SwarmImageOutcome::Ready { image: shared_image.clone(), data: Some(protocol::ImageData { media_type: "image/png".into(), data: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAIAAADkharWAAAAFUlEQVR4nGPg3fKVJMQwqmFUA3YEAK1USJCnamHcAAAAAElFTkSuQmCC".into() }) } });

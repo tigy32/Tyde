@@ -2386,6 +2386,18 @@ impl AppState {
             && self.host_connection_status(host) != ConnectionStatus::Connected
     }
 
+    /// The stream `host` can be asked for data on, or `None` until it is
+    /// connected. A reconnecting host still holds its lost stream, so matching
+    /// streams alone do not mean a request can be delivered.
+    pub fn live_host_stream(&self, host: &LocalHostId) -> Option<StreamPath> {
+        if self.host_connection_status(host) != ConnectionStatus::Connected
+            || !self.host_bootstrap_applied_for_current_stream(host)
+        {
+            return None;
+        }
+        self.host_streams.with(|streams| streams.get(host).cloned())
+    }
+
     /// True while the active host is connecting/connected but its
     /// `HostBootstrap` snapshot for the active host stream (the source of the
     /// agent + session lists) hasn't been applied yet. Returns false once the
