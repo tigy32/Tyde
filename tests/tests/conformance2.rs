@@ -19,8 +19,8 @@ use protocol::{
 };
 use serde_json::Value;
 use server::backend::{
-    Backend, BackendExecutionTarget, BackendSessionRelocation, SendOutcome, SteerOutcome,
-    TokenUsageTrackingMode,
+    Backend, BackendExecutionTarget, BackendSessionRelocation, InterruptAndSendOutcome,
+    SendOutcome, SteerOutcome, TokenUsageTrackingMode,
 };
 use tyde_agent_adapter::BackendCapability;
 use uuid::Uuid;
@@ -6827,6 +6827,216 @@ async fn real_interrupt_after_background_response<B: Backend>(host: &mut Harness
     assert_universal_contract(&[launched, follow_up]);
 }
 
+/// Cancel-and-send while the provider already holds a finished background
+/// command's notice: the new message is answered first, not the notice.
+async fn real_interrupt_and_send_outranks_finished_background_task<B: Backend>(
+    host: &mut Harness<B>,
+) {
+    const RELEASE_FIFO: &str = "notice-release.fifo";
+    const STARTED_FIFO: &str = "notice-started.fifo";
+    const HOLD_FIFO: &str = "notice-hold.fifo";
+    const ANSWER: &str = "TYDE_REPLACEMENT_ANSWER";
+    let workspace = host.workspace().to_path_buf();
+    let open = |name: &str| {
+        let path = workspace.join(name);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("create command handshake");
+        assert!(status.success(), "create command handshake");
+        let mut options = tokio::net::unix::pipe::OpenOptions::new();
+        options.read_write(true);
+        (options, path)
+    };
+    // Each end is held open both ways, so neither side blocks on the other.
+    let (options, path) = open(RELEASE_FIFO);
+    let release = options.open_sender(path).expect("open release handshake");
+    let (options, path) = open(STARTED_FIFO);
+    let started = options.open_receiver(path).expect("open start handshake");
+    let (options, path) = open(HOLD_FIFO);
+    let _hold = options.open_sender(path).expect("open hold handshake");
+
+    let background = format!(
+        "head -n 1 {}; echo {BG_OUTPUT_MARKER}",
+        workspace.join(RELEASE_FIFO).display()
+    );
+    let foreground = format!(
+        "echo started > {}; head -n 1 {}",
+        workspace.join(STARTED_FIFO).display(),
+        workspace.join(HOLD_FIFO).display()
+    );
+    let launch = match host.backend() {
+        BackendKind::Codex => format!(
+            "Run this exact shell command as an ordinary foreground command, without `&`, \
+             `nohup` or a detached subshell, with yield_time_ms=1000 so it keeps running in its \
+             session: {background}"
+        ),
+        BackendKind::Hermes => format!(
+            "Call terminal with background=true and notify=true, both the JSON boolean true, and \
+             this exact command: {background}"
+        ),
+        _ => format!(
+            "Start this exact shell command in the background, so that you are notified when it \
+             finishes: {background}"
+        ),
+    };
+    let prompt = format!(
+        "{launch}\nOnce it has started, and in this same turn, run this second exact shell \
+         command once in the foreground and wait for it to exit: {foreground}\nBoth block until \
+         someone else releases them; that is expected. Never cancel, poll, repeat or read the \
+         first command. If you are notified that the first command finished, reply with exactly \
+         TYDE_NOTICE_SEEN."
+    );
+    let agent = spawn_agent(host, &prompt).await;
+    let mut turn = host.turn(&prompt);
+    loop {
+        tokio::select! {
+            ready = started.readable() => {
+                ready.expect("read the foreground command's start");
+                break;
+            }
+            event = host.next_chat_unbounded() => {
+                assert!(
+                    !matches!(event, ChatEvent::TypingStatusChanged(false)),
+                    "the turn ended before its foreground command was running"
+                );
+                turn.push_event(event);
+            }
+        }
+    }
+    release.writable().await.expect("release handshake");
+    release
+        .try_write(b"release\n")
+        .expect("release the background command");
+    loop {
+        let event = host.next_chat_unbounded().await;
+        assert!(
+            !matches!(event, ChatEvent::TypingStatusChanged(false)),
+            "the turn ended while its foreground command was held"
+        );
+        let finished = matches!(&event, ChatEvent::ToolExecutionCompleted(completion)
+            if matches!(&completion.outcome, ToolExecutionOutcome::Succeeded {
+                result: ToolExecutionResult::RunCommand { stdout, .. }
+            } if stdout.contains(BG_OUTPUT_MARKER)));
+        turn.push_event(event);
+        if finished {
+            break;
+        }
+    }
+
+    // A message still unread when the turn is replaced goes with that turn.
+    let dropped = host
+        .backend_ref()
+        .steer(user_message("Also reply with exactly TYDE_DROPPED_STEER."))
+        .await;
+    assert!(
+        matches!(
+            dropped,
+            server::backend::SteerOutcome::Accepted | server::backend::SteerOutcome::Unsupported(_)
+        ),
+        "{:?}: a running turn refused a steer: {dropped:?}",
+        host.backend()
+    );
+
+    let message = format!("Reply with exactly {ANSWER} and nothing else. Do not use any tool.");
+    let mut unsent = match host
+        .backend_ref()
+        .interrupt_and_send(user_message(&message))
+        .await
+    {
+        InterruptAndSendOutcome::Started => None,
+        InterruptAndSendOutcome::Interrupted(payload) => {
+            assert!(payload.message == message, "the message came back changed");
+            Some(payload)
+        }
+        InterruptAndSendOutcome::Refused(_) => panic!("backend refused to replace the turn"),
+        InterruptAndSendOutcome::Closed => panic!("backend closed while replacing the turn"),
+    };
+    let mut cancellations = 0;
+    let mut stopped = false;
+    let mut seen = 0;
+    let mut answered = false;
+    loop {
+        let event = host.next_chat_unbounded().await;
+        turn.push_event(event.clone());
+        match event {
+            ChatEvent::OperationCancelled(_) => cancellations += 1,
+            ChatEvent::TypingStatusChanged(false) if answered => break,
+            ChatEvent::TypingStatusChanged(false) if cancellations > 0 => {
+                stopped = true;
+                if let Some(payload) = unsent.take()
+                    && let SendOutcome::Busy(protocol::AgentInput::SendMessage(payload)) =
+                        try_deliver_message(host, &agent, payload, false).await
+                {
+                    unsent = Some(payload);
+                }
+            }
+            ChatEvent::MessageAdded(added)
+                if matches!(added.sender, MessageSender::User) && added.content == message =>
+            {
+                assert!(stopped, "the message appeared inside the interrupted turn");
+                seen += 1;
+            }
+            ChatEvent::StreamEnd(end) if stopped && !end.message.content.trim().is_empty() => {
+                assert!(
+                    seen == 1 && end.message.content.contains(ANSWER),
+                    "{}: something other than the new message was answered first \
+                     (message_seen={seen}, notice_reply={})",
+                    turn.label(),
+                    end.message.content.contains("TYDE_NOTICE_SEEN")
+                );
+                answered = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(cancellations, 1, "one turn was interrupted once");
+    assert_eq!(seen, 1, "the new message is shown once");
+
+    let follow_up_prompt =
+        "Reply with exactly TYDE_AFTER_REPLACEMENT and nothing else. Do not use any tool.";
+    let mut follow_up = host.turn(follow_up_prompt);
+    let mut unsent = Some(user_message(follow_up_prompt));
+    let mut answered = false;
+    while !answered {
+        // The provider may already be answering the notice it held back; it then
+        // hands the message back, to be sent when that turn ends.
+        if let Some(payload) = unsent.take() {
+            match try_deliver_message(host, &agent, payload, false).await {
+                SendOutcome::Accepted => {}
+                SendOutcome::Busy(protocol::AgentInput::SendMessage(payload)) => {
+                    assert!(
+                        payload.message == follow_up_prompt,
+                        "the message came back changed"
+                    );
+                    unsent = Some(payload);
+                }
+                _ => panic!("backend refused a message after replacing a turn"),
+            }
+        }
+        loop {
+            let event = host.next_chat_unbounded().await;
+            answered |= matches!(&event, ChatEvent::StreamEnd(end)
+                if end.message.content.contains("TYDE_AFTER_REPLACEMENT"));
+            let idle = matches!(event, ChatEvent::TypingStatusChanged(false));
+            follow_up.push_event(event);
+            if idle {
+                break;
+            }
+        }
+    }
+    for transcript in [&turn, &follow_up] {
+        assert!(
+            !transcript
+                .assistant_messages()
+                .any(|message| message.content.contains("TYDE_DROPPED_STEER")),
+            "{}: a message sent to the replaced turn was still answered",
+            transcript.label()
+        );
+    }
+    assert_no_error_message(&follow_up.label(), follow_up.events());
+}
+
 async fn real_running_command_survives_response_retry<B: Backend>(host: &mut Harness<B>) {
     if !real_stream_disconnect_child(host).await {
         return;
@@ -10093,6 +10303,14 @@ conformance2_scenario!(
 conformance2_scenario!(real_input_origins, []);
 conformance2_scenario!(
     real_interrupt_after_background_response,
+    [
+        BackendCapability::Interrupt,
+        BackendCapability::BackgroundTasks,
+        BackendCapability::InterruptPreservesBackgroundTasks,
+    ]
+);
+conformance2_scenario!(
+    real_interrupt_and_send_outranks_finished_background_task,
     [
         BackendCapability::Interrupt,
         BackendCapability::BackgroundTasks,

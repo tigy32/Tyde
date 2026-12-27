@@ -40,10 +40,11 @@ use crate::backend::{
     BackendCompactionUnavailableReason, BackendCompactionUserFocus,
     BackendCompactionUserFocusProvenance, BackendDiscoveryError, BackendEvent,
     BackendObservedCompaction, BackendSession, BackendSpawnConfig, BackendStartupError,
-    CancelBackgroundTaskOutcome, EventStream, PostCompactionTokenCount, SendOutcome,
-    StartupMcpServer, StartupMcpTransport, SteerOutcome, backend_fork_unsupported_message,
-    normalize_mcp_call_tool_result, render_combined_spawn_instructions,
-    resolve_settings as resolve_backend_settings, tyde_owned_no_root_cwd,
+    CancelBackgroundTaskOutcome, EventStream, InterruptAndSendOutcome, PostCompactionTokenCount,
+    SendOutcome, StartupMcpServer, StartupMcpTransport, SteerOutcome,
+    backend_fork_unsupported_message, normalize_mcp_call_tool_result,
+    render_combined_spawn_instructions, resolve_settings as resolve_backend_settings,
+    tyde_owned_no_root_cwd,
 };
 use crate::mcp_bridge::{
     BridgeDescriptor, BridgeServerConfig, BridgeTransport, DESCRIPTOR_ENV, DESCRIPTOR_FILE_NAME,
@@ -703,6 +704,8 @@ def _tyde_notif_claim_turn(session):
     sid = session["_tyde_control_session_id"]
     with _tyde_admission_lock(session):
         with _tyde_message_condition:
+            if session.get("_tyde_replacement_pending"):
+                return False  # The poller keeps its event and asks again.
             control = _tyde_turn_controls.get(sid)
             if control is not None and (not control.settled or control.interrupting):
                 return False
@@ -799,6 +802,10 @@ def _tyde_interrupt(rid, params):
         return _tyde_original_interrupt(rid, params)
     expected = params.get("_tyde_expected_generation")
     with _tyde_message_condition:
+        if params.get("_tyde_replacement_pending"):
+            # A user message follows this interrupt. Native notices would
+            # otherwise claim the idle session first and be answered instead.
+            session["_tyde_replacement_pending"] = True
         while True:
             control = _tyde_turn_controls.get(sid)
             if expected is not None:
@@ -855,6 +862,15 @@ def _tyde_interrupt(rid, params):
     return response
 
 _tyde_gateway_server._methods["session.interrupt"] = _tyde_interrupt
+
+def _tyde_replacement_done(rid, params):
+    session = _tyde_gateway_server._sessions.get(params.get("session_id"))
+    if session is not None:
+        with _tyde_message_condition:
+            session["_tyde_replacement_pending"] = False
+    return _tyde_gateway_server._ok(rid, {})
+
+_tyde_gateway_server._methods["tyde.replacement.done"] = _tyde_replacement_done
 # Waiting for the worker must not stall the RPC reader.
 _tyde_gateway_server._LONG_HANDLERS = _tyde_gateway_server._LONG_HANDLERS | {"session.interrupt"}
 
@@ -997,6 +1013,10 @@ enum HermesBackendCommand {
         oneshot::Sender<Result<(), String>>,
     ),
     Interrupt(oneshot::Sender<bool>),
+    InterruptAndSend(
+        protocol::SendMessagePayload,
+        oneshot::Sender<InterruptAndSendOutcome>,
+    ),
     CancelBackgroundTask {
         tool_call_id: String,
         reply: oneshot::Sender<CancelBackgroundTaskOutcome>,
@@ -2163,6 +2183,25 @@ impl Backend for HermesBackend {
         }
     }
 
+    fn opens_replacement_turns(&self) -> bool {
+        true
+    }
+
+    async fn interrupt_and_send(
+        &self,
+        payload: protocol::SendMessagePayload,
+    ) -> InterruptAndSendOutcome {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .command_tx
+            .send(HermesBackendCommand::InterruptAndSend(payload, reply_tx))
+            .is_err()
+        {
+            return InterruptAndSendOutcome::Closed;
+        }
+        reply_rx.await.unwrap_or(InterruptAndSendOutcome::Closed)
+    }
+
     async fn cancel_background_task(&self, tool_call_id: &str) -> CancelBackgroundTaskOutcome {
         let (reply, reply_rx) = oneshot::channel();
         if self
@@ -3220,8 +3259,14 @@ impl HermesSessionActor {
                             let _ = reply.send(result);
                         }
                         HermesBackendCommand::Interrupt(reply) => {
-                            let ok = self.handle_interrupt().await;
+                            let ok = self.handle_interrupt(false).await.is_ok();
                             let _ = reply.send(ok);
+                        }
+                        HermesBackendCommand::InterruptAndSend(payload, reply) => {
+                            let outcome = self.handle_interrupt_and_send(payload).await;
+                            let closed = matches!(outcome, InterruptAndSendOutcome::Closed);
+                            let _ = reply.send(outcome);
+                            if closed { break; }
                         }
                         HermesBackendCommand::CancelBackgroundTask {
                             tool_call_id,
@@ -3244,7 +3289,7 @@ impl HermesSessionActor {
                                     "TYDE HERMES SHUTDOWN settling active provider turn before session close"
                                 );
                                 self.mapper.closing = true;
-                                let _ = self.handle_interrupt().await;
+                                let _ = self.handle_interrupt(false).await;
                             }
                             self.stop_owned_background_work().await;
                             let _ = reply.send(());
@@ -3984,13 +4029,50 @@ impl HermesSessionActor {
         Ok(())
     }
 
-    async fn handle_interrupt(&mut self) -> bool {
+    /// Interrupt the running turn and submit `payload` before Hermes may start
+    /// a turn for its own waiting notices.
+    async fn handle_interrupt_and_send(
+        &mut self,
+        payload: protocol::SendMessagePayload,
+    ) -> InterruptAndSendOutcome {
+        let outcome = match self.handle_interrupt(true).await {
+            Err(()) => InterruptAndSendOutcome::Refused(payload),
+            // The turn ended by itself, so there is no cancellation to follow.
+            Ok(false) => InterruptAndSendOutcome::Interrupted(payload),
+            Ok(true) => match self.handle_send_message(payload).await {
+                SendOutcome::Accepted => InterruptAndSendOutcome::Started,
+                SendOutcome::Busy(AgentInput::SendMessage(payload)) => {
+                    InterruptAndSendOutcome::Interrupted(payload)
+                }
+                SendOutcome::Busy(_) | SendOutcome::Closed => {
+                    return InterruptAndSendOutcome::Closed;
+                }
+            },
+        };
+        if let Err(error) = self
+            .gateway
+            .request_to_completion(
+                "tyde.replacement.done",
+                json!({ "session_id": self.live_session_id }),
+            )
+            .await
+        {
+            self.emit_error(format!(
+                "Hermes could not resume its background notices: {error}"
+            ));
+        }
+        outcome
+    }
+
+    /// Returns whether a running turn was cancelled, or `Err` when Hermes did
+    /// not confirm the interrupt.
+    async fn handle_interrupt(&mut self, replacement_pending: bool) -> Result<bool, ()> {
         let expected_generation = self.mapper.current_turn_generation;
         let result = self
             .gateway
             .request_to_completion(
                 "session.interrupt",
-                json!({ "session_id": self.live_session_id, "_tyde_expected_generation": expected_generation }),
+                json!({ "session_id": self.live_session_id, "_tyde_expected_generation": expected_generation, "_tyde_replacement_pending": replacement_pending }),
             )
             .await;
         let request_id = match result {
@@ -3998,19 +4080,19 @@ impl HermesSessionActor {
                 Some(id) => id,
                 None => {
                     self.emit_error("Hermes interrupt has no native settlement receipt");
-                    return false;
+                    return Err(());
                 }
             },
             Err(err) => {
                 self.emit_error(format!("Hermes session.interrupt failed: {err}"));
-                return false;
+                return Err(());
             }
         };
         let mut cancelled = false;
         loop {
             let Some(event) = self.gateway_events_rx.recv().await else {
                 self.emit_error("Hermes closed before its native interrupt settlement");
-                return false;
+                return Err(());
             };
             if let HermesGatewayEvent::Event {
                 event_type,
@@ -4026,7 +4108,7 @@ impl HermesSessionActor {
                         != Some(request_id)
                     {
                         self.emit_error("Hermes interrupt settlement does not match its request");
-                        return false;
+                        return Err(());
                     }
                     break;
                 }
@@ -4045,7 +4127,7 @@ impl HermesSessionActor {
                     });
             }
             if !self.handle_gateway_event(event).await {
-                return false;
+                return Err(());
             }
         }
         if !cancelled
@@ -4055,8 +4137,9 @@ impl HermesSessionActor {
             for event in self.mapper.cancel_events("Operation cancelled") {
                 self.emit(event);
             }
+            cancelled = true;
         }
-        true
+        Ok(cancelled)
     }
 
     /// Kill one background process and close its card as cancelled.

@@ -3,9 +3,15 @@ use std::pin::Pin;
 use protocol::AgentInput;
 use tyde_process_env::launch::ExecutionScope;
 
-use super::{Backend, SendOutcome, WorkspaceRelocationError};
+use super::{Backend, InterruptAndSendOutcome, SendOutcome, WorkspaceRelocationError};
 
 pub(crate) type BackendHandle = Box<dyn BackendSender>;
+
+/// Account for a message whose own turn the backend is about to report.
+pub(crate) fn note_accepted_submission(accounting: &mut protocol::TaskUsageAccounting) {
+    accounting.generation = accounting.generation.saturating_add(1);
+    accounting.pending_submission = true;
+}
 
 /// Type-erased backend handle for agent input and acknowledged settings edits.
 pub(crate) trait BackendSender: Send + Sync + 'static {
@@ -41,8 +47,7 @@ pub(crate) trait BackendSender: Send + Sync + 'static {
             let starts_request = matches!(&input, AgentInput::SendMessage(message) if message.tool_response.is_none());
             let outcome = self.send_with_outcome(input).await;
             if starts_request && matches!(outcome, SendOutcome::Accepted) {
-                accounting.generation = accounting.generation.saturating_add(1);
-                accounting.pending_submission = true;
+                note_accepted_submission(accounting);
             }
             outcome
         })
@@ -56,6 +61,11 @@ pub(crate) trait BackendSender: Send + Sync + 'static {
         payload: protocol::SendMessagePayload,
     ) -> Pin<Box<dyn std::future::Future<Output = crate::backend::SteerOutcome> + Send + 'a>>;
     fn interrupt<'a>(&'a self) -> Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+    fn opens_replacement_turns(&self) -> bool;
+    fn interrupt_and_send<'a>(
+        &'a self,
+        payload: protocol::SendMessagePayload,
+    ) -> Pin<Box<dyn std::future::Future<Output = InterruptAndSendOutcome> + Send + 'a>>;
     fn cancel_background_task<'a>(
         &'a self,
         tool_call_id: &'a str,
@@ -151,6 +161,17 @@ impl BackendSender for ScopedBackendHandle {
 
     fn interrupt<'a>(&'a self) -> Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         in_scope(&self.scope, self.inner.interrupt())
+    }
+
+    fn opens_replacement_turns(&self) -> bool {
+        self.inner.opens_replacement_turns()
+    }
+
+    fn interrupt_and_send<'a>(
+        &'a self,
+        payload: protocol::SendMessagePayload,
+    ) -> Pin<Box<dyn std::future::Future<Output = InterruptAndSendOutcome> + Send + 'a>> {
+        in_scope(&self.scope, self.inner.interrupt_and_send(payload))
     }
 
     fn cancel_background_task<'a>(
@@ -251,6 +272,24 @@ impl<B: Backend> BackendSender for B {
             tracing::info!(target: "tyde_project_entry_diagnostic", "Backend interrupt called");
             let result = Backend::interrupt(self).await;
             tracing::info!(target: "tyde_project_entry_diagnostic", accepted = result, "Backend interrupt returned");
+            result
+        })
+    }
+
+    fn opens_replacement_turns(&self) -> bool {
+        Backend::opens_replacement_turns(self)
+    }
+
+    fn interrupt_and_send<'a>(
+        &'a self,
+        payload: protocol::SendMessagePayload,
+    ) -> Pin<Box<dyn std::future::Future<Output = InterruptAndSendOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            tracing::info!(target: "tyde_project_entry_diagnostic", "Backend interrupt-and-send called");
+            let result = Backend::interrupt_and_send(self, payload).await;
+            tracing::info!(target: "tyde_project_entry_diagnostic",
+                started = matches!(result, InterruptAndSendOutcome::Started),
+                closed = matches!(result, InterruptAndSendOutcome::Closed), "Backend interrupt-and-send returned");
             result
         })
     }

@@ -125,6 +125,21 @@ turn opens, so team compaction is transiently refused and team messages queue.
   `Backend::interrupt()` path is reused; only its *implementation* changes from
   "kill the child" to "send the control_request". The wire-visible event
   sequence is unchanged (see §6.2).
+- **Cancel-and-send is one write.** The CLI keeps notices of finished
+  background tasks in its own queue and starts on them as soon as an interrupt
+  lands, before a message sent after the interrupt's result can arrive.
+  `Backend::interrupt_and_send()` therefore writes the interrupt and then the
+  message, with `priority: "now"`, back to back; the CLI answers the message
+  first and the notices after it. The replacement's turn opens in the same state
+  transition that closes the interrupted one.
+- Every prompt carries a client-chosen `uuid`, which the CLI lists in the
+  `user_message_uuids` of the frames and `result` that cover it. A
+  `task-notification` result that does not list the running turn's prompt ends
+  only the notice's turn; the user's turn stays open. Messages steered into the
+  turn use the same accounting. Stopping or replacing the turn withdraws each
+  unread one, the prompt included, ahead of the interrupt; one the CLI declines
+  to withdraw moves to the replacement's turn, which stays open until it is
+  answered.
 
 ### 2.4 Session id and resume
 

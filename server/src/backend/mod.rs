@@ -1258,6 +1258,22 @@ pub enum SteerOutcome {
     Closed,
 }
 
+/// Outcome of replacing the running turn via `Backend::interrupt_and_send`.
+#[derive(Debug)]
+pub enum InterruptAndSendOutcome {
+    /// The message's own turn has opened. The event stream already holds the
+    /// interrupted turn's `OperationCancelled`, then the user message, then
+    /// `TypingStatusChanged(true)`, in that order.
+    Started,
+    /// The turn was interrupted but the message was not consumed; send it once
+    /// the backend is idle.
+    Interrupted(protocol::SendMessagePayload),
+    /// The backend cannot interrupt. The turn and the message are untouched.
+    Refused(protocol::SendMessagePayload),
+    /// The backend has terminated; whether it read the message is unknown.
+    Closed,
+}
+
 /// What came of asking a backend to stop one background command.
 ///
 /// The three answers are not interchangeable, and collapsing them to a boolean
@@ -2033,6 +2049,31 @@ pub trait Backend: Send + Sync + 'static {
     /// Returns false if the backend has terminated or does not support
     /// interruption.
     fn interrupt(&self) -> impl std::future::Future<Output = bool> + Send;
+
+    /// Whether `interrupt_and_send` can open the replacement's turn itself.
+    /// Callers must then record the message as possibly delivered beforehand.
+    fn opens_replacement_turns(&self) -> bool {
+        false
+    }
+
+    /// Interrupt the running turn and make `payload` the provider's next input.
+    ///
+    /// Override this, with `opens_replacement_turns`, when the provider can
+    /// start work of its own between an interrupt and a later send: that work
+    /// would answer first, as though no message had been sent. The default
+    /// leaves the send to the caller.
+    fn interrupt_and_send(
+        &self,
+        payload: protocol::SendMessagePayload,
+    ) -> impl std::future::Future<Output = InterruptAndSendOutcome> + Send {
+        async move {
+            if self.interrupt().await {
+                InterruptAndSendOutcome::Interrupted(payload)
+            } else {
+                InterruptAndSendOutcome::Refused(payload)
+            }
+        }
+    }
 
     /// Stop one still-running background command, named by the card it runs on.
     ///

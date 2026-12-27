@@ -70,6 +70,7 @@ pub struct MockScript {
     pub(super) resume_replay: Option<MockResumeReplay>,
     pub(super) resume_launches: VecDeque<MockResumeLaunch>,
     pub(super) mid_turn_steering: bool,
+    pub(super) atomic_replacement: bool,
     pub(super) shutdown_gate: Option<MockGate>,
     pub(super) interrupt_gate: Option<MockGate>,
     pub(super) native_child_idle_gate: Option<MockGate>,
@@ -165,6 +166,13 @@ impl MockScript {
     /// unsupported.
     pub fn with_mid_turn_steering(mut self) -> Self {
         self.mid_turn_steering = true;
+        self
+    }
+
+    /// Take `Backend::interrupt_and_send` as one operation instead of leaving
+    /// the send to the caller.
+    pub fn with_atomic_replacement(mut self) -> Self {
+        self.atomic_replacement = true;
         self
     }
 

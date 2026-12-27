@@ -30,10 +30,10 @@ use crate::backend::{
     Backend, BackendEvent, BackendExecutionMode, BackendExecutionTarget, BackendRestartCancel,
     BackendRestartCommit, BackendRestartDrain, BackendRestartOutcome, BackendRestartRequest,
     BackendRestartSourceEvent, BackendSession, BackendSessionRelocation, BackendSpawnConfig,
-    BackendStartupError, EventStream, RunningBackend, SendOutcome, SteerOutcome,
-    apply_session_settings_update, resolve_backend_session_settings, restart_agent_backend,
-    validate_runtime_session_settings_update, validate_session_settings_values,
-    validate_startup_mcp_configuration, with_backend_type,
+    BackendStartupError, EventStream, InterruptAndSendOutcome, RunningBackend, SendOutcome,
+    SteerOutcome, apply_session_settings_update, resolve_backend_session_settings,
+    restart_agent_backend, validate_runtime_session_settings_update,
+    validate_session_settings_values, validate_startup_mcp_configuration, with_backend_type,
 };
 use crate::host::{
     HostCapacityTx, HostSessionSummaryCountEvent, HostSessionSummaryCountTx,
@@ -427,6 +427,75 @@ struct HeldControlDelivery {
     reply: oneshot::Sender<Result<(), AgentDeliveryFailure>>,
     human: Option<HumanDelivery>,
     release: HeldControlRelease,
+}
+
+/// A message whose turn the backend already opened behind the interrupted one.
+/// It settles when the actor reduces that turn's start; until then the
+/// interrupted turn's own end is still in the event stream.
+struct StartedReplacement {
+    ack: Option<StartedReplacementAck>,
+    review_origin: Option<protocol::ReviewId>,
+    interrupted_turn_ended: bool,
+}
+
+struct StartedReplacementAck {
+    reply: oneshot::Sender<Result<(), AgentDeliveryFailure>>,
+    human: Option<(
+        SessionId,
+        crate::self_improvement::ConfigHandle,
+        protocol::AcceptedHumanInput,
+    )>,
+}
+
+impl StartedReplacement {
+    fn new(ack: Option<StartedReplacementAck>, origin: Option<&MessageOrigin>) -> Self {
+        Self {
+            ack,
+            review_origin: origin.and_then(MessageOrigin::review_id).cloned(),
+            interrupted_turn_ended: false,
+        }
+    }
+}
+
+/// Interrupt the turn for the message at the front of the queue. When `atomic`,
+/// the backend opens that message's turn itself; otherwise the idle drain sends
+/// it. An error says why the message did not replace the turn.
+async fn interrupt_for_queue_front(
+    backend: &dyn crate::backend::handle::BackendSender,
+    admission: QueueAdmission<'_>,
+    started: &mut Option<StartedReplacement>,
+    atomic: bool,
+) -> Result<(), &'static str> {
+    const REFUSED: &str = "agent backend could not interrupt";
+    let QueueAdmission {
+        stream,
+        log,
+        subscribers,
+        queue,
+        status,
+    } = admission;
+    let front = if atomic { queue.pop_front() } else { None };
+    let Some(front) = front else {
+        return backend.interrupt().await.then_some(()).ok_or(REFUSED);
+    };
+    // The backend may read the message before this call returns, so a restart
+    // must not find it queued and send it again.
+    update_queued_messages_snapshot(stream, log, subscribers, queue, status).await;
+    let payload = front.clone().into_send_payload();
+    let result = match backend.interrupt_and_send(payload).await {
+        InterruptAndSendOutcome::Started => {
+            *started = Some(StartedReplacement::new(None, front.origin.as_ref()));
+            return Ok(());
+        }
+        InterruptAndSendOutcome::Closed => {
+            return Err("The backend closed before Tyde could confirm the message was sent.");
+        }
+        InterruptAndSendOutcome::Interrupted(_) => Ok(()),
+        InterruptAndSendOutcome::Refused(_) => Err(REFUSED),
+    };
+    queue.push_front(front);
+    update_queued_messages_snapshot(stream, log, subscribers, queue, status).await;
+    result
 }
 
 fn hold_agent_control(
@@ -4735,6 +4804,7 @@ pub(crate) fn spawn_agent_actor(
         let mut project_moves = AgentProjectMoves::default();
         let mut pending_inputs: VecDeque<AgentInput> = VecDeque::new();
         let mut held_controls: VecDeque<HeldControlDelivery> = VecDeque::new();
+        let mut started_replacement: Option<StartedReplacement> = None;
         // Checked deliveries this actor has already acknowledged as accepted
         // and parked in `pending_inputs` behind a gate — either the startup
         // loop or the resume-replay barrier. Two later transitions would
@@ -6809,6 +6879,7 @@ pub(crate) fn spawn_agent_actor(
                 && queue.is_empty()
                 && pending_inputs.is_empty()
                 && held_controls.is_empty()
+                && started_replacement.is_none()
                 && initial_follow_up.is_none()
                 && project_moves.pending.is_none()
                 && project_moves.scheduled.is_none()
@@ -6832,20 +6903,29 @@ pub(crate) fn spawn_agent_actor(
                     tool_response: None,
                 }));
             }
+            let redirect_dispatch_open = project_moves.pending.is_none()
+                && matches!(lifecycle, ActorLifecycle::Running)
+                && tychat_handoff.is_none()
+                && pending_inputs.is_empty()
+                && initial_follow_up.is_none()
+                && project_moves.scheduled.is_none()
+                && project_moves.entry_pending.is_none()
+                && !resume_replay_gate_pending
+                && !usage_paused
+                && context_compaction.is_none()
+                && active_compaction.is_none()
+                && !compaction_blocked;
+            // A replacement the backend starts itself passes the same gates as
+            // one the actor sends at idle, and never overtakes a held one.
+            let atomic_replacement_open = redirect_dispatch_open
+                && held_controls.is_empty()
+                && started_replacement.is_none()
+                && backend
+                    .as_ref()
+                    .is_some_and(|backend| backend.opens_replacement_turns());
             let held_control_releasable = held_controls.front().is_some_and(|held| {
                 !(in_turn && held.redirect == RunningTurnRedirect::ReplacementOnIdle)
-                    && project_moves.pending.is_none()
-                    && matches!(lifecycle, ActorLifecycle::Running)
-                    && tychat_handoff.is_none()
-                    && pending_inputs.is_empty()
-                    && initial_follow_up.is_none()
-                    && project_moves.scheduled.is_none()
-                    && project_moves.entry_pending.is_none()
-                    && !resume_replay_gate_pending
-                    && !usage_paused
-                    && context_compaction.is_none()
-                    && active_compaction.is_none()
-                    && !compaction_blocked
+                    && redirect_dispatch_open
                     && match held.release {
                         HeldControlRelease::Redirect => true,
                         HeldControlRelease::NextTurn { idle_seen } => idle_seen,
@@ -8609,6 +8689,44 @@ pub(crate) fn spawn_agent_actor(
                                 if !in_turn {
                                     mark_agent_turn_active(&status_handle).await;
                                 }
+                                if let Some(started) = started_replacement
+                                    .take_if(|started| started.interrupted_turn_ended)
+                                {
+                                    // The interrupted turn's end cleared the
+                                    // recovery marker its successor now needs.
+                                    let recorded = status_handle
+                                        .admit_dispatch(registry::DispatchClass::Turn)
+                                        .await;
+                                    tracing::info!(?recorded, "replacement turn opened behind the interrupted turn");
+                                    crate::backend::handle::note_accepted_submission(&mut event_log.accounting);
+                                    if let Some(ack) = started.ack {
+                                        match ack.human {
+                                            Some((session, config, input)) => {
+                                                let id = input.id.clone();
+                                                let ack = DeliveryAcknowledgement {
+                                                    reply: ack.reply,
+                                                    human: Some(HumanAcknowledgement {
+                                                        config,
+                                                        input,
+                                                        accepted: &mut accepted_human_inputs,
+                                                    }),
+                                                };
+                                                settle_sent_replacement(ack, &session_store, session, id).await;
+                                            }
+                                            None => {
+                                                let _ = ack.reply.send(Ok(()));
+                                            }
+                                        }
+                                    }
+                                    if let Some(review_id) = started.review_origin {
+                                        notify_review_bundle_consumed(
+                                            &review_registry,
+                                            review_id,
+                                            &current_start.agent_id,
+                                        )
+                                        .await;
+                                    }
+                                }
                                 in_turn = true;
                                 idle_transition_armed = true;
                             } else if blocked_on_user {
@@ -8666,6 +8784,9 @@ pub(crate) fn spawn_agent_actor(
                             )
                             .await;
                             active_agent_await_ids.clear();
+                            if let Some(started) = started_replacement.as_mut() {
+                                started.interrupted_turn_ended = true;
+                            }
                             // Re-arm, rather than ending the turn here. Arming
                             // otherwise happens only on typing-true or on
                             // answering the last pending tool, and a cancelled
@@ -8975,11 +9096,14 @@ pub(crate) fn spawn_agent_actor(
 
                     // A held agent-control redirect goes out at the backend's
                     // idle for the turn it redirected, ahead of the queue.
-                    if real_idle_transition
-                        || (matches!(&event, ChatEvent::TypingStatusChanged(false))
-                            && !in_turn
-                            && pending_tool_response_ids.is_empty()
-                            && open_tool_call_ids.is_empty())
+                    // An idle ahead of a started replacement belongs to the turn
+                    // before the one being redirected.
+                    if started_replacement.is_none()
+                        && (real_idle_transition
+                            || (matches!(&event, ChatEvent::TypingStatusChanged(false))
+                                && !in_turn
+                                && pending_tool_response_ids.is_empty()
+                                && open_tool_call_ids.is_empty()))
                     {
                         for held in held_controls.iter_mut() {
                             if let HeldControlRelease::NextTurn { idle_seen } = &mut held.release {
@@ -8998,6 +9122,7 @@ pub(crate) fn spawn_agent_actor(
                             && open_tool_call_ids.is_empty()))
                         && !backend_restart_in_flight
                         && held_controls.is_empty()
+                        && started_replacement.is_none()
                         && tychat_handoff.is_none()
                         && !resume_replay_gate_pending
                         && !usage_paused
@@ -10552,6 +10677,78 @@ pub(crate) fn spawn_agent_actor(
                                         let release = HeldControlRelease::NextTurn { idle_seen: false };
                                         tracing::info!(target: "tyde_project_entry_diagnostic", ?redirect, interrupt_turn,
                                             in_turn, idle_transition_armed, ?release, "actor agent-control redirect decision");
+                                        let atomic = interrupt_turn
+                                            && atomic_replacement_open
+                                            && status_handle
+                                                .admit_dispatch(registry::DispatchClass::Turn)
+                                                .await
+                                                == registry::DispatchAdmission::Admitted;
+                                        let mut payload = payload;
+                                        let mut interrupted = None;
+                                        if atomic {
+                                            let session = match (&reply.human, current_session_id.as_ref()) {
+                                                (None, _) => None,
+                                                (Some(_), None) => {
+                                                    let _ = reply.send(Err(AgentDeliveryFailure::Rejected(DELIVERY_REJECTED_UNRECORDED.into())));
+                                                    continue;
+                                                }
+                                                (Some(human), Some(session)) => {
+                                                    // The backend may read the message
+                                                    // before this call returns.
+                                                    let id = human.input.id.clone();
+                                                    let saved = payload.clone();
+                                                    if let Err(error) = run_session_store_io(&session_store, {
+                                                        let session = session.clone();
+                                                        move |store| store.update_replacement(&session, |records| {
+                                                            records.insert(id, crate::store::session::StoredReplacement::Dispatching(saved));
+                                                            Ok(((), true))
+                                                        })
+                                                    }).await {
+                                                        let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
+                                                            "The new prompt was not saved, and the running turn was left alone: {error}"
+                                                        ))));
+                                                        continue;
+                                                    }
+                                                    Some(session.clone())
+                                                }
+                                            };
+                                            let origin = payload.origin.clone();
+                                            match backend
+                                                .as_ref()
+                                                .expect("backend must exist while actor is running")
+                                                .interrupt_and_send(payload)
+                                                .await
+                                            {
+                                                InterruptAndSendOutcome::Started => {
+                                                    started_replacement = Some(StartedReplacement::new(
+                                                        Some(StartedReplacementAck {
+                                                            reply: reply.reply,
+                                                            human: session.zip(reply.human).map(
+                                                                |(session, human)| (session, human.config, human.input),
+                                                            ),
+                                                        }),
+                                                        origin.as_ref(),
+                                                    ));
+                                                    continue;
+                                                }
+                                                InterruptAndSendOutcome::Interrupted(unsent) => {
+                                                    payload = unsent;
+                                                    interrupted = Some(true);
+                                                }
+                                                InterruptAndSendOutcome::Refused(unsent) => {
+                                                    payload = unsent;
+                                                    interrupted = Some(false);
+                                                }
+                                                InterruptAndSendOutcome::Closed => {
+                                                    // The closed event stream drives the
+                                                    // terminal transition.
+                                                    let _ = reply.send(Err(AgentDeliveryFailure::Unconfirmed(
+                                                        "The backend closed before Tyde could confirm the replacement was sent.".into(),
+                                                    )));
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         let human = if let Some(human) = reply.human.as_ref() {
                                             let Some(session) = current_session_id.clone() else {
                                                 let _ = reply.send(Err(AgentDeliveryFailure::Rejected(DELIVERY_REJECTED_UNRECORDED.into())));
@@ -10560,8 +10757,13 @@ pub(crate) fn spawn_agent_actor(
                                             match save_held_replacement(&session_store, &session, human, &payload).await {
                                                 Ok(human) => Some(human),
                                                 Err(error) => {
+                                                    let turn = if interrupted == Some(true) {
+                                                        "the running turn was stopped"
+                                                    } else {
+                                                        "the running turn was left alone"
+                                                    };
                                                     let _ = reply.send(Err(AgentDeliveryFailure::Rejected(format!(
-                                                        "The new prompt was not saved, and the running turn was left alone: {error}"
+                                                        "The new prompt was not saved, and {turn}: {error}"
                                                     ))));
                                                     continue;
                                                 }
@@ -10569,13 +10771,18 @@ pub(crate) fn spawn_agent_actor(
                                         } else {
                                             None
                                         };
-                                        if interrupt_turn
-                                            && !backend
-                                                .as_ref()
-                                                .expect("backend must exist while actor is running")
-                                                .interrupt()
-                                                .await
-                                        {
+                                        let interrupted = match interrupted {
+                                            Some(interrupted) => interrupted,
+                                            None => {
+                                                !interrupt_turn
+                                                    || backend
+                                                        .as_ref()
+                                                        .expect("backend must exist while actor is running")
+                                                        .interrupt()
+                                                        .await
+                                            }
+                                        };
+                                        if !interrupted {
                                             if let (Some(human), Some(session)) = (&human, current_session_id.as_ref())
                                                 && let Err(error) = remove_saved_replacement(&session_store, session, &human.id).await
                                             {
@@ -10624,6 +10831,8 @@ pub(crate) fn spawn_agent_actor(
                                         );
                                         continue;
                                     }
+                                    let replaces_with_queue_front =
+                                        redirect != RunningTurnRedirect::SwarmWake;
                                     let (payload, interrupt_turn) = if redirect
                                         == RunningTurnRedirect::SwarmWake
                                     {
@@ -10662,18 +10871,35 @@ pub(crate) fn spawn_agent_actor(
                                     }
                                     tracing::info!(target: "tyde_project_entry_diagnostic", interrupt_turn,
                                         "actor redirect backend interrupt decision after receipt");
-                                    if interrupt_turn
-                                        && !backend
-                                            .as_ref()
-                                            .expect("backend must exist while actor is running")
-                                            .interrupt()
+                                    if !interrupt_turn {
+                                        continue;
+                                    }
+                                    let atomic = replaces_with_queue_front
+                                        && atomic_replacement_open
+                                        && status_handle
+                                            .admit_dispatch(registry::DispatchClass::Turn)
                                             .await
+                                            == registry::DispatchAdmission::Admitted;
+                                    if let Err(message) = interrupt_for_queue_front(
+                                        backend
+                                            .as_deref()
+                                            .expect("backend must exist while actor is running"),
+                                        QueueAdmission {
+                                            stream: &canonical_stream,
+                                            log: &mut event_log,
+                                            subscribers: &mut subscribers,
+                                            queue: &mut queue,
+                                            status: &status_handle,
+                                        },
+                                        &mut started_replacement,
+                                        atomic,
+                                    )
+                                    .await
                                     {
                                         let payload = AgentErrorPayload {
                                             agent_id: current_start.agent_id.clone(),
                                             code: AgentErrorCode::Internal,
-                                            message: "agent backend could not interrupt"
-                                                .to_owned(),
+                                            message: message.to_owned(),
                                             fatal: false,
                                         };
                                         append_event(
@@ -10829,17 +11055,31 @@ pub(crate) fn spawn_agent_actor(
                                         {
                                             continue;
                                         }
-                                        if !backend
-                                            .as_ref()
-                                            .expect("backend must exist while actor is running")
-                                            .interrupt()
-                                            .await
-                                        {
+                                        let atomic = atomic_replacement_open
+                                            && status_handle
+                                                .admit_dispatch(registry::DispatchClass::Turn)
+                                                .await
+                                                == registry::DispatchAdmission::Admitted;
+                                        if let Err(message) = interrupt_for_queue_front(
+                                        backend
+                                            .as_deref()
+                                            .expect("backend must exist while actor is running"),
+                                        QueueAdmission {
+                                            stream: &canonical_stream,
+                                            log: &mut event_log,
+                                            subscribers: &mut subscribers,
+                                            queue: &mut queue,
+                                            status: &status_handle,
+                                        },
+                                        &mut started_replacement,
+                                        atomic,
+                                    )
+                                    .await
+                                    {
                                             let payload = AgentErrorPayload {
                                                 agent_id: current_start.agent_id.clone(),
                                                 code: AgentErrorCode::Internal,
-                                                message: "agent backend could not interrupt"
-                                                    .to_owned(),
+                                                message: message.to_owned(),
                                                 fatal: false,
                                             };
                                             append_event(

@@ -605,29 +605,68 @@ struct ActiveTurn {
     outcome_tx: Option<oneshot::Sender<TurnOutcome>>,
     /// No correction may be written ahead of its admitted foreground prompt.
     prompt_written: bool,
-    /// The turn stays open until a `result` names each of these.
-    unread_steers: Vec<ClaudeSteer>,
+    /// The turn's prompt and steers. It stays open until the CLI has answered or
+    /// dropped each of these.
+    unread: Vec<ClaudeUnreadMessage>,
+    /// Stopping the turn withdrew the last of `unread`.
+    withdrawn: bool,
     interrupt_requested: bool,
+    /// Already written behind this turn's interrupt; its turn opens as this
+    /// one closes.
+    replacement: Option<ClaudeReplacement>,
     pending_ask_user_question: Option<PendingAskUserQuestionControl>,
     pending_exit_plan_mode: Option<PendingExitPlanModeControl>,
     quiesced_waiters: Vec<oneshot::Sender<()>>,
 }
 
-/// A message steered into a turn that no `result` has named yet.
-struct ClaudeSteer {
+/// A message of the running turn that no `result` has settled yet.
+struct ClaudeUnreadMessage {
     uuid: String,
+    /// The turn's own prompt, which any `result` but a notice's settles.
+    prompt: bool,
     /// The frame, while the prompt it must follow is still unwritten.
     held: Option<Value>,
+    /// The CLI declined to withdraw it, so it is read or will be.
+    kept: bool,
+}
+
+impl ClaudeUnreadMessage {
+    fn prompt(uuid: String) -> Self {
+        Self {
+            uuid,
+            prompt: true,
+            held: None,
+            kept: false,
+        }
+    }
 }
 
 /// What a `result` means for the turn it arrived in.
 enum ClaudeResultSettlement {
     Ended(Option<oneshot::Sender<TurnOutcome>>),
-    /// The CLI finished before reading every steer. It answers the rest in a
-    /// run of its own, which it starts unprompted.
-    SteersUnread,
+    /// The CLI finished a run before reading every message of the turn. It
+    /// answers the rest in a run of its own, which it starts unprompted.
+    MessagesUnread,
     /// The CLI did not say which messages it answered.
     Unaccounted(Option<oneshot::Sender<TurnOutcome>>),
+}
+
+struct ClaudeUserPrompt {
+    message: String,
+    images: Vec<ImageAttachment>,
+    origin: Option<protocol::MessageOrigin>,
+}
+
+/// Where a prompt went when it was written ahead of its turn opening.
+struct ClaudeWrittenPrompt {
+    uuid: String,
+    process_generation: u64,
+}
+
+struct ClaudeReplacement {
+    prompt: ClaudeUserPrompt,
+    written: ClaudeWrittenPrompt,
+    started: oneshot::Sender<()>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -812,6 +851,59 @@ struct ClaudeState {
     /// process start is not admitted meanwhile, so its reader cannot handle
     /// frames concurrently with them.
     caller_turn_jobs: usize,
+}
+
+impl ClaudeState {
+    fn foreground_prompt(&self, message: &str) -> Result<String, String> {
+        if super::invokes_slash_command(self.slash_commands.as_ref(), message) {
+            Ok(message.to_owned())
+        } else {
+            super::workspace_prompt(message, self.workspace_roots.as_deref())
+        }
+    }
+
+    /// The frame that replaces the running turn, when this process can take it.
+    /// Every other case sends the message once the turn is idle.
+    fn replacement_frame(
+        &self,
+        payload: protocol::SendMessagePayload,
+    ) -> Option<(Value, ClaudeUserPrompt, ClaudeWrittenPrompt)> {
+        let active = self.active_turn.as_ref()?;
+        let runtime = self.runtime.as_ref()?;
+        let stale = self
+            .stale_process_generation
+            .is_some_and(|stale| runtime.generation <= stale);
+        if self.closing
+            || stale
+            || payload.tool_response.is_some()
+            || !matches!(active.owner, ClaudeTurnOwner::User)
+            || active.outcome_tx.is_none()
+            || active.interrupt_requested
+            || !active.prompt_written
+        {
+            return None;
+        }
+        let text = self.foreground_prompt(&payload.message).ok()?;
+        let images = protocol_images_to_attachments(payload.images).unwrap_or_default();
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let mut frame = build_stream_json_user_message(&text, &images);
+        frame["uuid"] = json!(uuid);
+        // Without this the CLI runs any background-task notice it queued during
+        // the interrupted turn first, and answers that instead.
+        frame["priority"] = json!("now");
+        Some((
+            frame,
+            ClaudeUserPrompt {
+                message: payload.message,
+                images,
+                origin: payload.origin,
+            },
+            ClaudeWrittenPrompt {
+                uuid,
+                process_generation: runtime.generation,
+            },
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1289,8 +1381,8 @@ enum ClaudeControlReply {
     Detach {
         tool_use_id: String,
     },
-    /// Asked the CLI to drop a steer it may not have read yet.
-    WithdrawSteer {
+    /// Asked the CLI to drop a message it may not have read yet.
+    Withdraw {
         message_uuid: String,
     },
 }
@@ -2483,7 +2575,7 @@ impl ClaudeInner {
                     }
                 }
             }
-            SessionCommand::CancelConversation => this.cancel_active_turn().await,
+            SessionCommand::CancelConversation => this.cancel_active_turn(None).await.map(|_| ()),
             SessionCommand::GetSettings => {
                 this.emit_settings().await;
                 Ok(())
@@ -2640,76 +2732,176 @@ impl ClaudeInner {
                     return ClaudeSendAdmission::Busy;
                 }
 
-                let turn_id = CLAUDE_TURN_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let (outcome_tx, outcome_rx) = oneshot::channel();
-                state.active_turn = Some(ActiveTurn {
-                    id: turn_id,
-                    owner: ClaudeTurnOwner::User,
-                    outcome_tx: Some(outcome_tx),
-                    prompt_written: false,
-                    interrupt_requested: false,
-                    pending_ask_user_question: None,
-                    pending_exit_plan_mode: None,
-                    unread_steers: Vec::new(),
-                    quiesced_waiters: Vec::new(),
-                });
-                let model_hint = state.model.clone();
-                let ephemeral = state.ephemeral;
-
-                // The user bubble is emitted only once the turn is admitted, so a
-                // busy hand-back (which redispatches later) can never duplicate it and
-                // the chat never shows a message that was not delivered.
-                if origin != Some(protocol::MessageOrigin::HostRestart) {
-                    inner.emit_user_message_added(
-                        &message,
-                        (!images.is_empty()).then_some(images.as_slice()),
+                inner.open_user_turn(
+                    state,
+                    ClaudeUserPrompt {
+                        message,
+                        images,
                         origin,
-                    );
-                }
-                inner.emit_typing_status(true);
-
-                let inner = Arc::clone(inner);
-                crate::backend::subprocess::spawn(async move {
-                    match inner
-                        .write_turn_to_persistent_process(turn_id, &message, &images)
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(TurnStartError::Cancelled) => {
-                            inner
-                                .complete_active_turn_with_outcome(
-                                    turn_id,
-                                    TurnOutcome::Cancelled {
-                                        summary: ClaudeStdoutSummary::default(),
-                                    },
-                                )
-                                .await;
-                        }
-                        Err(TurnStartError::Failed(error)) => {
-                            inner
-                                .complete_active_turn_with_outcome(
-                                    turn_id,
-                                    TurnOutcome::Failed {
-                                        summary: ClaudeStdoutSummary::default(),
-                                        error,
-                                    },
-                                )
-                                .await;
-                        }
-                    }
-
-                    let outcome = outcome_rx.await.unwrap_or_else(|_| TurnOutcome::Failed {
-                        summary: ClaudeStdoutSummary::default(),
-                        error: "Claude turn ended before returning a result".to_string(),
-                    });
-
-                    inner
-                        .finalize_turn(turn_id, outcome, ephemeral, model_hint)
-                        .await;
-                });
+                    },
+                    None,
+                );
                 ClaudeSendAdmission::Handled
             })
             .await
+    }
+
+    /// Install an admitted user turn and launch its owner task. A prompt that
+    /// was `written` ahead of its turn is not written again.
+    fn open_user_turn(
+        self: &Arc<Self>,
+        state: &mut ClaudeState,
+        prompt: ClaudeUserPrompt,
+        written: Option<ClaudeWrittenPrompt>,
+    ) {
+        let ClaudeUserPrompt {
+            message,
+            images,
+            origin,
+        } = prompt;
+        let turn_id = CLAUDE_TURN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let process_exited = written.as_ref().is_some_and(|written| {
+            state
+                .runtime
+                .as_ref()
+                .is_none_or(|runtime| runtime.generation != written.process_generation)
+        });
+        let already_written = written.is_some();
+        state.active_turn = Some(ActiveTurn {
+            id: turn_id,
+            owner: ClaudeTurnOwner::User,
+            outcome_tx: Some(outcome_tx),
+            prompt_written: already_written,
+            unread: written
+                .into_iter()
+                .map(|written| ClaudeUnreadMessage::prompt(written.uuid))
+                .collect(),
+            withdrawn: false,
+            interrupt_requested: false,
+            replacement: None,
+            pending_ask_user_question: None,
+            pending_exit_plan_mode: None,
+            quiesced_waiters: Vec::new(),
+        });
+        let model_hint = state.model.clone();
+        let ephemeral = state.ephemeral;
+
+        // The user bubble is emitted only once the turn is admitted, so a
+        // busy hand-back (which redispatches later) can never duplicate it and
+        // the chat never shows a message that was not delivered.
+        if origin != Some(protocol::MessageOrigin::HostRestart) {
+            self.emit_user_message_added(
+                &message,
+                (!images.is_empty()).then_some(images.as_slice()),
+                origin,
+            );
+        }
+        self.emit_typing_status(true);
+
+        let inner = Arc::clone(self);
+        crate::backend::subprocess::spawn(async move {
+            let started = if process_exited {
+                Err(TurnStartError::Failed(
+                    "Claude exited before it could answer this message".to_string(),
+                ))
+            } else if already_written {
+                Ok(())
+            } else {
+                inner
+                    .write_turn_to_persistent_process(turn_id, &message, &images)
+                    .await
+            };
+            match started {
+                Ok(()) => {}
+                Err(TurnStartError::Cancelled) => {
+                    inner
+                        .complete_active_turn_with_outcome(
+                            turn_id,
+                            TurnOutcome::Cancelled {
+                                summary: ClaudeStdoutSummary::default(),
+                            },
+                        )
+                        .await;
+                }
+                Err(TurnStartError::Failed(error)) => {
+                    inner
+                        .complete_active_turn_with_outcome(
+                            turn_id,
+                            TurnOutcome::Failed {
+                                summary: ClaudeStdoutSummary::default(),
+                                error,
+                            },
+                        )
+                        .await;
+                }
+            }
+
+            let outcome = outcome_rx.await.unwrap_or_else(|_| TurnOutcome::Failed {
+                summary: ClaudeStdoutSummary::default(),
+                error: "Claude turn ended before returning a result".to_string(),
+            });
+
+            inner
+                .finalize_turn(turn_id, outcome, ephemeral, model_hint)
+                .await;
+        });
+    }
+
+    /// Close a cancelled turn and, in the same transition, open the turn of the
+    /// replacement written behind its interrupt, so nothing can start between.
+    async fn end_cancelled_turn(&self, turn_id: u64) -> (Vec<oneshot::Sender<()>>, bool) {
+        self.state
+            .with_inner(move |state, inner| {
+                let ended = state.active_turn.take_if(|active| active.id == turn_id);
+                inner.emit_operation_cancelled("Claude turn cancelled.");
+                let Some(ended) = ended else {
+                    return (Vec::new(), false);
+                };
+                let Some(replacement) = ended.replacement else {
+                    return (ended.quiesced_waiters, false);
+                };
+                inner.open_user_turn(state, replacement.prompt, Some(replacement.written));
+                if let Some(opened) = state.active_turn.as_mut() {
+                    opened
+                        .unread
+                        .extend(ended.unread.into_iter().map(|message| ClaudeUnreadMessage {
+                            prompt: false,
+                            ..message
+                        }));
+                }
+                let _ = replacement.started.send(());
+                (ended.quiesced_waiters, true)
+            })
+            .await
+    }
+
+    /// Wait out the hand-off from a finished turn to its replacement. The CLI
+    /// answers the replacement as soon as it reports the interrupted result,
+    /// which can beat the finalizer. Returns whether a turn may now own the
+    /// frame. The finalizer never waits on the stdout reader.
+    async fn await_replacement_turn(&self) -> bool {
+        let handoff = self
+            .state
+            .with(|state| {
+                let active = state.active_turn.as_mut()?;
+                if active.outcome_tx.is_some() {
+                    return Some(None);
+                }
+                active.replacement.as_ref()?;
+                let (quiesced_tx, quiesced_rx) = oneshot::channel();
+                active.quiesced_waiters.push(quiesced_tx);
+                Some(Some(quiesced_rx))
+            })
+            .await;
+        match handoff {
+            None => false,
+            Some(None) => true,
+            Some(Some(quiesced)) => {
+                let _ = quiesced.await;
+                true
+            }
+        }
     }
 
     /// Write a user message into the turn that is already running. The CLI reads
@@ -2757,12 +2949,19 @@ impl ClaudeInner {
                         return Err(Box::new(SteerOutcome::NoActiveTurn(payload)));
                     };
                     let written = runtime.stdin.submit(&input);
-                    active.unread_steers.push(ClaudeSteer { uuid, held: None });
+                    active.unread.push(ClaudeUnreadMessage {
+                        uuid,
+                        prompt: false,
+                        held: None,
+                        kept: false,
+                    });
                     Some((active.id, written))
                 } else {
-                    active.unread_steers.push(ClaudeSteer {
+                    active.unread.push(ClaudeUnreadMessage {
                         uuid,
+                        prompt: false,
                         held: Some(input),
+                        kept: false,
                     });
                     None
                 };
@@ -2796,7 +2995,7 @@ impl ClaudeInner {
         SteerOutcome::Accepted
     }
 
-    /// Strike off the steers `result` answered and, once none are left, take
+    /// Strike off the messages `result` answered and, once none are left, take
     /// the turn's outcome in the same transition, so no steer can be admitted
     /// to a turn that has already ended.
     async fn settle_result(&self, turn_id: u64, result: &Value) -> ClaudeResultSettlement {
@@ -2810,6 +3009,17 @@ impl ClaudeInner {
                     .map(str::to_owned)
                     .collect::<HashSet<_>>()
             });
+        // The CLI omits the list from a notice's result that covers no message.
+        let notice = result
+            .get("origin")
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str)
+            == Some("task-notification");
+        let answered = if notice {
+            Some(answered.unwrap_or_default())
+        } else {
+            answered
+        };
         self.state
             .with(move |state| {
                 let Some(active) = state
@@ -2819,34 +3029,33 @@ impl ClaudeInner {
                 else {
                     return ClaudeResultSettlement::Ended(None);
                 };
-                if active.unread_steers.is_empty() {
-                    return ClaudeResultSettlement::Ended(active.outcome_tx.take());
-                }
-                let Some(answered) = answered else {
-                    return ClaudeResultSettlement::Unaccounted(active.outcome_tx.take());
-                };
-                active
-                    .unread_steers
-                    .retain(|steer| !answered.contains(&steer.uuid));
-                if active.unread_steers.is_empty() {
+                active.unread.retain(|message| {
+                    !(message.prompt && !notice
+                        || answered
+                            .as_ref()
+                            .is_some_and(|answered| answered.contains(&message.uuid)))
+                });
+                // The replacement runs next, ahead of any message the CLI kept.
+                if active.unread.is_empty()
+                    || active.replacement.is_some()
+                        && active.unread.iter().all(|message| message.kept)
+                {
                     ClaudeResultSettlement::Ended(active.outcome_tx.take())
+                } else if answered.is_none() {
+                    ClaudeResultSettlement::Unaccounted(active.outcome_tx.take())
                 } else {
-                    ClaudeResultSettlement::SteersUnread
+                    ClaudeResultSettlement::MessagesUnread
                 }
             })
             .await
     }
 
-    /// Take the outcome of a turn that was open only for steers that have all
-    /// since been withdrawn.
-    async fn take_outcome_without_unread_steers(
-        &self,
-        turn_id: u64,
-    ) -> Option<oneshot::Sender<TurnOutcome>> {
+    /// Take the outcome of a stopped turn whose messages have all been withdrawn.
+    async fn take_outcome_of_withdrawn_turn(&self) -> Option<oneshot::Sender<TurnOutcome>> {
         self.state
             .with(move |state| {
                 let active = state.active_turn.as_mut()?;
-                if active.id != turn_id || !active.unread_steers.is_empty() {
+                if !active.withdrawn {
                     return None;
                 }
                 active.outcome_tx.take()
@@ -2900,9 +3109,11 @@ impl ClaudeInner {
                         outcome_tx: None,
                         prompt_written: false,
                         interrupt_requested: false,
+                        replacement: None,
                         pending_ask_user_question: None,
                         pending_exit_plan_mode: None,
-                        unread_steers: Vec::new(),
+                        unread: Vec::new(),
+                        withdrawn: false,
                         quiesced_waiters: Vec::new(),
                     });
                     let process_generation = state.process_generation;
@@ -3135,10 +3346,13 @@ impl ClaudeInner {
                     },
                 )
                 .await;
-                let quiesced_waiters = self.clear_active_turn(turn_id).await;
-                self.emit_operation_cancelled("Claude turn cancelled.");
+                let (quiesced_waiters, replaced) = self.end_cancelled_turn(turn_id).await;
                 notify_turn_quiesced(quiesced_waiters);
-                self.retire_stale_process().await;
+                // The replacement is already running in this process; its own
+                // finalizer retires a process that went stale meanwhile.
+                if !replaced {
+                    self.retire_stale_process().await;
+                }
                 return;
             }
             TurnOutcome::Failed { summary, error } => {
@@ -3264,9 +3478,11 @@ impl ClaudeInner {
                     outcome_tx: Some(outcome_tx),
                     prompt_written: true,
                     interrupt_requested: false,
+                    replacement: None,
                     pending_ask_user_question: None,
                     pending_exit_plan_mode: None,
-                    unread_steers: Vec::new(),
+                    unread: Vec::new(),
+                    withdrawn: false,
                     quiesced_waiters: Vec::new(),
                 });
                 let ephemeral = state.ephemeral;
@@ -3673,16 +3889,12 @@ impl ClaudeInner {
         let prompt = prompt.to_owned();
         let prompt = self
             .state
-            .with(move |state| {
-                if super::invokes_slash_command(state.slash_commands.as_ref(), &prompt) {
-                    Ok(prompt)
-                } else {
-                    super::workspace_prompt(&prompt, state.workspace_roots.as_deref())
-                }
-            })
+            .with(move |state| state.foreground_prompt(&prompt))
             .await
             .map_err(TurnStartError::Failed)?;
-        let input_message = build_stream_json_user_message(&prompt, images);
+        let prompt_uuid = uuid::Uuid::new_v4().to_string();
+        let mut input_message = build_stream_json_user_message(&prompt, images);
+        input_message["uuid"] = json!(prompt_uuid);
         #[cfg(all(debug_assertions, feature = "test-support", unix))]
         claude_conformance_prompt_boundary()
             .await
@@ -3713,8 +3925,8 @@ impl ClaudeInner {
                 })?;
                 let written = runtime.stdin.submit(&input_message);
                 if let Some(active) = state.active_turn.as_mut() {
-                    for steer in &mut active.unread_steers {
-                        if let Some(input) = steer.held.take() {
+                    for message in &mut active.unread {
+                        if let Some(input) = message.held.take() {
                             // The CLI reads these behind the prompt, whose own
                             // write reports a closed pipe.
                             drop(runtime.stdin.submit(&input));
@@ -3733,6 +3945,7 @@ impl ClaudeInner {
                     && active.id == turn_id
                 {
                     active.prompt_written = true;
+                    active.unread.push(ClaudeUnreadMessage::prompt(prompt_uuid));
                 }
                 Ok((generation, receiver, written))
             })
@@ -5953,12 +6166,18 @@ impl ClaudeInner {
             .collect()
     }
 
-    async fn cancel_active_turn(self: &Arc<Self>) -> Result<(), String> {
+    /// Interrupt the running turn. A `replacement` is written straight behind
+    /// the interrupt when this process can take it; `Ok(true)` means its turn
+    /// has opened, `Ok(false)` that it was not consumed.
+    async fn cancel_active_turn(
+        self: &Arc<Self>,
+        replacement: Option<protocol::SendMessagePayload>,
+    ) -> Result<bool, String> {
         // Ordered with interactive responses by the stdout reader, but the
         // quiescence wait happens after the job: the stdout result that
         // signals quiescence is handled by that same reader.
         let target = self
-            .run_turn_transition(|state: &mut ClaudeState, inner: &Arc<Self>| {
+            .run_turn_transition(move |state: &mut ClaudeState, inner: &Arc<Self>| {
                 let foreground_already_quiescent = inner
                     .background_work_active
                     .load(std::sync::atomic::Ordering::Relaxed)
@@ -5975,6 +6194,10 @@ impl ClaudeInner {
                     );
                     return None;
                 }
+                let abandoned_verification = inner.skills_awaiting_verification();
+                let replacement = replacement
+                    .filter(|_| !abandoned_verification)
+                    .and_then(|payload| state.replacement_frame(payload));
                 let Some(active) = state.active_turn.as_mut() else {
                     let message = if inner
                         .background_work_active
@@ -6005,7 +6228,6 @@ impl ClaudeInner {
                 tracing::debug!(target: "tyde_claude_dispatch_receipt",
                     claude_cancel_prompt_written = prompt_written,
                     "Claude cancellation selected native prompt boundary");
-                let abandoned_verification = inner.skills_awaiting_verification();
                 if abandoned_verification {
                     inner.skill_verification_abandoned.store(true, Ordering::Relaxed);
                     state.skill_verification_generation = state.skill_verification_generation.wrapping_add(1);
@@ -6018,15 +6240,15 @@ impl ClaudeInner {
                 // unaddressed native interrupt onto a successor turn/process.
                 let generation = state.runtime.as_ref().map(|runtime| runtime.generation);
                 let mut detaching = Vec::new();
-                let unread_steers = active
-                    .unread_steers
+                let unread = active
+                    .unread
                     .iter()
-                    .map(|steer| steer.uuid.clone())
+                    .map(|message| message.uuid.clone())
                     .collect::<Vec<_>>();
                 let control = state.runtime.as_ref().filter(|_| prompt_written).map(|runtime| {
                     // The CLI keeps unread messages past an interrupt and answers
                     // them next, so stopping the turn withdraws them first.
-                    for message_uuid in unread_steers {
+                    for message_uuid in unread {
                         let request_id = uuid::Uuid::new_v4().to_string();
                         // The interrupt behind it observes any write failure.
                         drop(runtime.stdin.submit(&json!({
@@ -6038,7 +6260,7 @@ impl ClaudeInner {
                         })));
                         state.control_waiters.insert(request_id, ClaudeControlWaiter {
                             generation: runtime.generation,
-                            reply: ClaudeControlReply::WithdrawSteer { message_uuid },
+                            reply: ClaudeControlReply::Withdraw { message_uuid },
                         });
                     }
                     // The interrupt aborts whatever the turn is blocked on, so
@@ -6071,8 +6293,22 @@ impl ClaudeInner {
                     });
                     (request_id, written, response)
                 });
+                let replacement = replacement.zip(state.runtime.as_ref()).map(
+                    |((frame, prompt, prompt_written), runtime)| {
+                        let written = runtime.stdin.submit(&frame);
+                        let (started, opened) = oneshot::channel();
+                        if let Some(active) = state.active_turn.as_mut() {
+                            active.replacement = Some(ClaudeReplacement {
+                                prompt,
+                                written: prompt_written,
+                                started,
+                            });
+                        }
+                        (written, opened)
+                    },
+                );
                 let target = (
-                    turn_id, quiesced_rx, abandoned_verification, generation, control,
+                    turn_id, quiesced_rx, abandoned_verification, generation, control, replacement,
                 );
                 // Terminalize pending interactions in the same
                 // transition that marks the turn interrupted, so no
@@ -6084,9 +6320,10 @@ impl ClaudeInner {
                 Some(target)
             })
             .await;
-        let Some((turn_id, quiesced_rx, abandoned_verification, generation, control)) = target
+        let Some((turn_id, quiesced_rx, abandoned_verification, generation, control, replacement)) =
+            target
         else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some((request_id, written, response)) = control {
             if let Err(error) = written.result().await {
@@ -6099,9 +6336,21 @@ impl ClaudeInner {
                 "Claude interrupt owner closed before its native receipt".to_owned()
             })??;
         }
+        let opened = match replacement {
+            Some((written, opened)) => {
+                written.result().await?;
+                Some(opened)
+            }
+            None => None,
+        };
         quiesced_rx
             .await
             .map_err(|_| "Claude turn owner closed before confirming cancellation".to_owned())?;
+        if let Some(opened) = opened {
+            return opened.await.map(|()| true).map_err(|_| {
+                "Claude closed before it could start the replacement message".to_owned()
+            });
+        }
 
         // A process whose pending verification was abandoned can never report
         // its skills: the init frame only follows the first user message, and
@@ -6137,7 +6386,7 @@ impl ClaudeInner {
                 runtime.kill().await;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Terminally resolve the active turn without asking the CLI for anything.
@@ -6154,25 +6403,6 @@ impl ClaudeInner {
             });
         }
         notify_turn_quiesced(active.quiesced_waiters);
-    }
-
-    async fn clear_active_turn(&self, turn_id: u64) -> Vec<oneshot::Sender<()>> {
-        self.state
-            .with(move |state| {
-                if state
-                    .active_turn
-                    .as_ref()
-                    .is_some_and(|active| active.id == turn_id)
-                {
-                    return state
-                        .active_turn
-                        .take()
-                        .map(|active| active.quiesced_waiters)
-                        .unwrap_or_default();
-                }
-                Vec::new()
-            })
-            .await
     }
 
     async fn clear_active_turn_and_emit_idle(&self, turn_id: u64) -> Vec<oneshot::Sender<()>> {
@@ -7582,9 +7812,8 @@ struct PersistentStdoutTurnState {
     context_window_model: Option<String>,
     summary: ClaudeStdoutSummary,
     segment: SegmentState,
-    /// The turn's last run ended without reading every steer, and the run that
-    /// answers the rest has not started.
-    awaiting_steer_run: bool,
+    /// The CLI is between a run's `init` and its `result`.
+    run_active: bool,
 }
 
 impl PersistentStdoutTurnState {
@@ -7593,7 +7822,6 @@ impl PersistentStdoutTurnState {
         self.active_turn_id = None;
         self.base_message_id.clear();
         self.current_message_id.clear();
-        self.awaiting_steer_run = false;
     }
 }
 
@@ -7749,6 +7977,13 @@ async fn read_claude_stdout_persistent(
                 "Claude frame during workspace relocation"
             );
         }
+        match value.get("type").and_then(Value::as_str) {
+            Some("result") => turn_state.run_active = false,
+            Some("system") if value.get("subtype").and_then(Value::as_str) == Some("init") => {
+                turn_state.run_active = true;
+            }
+            _ => {}
+        }
         if value.get("type").and_then(Value::as_str) == Some("result")
             && let Some(completion) = inner
                 .state
@@ -7781,9 +8016,8 @@ async fn read_claude_stdout_persistent(
         // answered this way, and blocking it would stall the CLI before it
         // could ever emit an `init` frame.
         if route_control_response(&value, &inner, process_generation).await {
-            if turn_state.awaiting_steer_run
-                && let Some(turn_id) = turn_state.active_turn_id
-                && let Some(outcome_tx) = inner.take_outcome_without_unread_steers(turn_id).await
+            if !turn_state.run_active
+                && let Some(outcome_tx) = inner.take_outcome_of_withdrawn_turn().await
             {
                 // Nothing is left for the CLI to run, so no `result` follows.
                 let _ = outcome_tx.send(TurnOutcome::Cancelled {
@@ -8100,62 +8334,65 @@ async fn read_claude_stdout_persistent(
             continue;
         }
 
-        let (turn_id, model_hint, owner) =
-            match prepare_persistent_stdout_turn(&inner, &mut turn_state).await {
-                Some(turn) => turn,
-                None => {
-                    // No user-initiated turn is active, yet the CLI is emitting
-                    // fresh turn content. That happens when a completed
-                    // background task wakes the model: the launching turn's
-                    // `result` already landed, then a new init + assistant +
-                    // `result` sequence arrives. It is the model's own turn —
-                    // it can call tools, not just narrate — so adopt it rather
-                    // than drop it. The wake token is what separates this from
-                    // a stray frame trailing a finished turn.
-                    if !is_cli_turn_start_event(&value) {
-                        recent_system_subtypes.warn_once_on_dropped_frame(&value);
-                        continue;
-                    }
-                    if !inner.has_pending_cli_wake() {
-                        recent_system_subtypes.warn_once_on_dropped_turn_start(&value);
-                        continue;
-                    }
-                    tracing::info!(
-                        frame_type = value.get("type").and_then(|field| field.as_str()),
-                        frame_subtype = value.get("subtype").and_then(|field| field.as_str()),
-                        cli_wake = inner.has_pending_cli_wake(),
-                        "Adopting Claude native continuation"
-                    );
-                    if inner.begin_cli_initiated_turn().await.is_none() {
-                        // The finished turn is still installed because its
-                        // finalizer runs concurrently. Wait for the hand-off:
-                        // the CLI can deliver every frame of the wake burst
-                        // inside that window, so retrying on the next frame is
-                        // not enough to save the turn.
-                        if !inner
-                            .await_active_turn_quiesced(CLAUDE_WAKE_QUIESCE_WAIT)
-                            .await
-                            || inner.begin_cli_initiated_turn().await.is_none()
-                        {
-                            // The wake could not be adopted even after waiting
-                            // for the hand-off. Leave the token armed so a
-                            // later frame can retry, but make this failure mode
-                            // visible.
-                            tracing::warn!(
-                                wait_secs = CLAUDE_WAKE_QUIESCE_WAIT.as_secs(),
-                                "could not open a turn for a Claude wake; the previous turn \
+        let mut owned = prepare_persistent_stdout_turn(&inner, &mut turn_state).await;
+        if owned.is_none() && inner.await_replacement_turn().await {
+            owned = prepare_persistent_stdout_turn(&inner, &mut turn_state).await;
+        }
+        let (turn_id, model_hint, owner) = match owned {
+            Some(turn) => turn,
+            None => {
+                // No user-initiated turn is active, yet the CLI is emitting
+                // fresh turn content. That happens when a completed
+                // background task wakes the model: the launching turn's
+                // `result` already landed, then a new init + assistant +
+                // `result` sequence arrives. It is the model's own turn —
+                // it can call tools, not just narrate — so adopt it rather
+                // than drop it. The wake token is what separates this from
+                // a stray frame trailing a finished turn.
+                if !is_cli_turn_start_event(&value) {
+                    recent_system_subtypes.warn_once_on_dropped_frame(&value);
+                    continue;
+                }
+                if !inner.has_pending_cli_wake() {
+                    recent_system_subtypes.warn_once_on_dropped_turn_start(&value);
+                    continue;
+                }
+                tracing::info!(
+                    frame_type = value.get("type").and_then(|field| field.as_str()),
+                    frame_subtype = value.get("subtype").and_then(|field| field.as_str()),
+                    cli_wake = inner.has_pending_cli_wake(),
+                    "Adopting Claude native continuation"
+                );
+                if inner.begin_cli_initiated_turn().await.is_none() {
+                    // The finished turn is still installed because its
+                    // finalizer runs concurrently. Wait for the hand-off:
+                    // the CLI can deliver every frame of the wake burst
+                    // inside that window, so retrying on the next frame is
+                    // not enough to save the turn.
+                    if !inner
+                        .await_active_turn_quiesced(CLAUDE_WAKE_QUIESCE_WAIT)
+                        .await
+                        || inner.begin_cli_initiated_turn().await.is_none()
+                    {
+                        // The wake could not be adopted even after waiting
+                        // for the hand-off. Leave the token armed so a
+                        // later frame can retry, but make this failure mode
+                        // visible.
+                        tracing::warn!(
+                            wait_secs = CLAUDE_WAKE_QUIESCE_WAIT.as_secs(),
+                            "could not open a turn for a Claude wake; the previous turn \
                                  did not hand off in time or the backend is closing"
-                            );
-                            continue;
-                        }
-                    }
-                    inner.take_pending_cli_wake();
-                    match prepare_persistent_stdout_turn(&inner, &mut turn_state).await {
-                        Some(turn) => turn,
-                        None => continue,
+                        );
+                        continue;
                     }
                 }
-            };
+                inner.take_pending_cli_wake();
+                match prepare_persistent_stdout_turn(&inner, &mut turn_state).await {
+                    Some(turn) => turn,
+                    None => continue,
+                }
+            }
+        };
 
         if matches!(owner, ClaudeTurnOwner::Compaction(_)) {
             inner.observe_compaction_frame(turn_id, &value).await;
@@ -8173,12 +8410,6 @@ async fn read_claude_stdout_persistent(
                     .await;
             }
             continue;
-        }
-
-        if value.get("type").and_then(Value::as_str) == Some("system")
-            && value.get("subtype").and_then(Value::as_str) == Some("init")
-        {
-            turn_state.awaiting_steer_run = false;
         }
 
         let interrupt_requested = inner.active_turn_interrupted(turn_id).await;
@@ -8231,7 +8462,7 @@ async fn read_claude_stdout_persistent(
             let (outcome_tx, unaccounted) = match inner.settle_result(turn_id, &value).await {
                 ClaudeResultSettlement::Ended(outcome_tx) => (outcome_tx, false),
                 ClaudeResultSettlement::Unaccounted(outcome_tx) => (outcome_tx, true),
-                ClaudeResultSettlement::SteersUnread => {
+                ClaudeResultSettlement::MessagesUnread => {
                     continue_turn_past_result(&inner, &mut turn_state, &value, turn_id, model_hint)
                         .await;
                     continue;
@@ -8483,8 +8714,8 @@ async fn prepare_persistent_stdout_turn(
     Some((turn_id, model_hint, owner))
 }
 
-/// Close out a CLI run that ended before reading every steer, and ready the same
-/// turn for the run that answers them.
+/// Close out a CLI run that left some of the turn's messages unread, and ready
+/// the same turn for the run that answers them.
 async fn continue_turn_past_result(
     inner: &Arc<ClaudeInner>,
     turn_state: &mut PersistentStdoutTurnState,
@@ -8494,7 +8725,7 @@ async fn continue_turn_past_result(
 ) {
     tracing::info!(
         turn_id,
-        "Claude finished a run with steered messages unread"
+        "Claude finished a run with messages of this turn unread"
     );
     let mut summary = std::mem::take(&mut turn_state.summary);
     let segment_index = turn_state.segment.segment_index;
@@ -8525,7 +8756,6 @@ async fn continue_turn_past_result(
     prepare_persistent_stdout_turn(inner, turn_state).await;
     turn_state.summary.context_usage_sequence = context_usage_sequence;
     turn_state.segment.segment_index = segment_index;
-    turn_state.awaiting_steer_run = true;
 }
 
 fn claude_result_turn_outcome(
@@ -8610,30 +8840,37 @@ async fn route_control_response(
                     inner.emit_error("Claude stopped a running sub-agent along with this turn.");
                 }
             }
-            ClaudeControlReply::WithdrawSteer { message_uuid } => match result {
-                // A steer the CLI has already read stays listed: the result
-                // of the run that read it names it.
-                Ok(receipt) => {
-                    if receipt.get("cancelled").and_then(Value::as_bool) == Some(true) {
-                        inner
-                            .state
-                            .with(move |state| {
-                                if let Some(active) = state.active_turn.as_mut() {
-                                    active
-                                        .unread_steers
-                                        .retain(|steer| steer.uuid != message_uuid);
-                                }
-                            })
-                            .await;
+            ClaudeControlReply::Withdraw { message_uuid } => {
+                let withdrawn = match result {
+                    Ok(receipt) => receipt.get("cancelled").and_then(Value::as_bool) == Some(true),
+                    Err(error) => {
+                        tracing::error!(error, "Claude did not withdraw an unread message");
+                        inner.emit_error(
+                            "Claude could not withdraw a message sent during the stopped turn and may still answer it.",
+                        );
+                        false
                     }
-                }
-                Err(error) => {
-                    tracing::error!(error, "Claude did not withdraw a steered message");
-                    inner.emit_error(
-                        "Claude could not withdraw a message sent during the stopped turn and may still answer it.",
-                    );
-                }
-            },
+                };
+                inner
+                    .state
+                    .with(move |state| {
+                        let Some(active) = state.active_turn.as_mut() else {
+                            return;
+                        };
+                        if withdrawn {
+                            active.unread.retain(|message| message.uuid != message_uuid);
+                            active.withdrawn = active.unread.is_empty();
+                        } else if let Some(message) = active
+                            .unread
+                            .iter_mut()
+                            .find(|message| message.uuid == message_uuid)
+                        {
+                            // The result of the run that reads it names it.
+                            message.kept = true;
+                        }
+                    })
+                    .await;
+            }
         }
     } else {
         tracing::debug!("Dropping unmatched Claude control_response request_id={request_id}");
@@ -16436,7 +16673,24 @@ pub struct ClaudeBackend {
 }
 
 struct ClaudeInterrupt {
-    reply: oneshot::Sender<bool>,
+    replacement: Option<protocol::SendMessagePayload>,
+    /// Whether the replacement's turn opened, or `Err` when the interrupt
+    /// failed and the session is closing.
+    reply: oneshot::Sender<Result<bool, ()>>,
+}
+
+impl ClaudeInterrupt {
+    /// Returns whether the session can continue.
+    async fn run(self, handle: &ClaudeCommandHandle) -> bool {
+        let interrupted = handle
+            .inner
+            .cancel_active_turn(self.replacement)
+            .await
+            .map_err(|err| tracing::error!("Failed to interrupt Claude turn: {err}"));
+        let alive = interrupted.is_ok();
+        let _ = self.reply.send(interrupted);
+        alive
+    }
 }
 
 impl ClaudeBackend {
@@ -16648,15 +16902,7 @@ impl ClaudeBackend {
                         let Some(interrupt) = interrupt else {
                             break;
                         };
-                        let interrupted = match handle.execute(SessionCommand::CancelConversation).await {
-                            Ok(()) => true,
-                            Err(err) => {
-                                tracing::error!("Failed to interrupt Claude turn: {err}");
-                                false
-                            }
-                        };
-                        let _ = interrupt.reply.send(interrupted);
-                        if !interrupted {
+                        if !interrupt.run(&handle).await {
                             break;
                         }
                     }
@@ -17779,15 +18025,7 @@ impl Backend for ClaudeBackend {
                         let Some(interrupt) = interrupt else {
                             break;
                         };
-                        let interrupted = match handle.execute(SessionCommand::CancelConversation).await {
-                            Ok(()) => true,
-                            Err(err) => {
-                                tracing::error!("Failed to interrupt resumed Claude turn: {err}");
-                                false
-                            }
-                        };
-                        let _ = interrupt.reply.send(interrupted);
-                        if !interrupted {
+                        if !interrupt.run(&handle).await {
                             break;
                         }
                     }
@@ -18161,13 +18399,42 @@ impl Backend for ClaudeBackend {
 
     async fn interrupt(&self) -> bool {
         let (reply, done) = oneshot::channel();
-        if self.interrupt_tx.send(ClaudeInterrupt { reply }).is_err() {
+        let interrupt = ClaudeInterrupt {
+            replacement: None,
+            reply,
+        };
+        if self.interrupt_tx.send(interrupt).is_err() {
             return false;
         }
         // Claude intentionally provides stronger semantics than the Backend
         // trait baseline: for the deferred-cancel race,
         // ClaudeBackend::interrupt().await is a quiescence barrier.
-        done.await.unwrap_or(false)
+        matches!(done.await, Ok(Ok(_)))
+    }
+
+    fn opens_replacement_turns(&self) -> bool {
+        true
+    }
+
+    async fn interrupt_and_send(
+        &self,
+        payload: protocol::SendMessagePayload,
+    ) -> crate::backend::InterruptAndSendOutcome {
+        use crate::backend::InterruptAndSendOutcome;
+
+        let (reply, done) = oneshot::channel();
+        let interrupt = ClaudeInterrupt {
+            replacement: Some(payload.clone()),
+            reply,
+        };
+        if self.interrupt_tx.send(interrupt).is_err() {
+            return InterruptAndSendOutcome::Closed;
+        }
+        match done.await {
+            Ok(Ok(true)) => InterruptAndSendOutcome::Started,
+            Ok(Ok(false)) => InterruptAndSendOutcome::Interrupted(payload),
+            Ok(Err(())) | Err(_) => InterruptAndSendOutcome::Closed,
+        }
     }
 
     async fn shutdown(mut self) {

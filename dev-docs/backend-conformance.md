@@ -31,6 +31,7 @@ Passing real runs recorded on 2026-09-09; `real_slash_commands` was recorded on 
 | `real_mid_turn_steering` | Pass | Pass | — | Pass | — | — | — |
 | `real_late_and_stopped_steering` | Pass | Not run | — | Pass | — | — | — |
 | `real_interrupt_after_background_response` | Pass | Pass | — | — | — | — | Pass |
+| `real_interrupt_and_send_outranks_finished_background_task` | Pass | Not run | — | — | — | — | Pass |
 | `real_conversation_on_resumed_session` | Pass | Pass | Pass | Pass | Pass | Pass | Pass |
 | `real_resumed_session_groups_parallel_tool_calls` | Pass | Pass | Pass | Pass | Pass | Pass | Pass |
 | `real_steering_compaction_and_resume` | Pass | Pass | — | — | Pass | — | Pass |
@@ -2047,6 +2048,17 @@ strict survival cases on Claude, Codex and Hermes. Muse instead declares
 cancellation with its background commands, without claiming session-wide,
 subagent or workflow cancellation. Capability validation requires an explicit,
 non-conflicting scope when interruption and backgrounding coexist.
+
+`real_interrupt_and_send_outranks_finished_background_task` replaces a turn
+while the provider already holds a finished background command's notice, and
+requires the new message to be answered before it. On 2026-12-27 Claude (Haiku)
+and Hermes both answered the notice first when the message was sent after the
+interrupt settled, and passed once each owned the replacement: Claude writes the
+message behind the interrupt, and Hermes holds notice claims until the message
+is submitted. The Codex account had no quota that day, so its case, which uses
+the default interrupt-then-send path, has not run.
+Where the backend accepts steering, one message is still unread when the turn is
+replaced, and it must never be answered.
 
 `InterruptPreservesNativeChildren` promises that interrupting a turn stops only
 the interrupted agent, including when the turn is blocked on the child.

@@ -1613,6 +1613,170 @@ async fn steer_and_send_now_use_distinct_delivery_modes() {
     mock.assert_clean().await;
 }
 
+/// A backend that replaces a running turn in one operation answers the new
+/// message before any work it had waiting, for every way a user can ask for it.
+#[tokio::test]
+async fn atomic_replacement_answers_before_waiting_provider_work() {
+    let mut fixture = Fixture::new().await;
+    let agent = fixture
+        .spawn_scripted(
+            "atomic-replacement",
+            MockScript::one(MockTurn::held_text("launch reply"))
+                .with_busy_self_turn_once()
+                .then(MockTurn::text("replacement reply"))
+                .then(MockTurn::text("provider wake"))
+                .then(MockTurn::held_text("queued A reply"))
+                .then(MockTurn::held_text("send-now reply"))
+                .then(MockTurn::text("steer reply"))
+                .then(MockTurn::text("queued B reply"))
+                .with_user_bubbles()
+                .with_atomic_replacement(),
+        )
+        .await;
+    fixture
+        .next_chat_event_matching(&agent, "launch turn running", |event| {
+            matches!(event, ChatEvent::TypingStatusChanged(true))
+        })
+        .await;
+    fixture
+        .client
+        .send_message(&agent.stream, "queued A".to_owned())
+        .await
+        .unwrap();
+    fixture.expect_queued_messages(&agent, 1).await;
+
+    let replacement = protocol::HumanInputPayload {
+        request_status: false,
+        id: protocol::HumanInputId("atomic-replacement".to_owned()),
+        action: protocol::HumanInputAction::InterruptAndSend,
+        input: steer_payload("replace the turn"),
+    };
+    fixture
+        .client
+        .human_input(&agent.stream, replacement.clone())
+        .await
+        .unwrap();
+    let mut accepted = false;
+    let mut timeline = Vec::new();
+    fixture
+        .next_frame_matching("replacement, provider work, then the queue", |env| {
+            if env.kind == FrameKind::HumanInputStatus {
+                let status: protocol::HumanInputStatusPayload = env.parse_payload().unwrap();
+                assert!(status.id == replacement.id);
+                assert!(matches!(
+                    status.status,
+                    protocol::HumanInputStatus::Accepted { warning: None }
+                ));
+                accepted = true;
+            }
+            if env.stream == agent.stream && env.kind == FrameKind::ChatEvent {
+                match env.parse_payload::<ChatEvent>().unwrap() {
+                    ChatEvent::OperationCancelled(_) => timeline.push("cancelled".to_owned()),
+                    ChatEvent::MessageAdded(message)
+                        if matches!(message.sender, protocol::MessageSender::User) =>
+                    {
+                        timeline.push(message.content);
+                    }
+                    ChatEvent::StreamEnd(end) => timeline.push(end.message.content),
+                    _ => {}
+                }
+            }
+            accepted && timeline.last().is_some_and(|entry| entry == "queued A")
+        })
+        .await;
+    assert_eq!(
+        timeline,
+        [
+            "cancelled",
+            "replace the turn",
+            "replacement reply",
+            "provider wake",
+            "queued A"
+        ]
+    );
+    fixture
+        .next_chat_event_matching(&agent, "queued A running", |event| {
+            matches!(event, ChatEvent::TypingStatusChanged(true))
+        })
+        .await;
+
+    // The replacement settled, so its resend neither cancels nor repeats it.
+    fixture
+        .client
+        .human_input(&agent.stream, replacement.clone())
+        .await
+        .unwrap();
+    for message in ["queued B", "queued C"] {
+        fixture
+            .client
+            .send_message(&agent.stream, message.to_owned())
+            .await
+            .unwrap();
+    }
+    let queued = fixture.expect_queued_messages(&agent, 2).await;
+    fixture
+        .client
+        .send_queued_message_now(
+            &agent.stream,
+            SendQueuedMessageNowPayload {
+                id: queued.messages[1].id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let remaining = fixture.expect_queued_messages(&agent, 1).await;
+    assert_eq!(remaining.messages[0].message, "queued B");
+    fixture
+        .next_chat_event_matching(&agent, "send-now replaces the turn", |event| {
+            assert!(!is_user_message(event, "replace the turn"));
+            assert!(!is_user_message(event, "queued B"));
+            is_user_message(event, "queued C")
+        })
+        .await;
+    fixture
+        .next_chat_event_matching(
+            &agent,
+            "send-now turn held",
+            |event| matches!(event, ChatEvent::StreamEnd(end) if end.message.content == "send-now reply"),
+        )
+        .await;
+
+    fixture
+        .client
+        .steer_message_payload(&agent.stream, steer_payload("steer by replacing"))
+        .await
+        .unwrap();
+    let mut timeline = Vec::new();
+    fixture
+        .next_chat_event_matching(&agent, "steer, then the rest of the queue", |event| {
+            match event {
+                ChatEvent::OperationCancelled(_) => timeline.push("cancelled".to_owned()),
+                ChatEvent::MessageAdded(message)
+                    if matches!(message.sender, protocol::MessageSender::User) =>
+                {
+                    timeline.push(message.content.clone());
+                }
+                ChatEvent::StreamEnd(end) => timeline.push(end.message.content.clone()),
+                _ => {}
+            }
+            timeline
+                .last()
+                .is_some_and(|entry| entry == "queued B reply")
+        })
+        .await;
+    assert_eq!(
+        timeline,
+        [
+            "cancelled",
+            "steer by replacing",
+            "steer reply",
+            "queued B",
+            "queued B reply"
+        ]
+    );
+    fixture.mock(&agent).await.assert_clean().await;
+}
+
 #[tokio::test]
 async fn pending_stop_does_not_block_the_connection() {
     let mut fixture = Fixture::new().await;

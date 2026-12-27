@@ -258,6 +258,7 @@ pub struct MockBackend {
     scripted_busy_self_turn: bool,
     controlled_resume_replay: Option<MockResumeReplay>,
     mid_turn_steering: bool,
+    atomic_replacement: bool,
     shutdown_gate: Option<gate::MockGate>,
     interrupt_gate: Option<gate::MockGate>,
     send_gate: Option<gate::MockGate>,
@@ -297,6 +298,7 @@ impl MockBackend {
         }
         let scripted_busy_self_turn = launch_script.busy_self_turn_once;
         let mid_turn_steering = launch_script.mid_turn_steering;
+        let atomic_replacement = launch_script.atomic_replacement;
         let shutdown_gate = launch_script.shutdown_gate.clone();
         let interrupt_gate = launch_script.interrupt_gate.clone();
         let send_gate = launch_script.send_gate.clone();
@@ -395,6 +397,7 @@ impl MockBackend {
                 scripted_busy_self_turn,
                 controlled_resume_replay: None,
                 mid_turn_steering,
+                atomic_replacement,
                 shutdown_gate: shutdown_gate.clone(),
                 interrupt_gate,
                 send_gate: send_gate.clone(),
@@ -451,6 +454,7 @@ impl MockBackend {
             };
         let scripted_busy_self_turn = launch_script.busy_self_turn_once;
         let mid_turn_steering = launch_script.mid_turn_steering;
+        let atomic_replacement = launch_script.atomic_replacement;
         let shutdown_gate = launch_script.shutdown_gate.clone();
         let interrupt_gate = launch_script.interrupt_gate.clone();
         let send_gate = launch_script.send_gate.clone();
@@ -532,6 +536,7 @@ impl MockBackend {
                     scripted_busy_self_turn,
                     controlled_resume_replay: resume_replay.clone(),
                     mid_turn_steering,
+                    atomic_replacement,
                     shutdown_gate: shutdown_gate.clone(),
                     interrupt_gate,
                     send_gate: send_gate.clone(),
@@ -611,6 +616,7 @@ impl MockBackend {
                 scripted_busy_self_turn,
                 controlled_resume_replay,
                 mid_turn_steering,
+                atomic_replacement,
                 shutdown_gate: shutdown_gate.clone(),
                 interrupt_gate,
                 send_gate: send_gate.clone(),
@@ -641,6 +647,7 @@ impl MockBackend {
         };
         let scripted_busy_self_turn = launch_script.busy_self_turn_once;
         let mid_turn_steering = launch_script.mid_turn_steering;
+        let atomic_replacement = launch_script.atomic_replacement;
         let shutdown_gate = launch_script.shutdown_gate.clone();
         let interrupt_gate = launch_script.interrupt_gate.clone();
         let send_gate = launch_script.send_gate.clone();
@@ -739,6 +746,7 @@ impl MockBackend {
                 scripted_busy_self_turn,
                 controlled_resume_replay: None,
                 mid_turn_steering,
+                atomic_replacement,
                 shutdown_gate: shutdown_gate.clone(),
                 interrupt_gate,
                 send_gate: send_gate.clone(),
@@ -1189,6 +1197,35 @@ impl Backend for MockBackend {
             self.control.record_interrupt_request();
         }
         accepted
+    }
+
+    fn opens_replacement_turns(&self) -> bool {
+        self.atomic_replacement
+    }
+
+    async fn interrupt_and_send(
+        &self,
+        payload: protocol::SendMessagePayload,
+    ) -> crate::backend::InterruptAndSendOutcome {
+        use crate::backend::InterruptAndSendOutcome;
+        if !self.interrupt().await {
+            return InterruptAndSendOutcome::Refused(payload);
+        }
+        if !self.atomic_replacement {
+            return InterruptAndSendOutcome::Interrupted(payload);
+        }
+        if !self.send(AgentInput::SendMessage(payload)).await {
+            return InterruptAndSendOutcome::Closed;
+        }
+        // Work the provider had waiting runs behind the replacement.
+        if self.scripted_busy_self_turn
+            && !self
+                .busy_self_turn_fired
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let _ = self.command_tx.send(MockCommand::EmitBusySelfTurn);
+        }
+        InterruptAndSendOutcome::Started
     }
 
     async fn shutdown(mut self) {

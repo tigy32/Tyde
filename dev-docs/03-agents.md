@@ -1084,8 +1084,12 @@ pub trait Backend: Send + 'static {
 The trait has since grown beyond this minimal sketch. In addition to
 `session_id()` / `resume()` / `list_sessions()` from `05-session-resume.md`, it
 exposes `interrupt(&self) -> bool` (cooperative cancel of the active turn,
-returns `false` if unsupported) and `shutdown(self)` (hard teardown). The agent
-actor type-erases these through a `BackendSender` so the actor loop can drive
+returns `false` if unsupported) and `shutdown(self)` (hard teardown).
+`interrupt_and_send(&self, payload)` replaces the running turn with a new
+message as one operation. A provider that can start its own work between an
+interrupt and a later send must override it, or that work answers first; the
+default interrupts and hands the message back for the actor to send at idle.
+The agent actor type-erases these through a `BackendSender` so the actor loop can drive
 any concrete backend.
 
 ### EventStream
