@@ -267,6 +267,37 @@ impl AcpRpcOwner {
     }
 }
 
+pub(crate) struct AcpRequestPermit {
+    lease: AcpRpcLease,
+    rpc: Arc<AcpRpc>,
+}
+
+impl AcpRequestPermit {
+    /// Queue the request behind everything already written to the process.
+    pub(crate) fn submit(self, method: &str, params: Value) -> AcpSubmittedRequest {
+        AcpSubmittedRequest {
+            result: self.rpc.submit(method, params),
+            _lease: self.lease,
+        }
+    }
+}
+
+pub(crate) struct AcpSubmittedRequest {
+    result: oneshot::Receiver<Result<Value, AcpRequestError>>,
+    _lease: AcpRpcLease,
+}
+
+impl AcpSubmittedRequest {
+    /// Cancel-safe until it resolves; must not be awaited again after that.
+    pub(crate) async fn response(&mut self) -> Result<Value, AcpRequestError> {
+        (&mut self.result).await.unwrap_or_else(|_| {
+            Err(AcpRequestError::Transport(
+                "ACP response channel closed".to_string(),
+            ))
+        })
+    }
+}
+
 pub struct AcpBridge {
     rpc: AcpRpcOwner,
     inbound_tx: mpsc::UnboundedSender<AcpInbound>,
@@ -309,10 +340,18 @@ impl AcpBridge {
         method: &str,
         params: Value,
     ) -> Result<Value, AcpRequestError> {
+        self.request_permit()
+            .await
+            .submit(method, params)
+            .response()
+            .await
+    }
+
+    /// Admission to the live process, taken ahead of a request so that
+    /// submitting it needs no await and can share a state transition.
+    pub(crate) async fn request_permit(&self) -> AcpRequestPermit {
         let (lease, rpc) = self.rpc.acquire(false).await;
-        let outcome = rpc.request(method, params).await;
-        drop(lease);
-        outcome
+        AcpRequestPermit { lease, rpc }
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
@@ -1751,7 +1790,11 @@ impl AcpRpc {
         ))
     }
 
-    async fn request(&self, method: &str, params: Value) -> Result<Value, AcpRequestError> {
+    fn submit(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> oneshot::Receiver<Result<Value, AcpRequestError>> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",
@@ -1769,14 +1812,15 @@ impl AcpRpc {
             pending.insert(id, tx);
         });
 
+        let (reply, result) = oneshot::channel();
         let written = match self.stdin.enqueue_line(format!("{payload}\n")) {
             Ok(written) => written,
             Err(err) => {
                 drop(registration);
-                return Err(AcpRequestError::Transport(err));
+                let _ = reply.send(Err(AcpRequestError::Transport(err)));
+                return result;
             }
         };
-        let (reply, result) = oneshot::channel();
         // A submitted request stays outstanding even if its caller disappears:
         // restart must still refuse it until the provider answers or exits.
         crate::backend::subprocess::spawn(async move {
@@ -1795,11 +1839,7 @@ impl AcpRpc {
             drop(registration);
             let _ = reply.send(outcome);
         });
-        result.await.unwrap_or_else(|_| {
-            Err(AcpRequestError::Transport(
-                "ACP response channel closed".to_string(),
-            ))
-        })
+        result
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), String> {

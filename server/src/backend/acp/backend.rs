@@ -24,17 +24,18 @@ use crate::acp::adapter::{
     AcpSessionKind, AcpSlashCommandCtx, AcpSlashCommandPlan, adapter_for_session, adapter_for_spec,
 };
 use crate::acp::{
-    AcpBridge, AcpInbound, AcpRequestError, AcpRequestOrigin, AcpSpawnSpec, AcpStateActor,
-    acp_mcp_servers_json, extract_images_from_update, extract_message_id, extract_text_from_update,
-    extract_tool_call_id, map_plan_status, parse_tool_call_completion, parse_tool_call_request,
+    AcpBridge, AcpInbound, AcpRequestError, AcpRequestOrigin, AcpRequestPermit, AcpSpawnSpec,
+    AcpStateActor, AcpSubmittedRequest, acp_mcp_servers_json, extract_images_from_update,
+    extract_message_id, extract_text_from_update, extract_tool_call_id, map_plan_status,
+    parse_tool_call_completion, parse_tool_call_request,
 };
 use crate::backend::turn_emitter::{
     AgentName, ResponseHandle, RetryAttemptPayload, StreamEndPayload, TurnEmitter,
 };
 use crate::backend::{
     BackendDiscoveryError, BackendStartupError, ResolvedSpawnConfig, SessionCommand,
-    StartupMcpServer, backend_fork_unsupported_message, normalize_mcp_call_tool_result,
-    render_combined_spawn_instructions,
+    StartupMcpServer, SteerOutcome, backend_fork_unsupported_message,
+    normalize_mcp_call_tool_result, render_combined_spawn_instructions,
 };
 use crate::process_env;
 use crate::sub_agent::SubAgentEmitter;
@@ -670,6 +671,9 @@ struct KiroState {
     /// The set last advertised on the stream. Consulted to deliver an invoking
     /// message verbatim, and so only a real change is published again.
     slash_commands: Option<SlashCommandCatalog>,
+    /// Exactly what the agent advertised, before its adapter filters the set.
+    advertised_slash_commands: Option<SlashCommandCatalog>,
+    prompt_steering: PromptSteering,
     active_response: Option<ResponseHandle>,
     active_stream_text: String,
     active_stream_tool_calls: Vec<ToolUseData>,
@@ -732,6 +736,178 @@ struct KiroState {
     antigravity_cumulative_usage: TokenUsage,
     antigravity_current_context_usage: Option<CurrentContextUsage>,
     pending_compaction: Option<PendingGrokCompaction>,
+}
+
+/// Admission of steers into the prompt that is running. Only a backend that
+/// calls `KiroBackend::steer_with_prompt` ever uses it.
+#[derive(Default)]
+struct PromptSteering {
+    slot: SteerSlot,
+    /// Inputs taken from the caller whose handling has not finished.
+    accepted_inputs: usize,
+    /// One of those inputs is a prompt the agent has been given.
+    dispatched: bool,
+    waiting: Vec<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+enum SteerSlot {
+    /// No prompt is outstanding, or the turn has begun to settle.
+    #[default]
+    Closed,
+    Open(oneshot::Sender<PendingSteer>),
+    /// The running prompt owns a steer the agent has not acknowledged yet.
+    Taken,
+}
+
+/// A steer already written to the agent, owned by the prompt it joined.
+struct PendingSteer {
+    request: AcpSubmittedRequest,
+    payload: SendMessagePayload,
+    outcome: oneshot::Sender<SteerOutcome>,
+}
+
+enum SteerAdmission {
+    Submitted(oneshot::Receiver<SteerOutcome>),
+    /// An accepted prompt has not reached the agent, or another steer is
+    /// unacknowledged. Ask again once the state changes.
+    Wait(oneshot::Receiver<()>, SendMessagePayload),
+    Refused(SteerOutcome),
+}
+
+impl PromptSteering {
+    fn wake(&mut self) {
+        for waiter in self.waiting.drain(..) {
+            let _ = waiter.send(());
+        }
+    }
+
+    fn open(&mut self) -> oneshot::Receiver<PendingSteer> {
+        let (slot, steers) = oneshot::channel();
+        self.slot = SteerSlot::Open(slot);
+        self.wake();
+        steers
+    }
+
+    /// Close the slot unless a steer already took it. Returns whether one did.
+    fn close_unless_taken(&mut self) -> bool {
+        if matches!(self.slot, SteerSlot::Taken) {
+            return true;
+        }
+        self.slot = SteerSlot::Closed;
+        false
+    }
+
+    fn end_prompt(&mut self) {
+        self.slot = SteerSlot::Closed;
+        self.dispatched = false;
+        self.wake();
+    }
+
+    fn input_finished(&mut self) {
+        self.accepted_inputs = self.accepted_inputs.saturating_sub(1);
+        self.wake();
+    }
+}
+
+impl KiroState {
+    /// Decide a steer and write it to the agent in one transition, so it can
+    /// neither overtake the prompt it joins nor reach a turn that has ended.
+    fn admit_steer(
+        &mut self,
+        permit: AcpRequestPermit,
+        params: Value,
+        payload: SendMessagePayload,
+        emitter: &TurnEmitter,
+    ) -> SteerAdmission {
+        let running = !self.cancelled && !self.provider_turn_quarantined;
+        let steering = &mut self.prompt_steering;
+        let slot = match std::mem::take(&mut steering.slot) {
+            SteerSlot::Open(slot) if running => slot,
+            unavailable => {
+                let taken = running && matches!(unavailable, SteerSlot::Taken);
+                steering.slot = unavailable;
+                if taken || steering.accepted_inputs > usize::from(steering.dispatched) {
+                    let (wake, woken) = oneshot::channel();
+                    steering.waiting.push(wake);
+                    return SteerAdmission::Wait(woken, payload);
+                }
+                // The prompt has answered, but the turn still runs on its children
+                // or tools and has no prompt left to join.
+                let continuing = running
+                    && steering.dispatched
+                    && (self.antigravity_turn_spawned_children > 0
+                        || !emitter.open_foreground_tool_ids().is_empty());
+                return SteerAdmission::Refused(if continuing {
+                    SteerOutcome::Unsupported(payload)
+                } else {
+                    SteerOutcome::NoActiveTurn(payload)
+                });
+            }
+        };
+        // The agent holds a command until the turn ends, and a turn blocked on
+        // the user takes their answer, not a message.
+        if payload.tool_response.is_some()
+            || !self.pending_antigravity_questions.is_empty()
+            || [&self.slash_commands, &self.advertised_slash_commands]
+                .into_iter()
+                .any(|commands| {
+                    crate::backend::invokes_slash_command(commands.as_ref(), &payload.message)
+                })
+        {
+            steering.slot = SteerSlot::Open(slot);
+            return SteerAdmission::Refused(SteerOutcome::Unsupported(payload));
+        }
+        let (outcome, decided) = oneshot::channel();
+        let steer = PendingSteer {
+            request: permit.submit("session/prompt", params),
+            payload,
+            outcome,
+        };
+        steering.slot = SteerSlot::Taken;
+        match slot.send(steer) {
+            Ok(()) => SteerAdmission::Submitted(decided),
+            // The turn's task was torn down with the session.
+            Err(_) => SteerAdmission::Refused(SteerOutcome::Closed),
+        }
+    }
+}
+
+/// The failure a completed `session/prompt` reports in its result.
+fn prompt_failure(response: &Value) -> Option<String> {
+    let stop_reason = response.get("stopReason").and_then(Value::as_str)?;
+    ["failed", "error"]
+        .iter()
+        .any(|failed| stop_reason.eq_ignore_ascii_case(failed))
+        .then(|| {
+            response
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| response.get("message").and_then(Value::as_str))
+                .unwrap_or("Agent prompt failed")
+                .to_owned()
+        })
+}
+
+/// Session state a prompt is built from.
+struct PromptContext {
+    session_id: String,
+    model: Option<String>,
+    mode: Option<String>,
+    steering: Option<String>,
+    workspace_roots: Option<Vec<String>>,
+}
+
+impl PromptContext {
+    fn read(state: &KiroState) -> Self {
+        Self {
+            session_id: state.session_id.clone(),
+            model: state.model.clone(),
+            mode: state.mode.clone(),
+            steering: state.steering_content.clone(),
+            workspace_roots: state.workspace_roots.clone(),
+        }
+    }
 }
 
 struct PendingGrokCompaction {
@@ -1092,6 +1268,16 @@ impl KiroAdmission {
                     .is_some_and(|(active, _)| active == id)
             {
                 state.pending_compaction = None;
+            }
+            if matches!(
+                phase,
+                KiroAdmissionPhase::Prompt | KiroAdmissionPhase::Compaction
+            ) && state
+                .prompt_admission
+                .active
+                .is_some_and(|(active, _)| active == id)
+            {
+                state.prompt_steering.end_prompt();
             }
             state.prompt_admission.release(id);
         }
@@ -1587,43 +1773,251 @@ impl KiroInner {
         }
     }
 
-    async fn request_prompt_with_retry(&self, params: Value) -> Result<Value, AcpRequestError> {
-        let mut attempt = 0u64;
-        loop {
-            match self
-                .bridge
-                .request_typed("session/prompt", params.clone())
-                .await
-            {
-                Ok(response) => return Ok(response),
-                Err(error)
-                    if attempt < KIRO_PROMPT_MAX_RETRIES
-                        && kiro_prompt_error_is_retryable(&error.to_string()) =>
-                {
-                    if self.state.with(|state| state.cancelled).await {
-                        return Err(error);
-                    }
-                    attempt += 1;
-                    let backoff_ms = 250u64
-                        .saturating_mul(1u64 << attempt.saturating_sub(1))
-                        .min(2_000);
-                    eprintln!(
-                        "TYDE ACP PROMPT RETRY attempt={attempt} max_retries={KIRO_PROMPT_MAX_RETRIES} backoff_ms={backoff_ms} error={error}"
-                    );
-                    self.emitter.retry_attempt(RetryAttemptPayload {
-                        attempt,
-                        max_retries: KIRO_PROMPT_MAX_RETRIES,
-                        error: &error.to_string(),
-                        backoff_ms,
-                    });
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    if self.state.with(|state| state.cancelled).await {
-                        return Err(error);
-                    }
+    /// Write a prompt to the agent and open it to steering in one transition.
+    /// Returns `None` when a retry finds the turn cancelled.
+    async fn submit_prompt(
+        &self,
+        params: Value,
+        retry: bool,
+    ) -> Option<(AcpSubmittedRequest, oneshot::Receiver<PendingSteer>)> {
+        let permit = self.bridge.request_permit().await;
+        self.state
+            .with(move |state| {
+                if retry && state.cancelled {
+                    return None;
                 }
-                Err(error) => return Err(error),
+                let request = permit.submit("session/prompt", params);
+                state.prompt_steering.dispatched = true;
+                Some((request, state.prompt_steering.open()))
+            })
+            .await
+    }
+
+    /// Run a turn's prompt, and every steer that joins it, to the result that
+    /// ends the turn.
+    ///
+    /// A steer is a second `session/prompt`. The agent answers the prompt that
+    /// was running as soon as it takes the steer in, and the steer's own
+    /// response then stands for the turn. Whichever response arrives last
+    /// decides it.
+    async fn run_prompt(&self, params: Value) -> Result<Value, AcpRequestError> {
+        enum First {
+            Running(Result<Value, AcpRequestError>),
+            Steer(Result<Value, AcpRequestError>),
+        }
+
+        let mut attempt = 0u64;
+        let mut steered = false;
+        let (mut running, mut steers) = self
+            .submit_prompt(params.clone(), false)
+            .await
+            .expect("a first prompt is always submitted");
+        loop {
+            let (joined, finished) = tokio::select! {
+                biased;
+                Ok(steer) = &mut steers => (Some(steer), None),
+                result = running.response() => {
+                    let taken = self
+                        .state
+                        .with(|state| state.prompt_steering.close_unless_taken())
+                        .await;
+                    let joined = if taken { (&mut steers).await.ok() } else { None };
+                    (joined, Some(result))
+                }
+            };
+            let Some(mut steer) = joined else {
+                match finished.expect("a prompt without a steer ends with its own result") {
+                    Err(error)
+                        if !steered
+                            && attempt < KIRO_PROMPT_MAX_RETRIES
+                            && kiro_prompt_error_is_retryable(&error.to_string()) =>
+                    {
+                        attempt += 1;
+                        let Some(resubmitted) =
+                            self.retry_prompt(params.clone(), attempt, &error).await
+                        else {
+                            return Err(error);
+                        };
+                        (running, steers) = resubmitted;
+                        continue;
+                    }
+                    result => return result,
+                }
+            };
+            let first = match finished {
+                Some(result) => First::Running(result),
+                None => tokio::select! {
+                    biased;
+                    result = steer.request.response() => First::Steer(result),
+                    result = running.response() => First::Running(result),
+                },
+            };
+            match first {
+                First::Running(Err(error @ AcpRequestError::Transport(_)))
+                | First::Steer(Err(error @ AcpRequestError::Transport(_))) => {
+                    let _ = steer.outcome.send(SteerOutcome::Closed);
+                    return Err(error);
+                }
+                First::Steer(Err(AcpRequestError::Rejected(error))) => {
+                    tracing::info!(
+                        backend = self.adapter.display_name(),
+                        error,
+                        "Agent refused a steer; its running turn is unaffected"
+                    );
+                    let _ = steer.outcome.send(SteerOutcome::Unsupported(steer.payload));
+                }
+                First::Running(answered) => {
+                    running = steer.request;
+                    steered = true;
+                    self.join_steer(steer.payload, steer.outcome, answered)
+                        .await;
+                }
+                // The agent took the two prompts in the other order.
+                First::Steer(answered) => {
+                    steered = true;
+                    self.join_steer(steer.payload, steer.outcome, answered)
+                        .await;
+                }
+            }
+            steers = self.state.with(|state| state.prompt_steering.open()).await;
+        }
+    }
+
+    /// Take a steer into the turn once the first of its two prompts has
+    /// `answered`. The agent still holds the other, so the turn stays open for
+    /// it, and a failure in the first is reported here or not at all.
+    async fn join_steer(
+        &self,
+        payload: SendMessagePayload,
+        outcome: oneshot::Sender<SteerOutcome>,
+        answered: Result<Value, AcpRequestError>,
+    ) {
+        let images = crate::backend::protocol_images_to_attachments(payload.images);
+        self.emit_user_message_added(&payload.message, images.as_deref(), payload.origin);
+        let _ = outcome.send(SteerOutcome::Accepted);
+        let failure = match answered {
+            Ok(response) => prompt_failure(&response),
+            Err(error) => Some(format!(
+                "{} request failed: {error}",
+                self.adapter.display_name()
+            )),
+        };
+        if let Some(failure) = failure
+            && !self.state.with(|state| state.cancelled).await
+        {
+            self.emitter.backend_error(&failure);
+        }
+    }
+
+    async fn retry_prompt(
+        &self,
+        params: Value,
+        attempt: u64,
+        error: &AcpRequestError,
+    ) -> Option<(AcpSubmittedRequest, oneshot::Receiver<PendingSteer>)> {
+        let cancelled = self
+            .state
+            .with(|state| {
+                // A steer sent before the retry waits for it.
+                state.prompt_steering.dispatched = false;
+                state.cancelled
+            })
+            .await;
+        if cancelled {
+            return None;
+        }
+        let backoff_ms = 250u64
+            .saturating_mul(1u64 << attempt.saturating_sub(1))
+            .min(2_000);
+        eprintln!(
+            "TYDE ACP PROMPT RETRY attempt={attempt} max_retries={KIRO_PROMPT_MAX_RETRIES} backoff_ms={backoff_ms} error={error}"
+        );
+        self.emitter.retry_attempt(RetryAttemptPayload {
+            attempt,
+            max_retries: KIRO_PROMPT_MAX_RETRIES,
+            error: &error.to_string(),
+            backoff_ms,
+        });
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        self.submit_prompt(params, true).await
+    }
+
+    /// Offer a message to the running turn as a second `session/prompt`.
+    async fn steer(&self, mut payload: SendMessagePayload) -> SteerOutcome {
+        loop {
+            if self.shutting_down.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+                return SteerOutcome::Closed;
+            }
+            let context = self.state.with(|state| PromptContext::read(state)).await;
+            let images = crate::backend::protocol_images_to_attachments(payload.images.clone());
+            let params = match self.prompt_params(&context, &payload.message, images, false) {
+                Ok(params) => params,
+                Err(error) => {
+                    tracing::warn!(error, "Cannot build a steer for the running turn");
+                    return SteerOutcome::Unsupported(payload);
+                }
+            };
+            let permit = self.bridge.request_permit().await;
+            let emitter = Arc::clone(&self.emitter);
+            let admission = self
+                .state
+                .with(move |state| state.admit_steer(permit, params, payload, &emitter))
+                .await;
+            match admission {
+                SteerAdmission::Submitted(decided) => {
+                    return decided.await.unwrap_or(SteerOutcome::Closed);
+                }
+                SteerAdmission::Wait(changed, returned) => {
+                    payload = returned;
+                    let _ = changed.await;
+                }
+                SteerAdmission::Refused(outcome) => return outcome,
             }
         }
+    }
+
+    fn prompt_params(
+        &self,
+        context: &PromptContext,
+        message: &str,
+        images: Option<Vec<ImageAttachment>>,
+        invokes_command: bool,
+    ) -> Result<Value, String> {
+        let text = if invokes_command {
+            message.to_owned()
+        } else {
+            let steered = match context.steering.as_deref() {
+                Some(steering) if !self.adapter.delivers_system_prompt_natively() => {
+                    self.adapter.steered_prompt(steering, message)
+                }
+                _ => message.to_owned(),
+            };
+            crate::backend::workspace_prompt(&steered, context.workspace_roots.as_deref())?
+        };
+        let mut prompt_blocks = vec![json!({"type": "text", "text": text})];
+        for image in images.into_iter().flatten() {
+            prompt_blocks.push(json!({
+                "type": "image",
+                "mimeType": image.media_type,
+                "data": image.data,
+            }));
+        }
+        let mut params = json!({
+            "sessionId": context.session_id,
+            "prompt": prompt_blocks,
+        });
+        self.adapter.decorate_prompt(
+            &mut params,
+            &AcpRequestCtx {
+                session_id: &context.session_id,
+                model: context.model.as_deref(),
+                mode: context.mode.as_deref(),
+                system_prompt: context.steering.as_deref(),
+                workspace_roots: context.workspace_roots.as_deref().unwrap_or(&[]),
+                capabilities: &self.capabilities,
+            },
+        );
+        Ok(params)
     }
 
     async fn execute(self: &Arc<Self>, command: SessionCommand) -> Result<(), String> {
@@ -2000,7 +2394,7 @@ impl KiroInner {
         }
         self.emitter.typing_status_changed(true);
 
-        let (session_id, model, mode, steering, workspace_roots, command_plan) = {
+        let (context, command_plan) = {
             self.state
                 .with({
                     let message = message.clone();
@@ -2035,14 +2429,7 @@ impl KiroInner {
                                     },
                                 )
                             });
-                        (
-                            state.session_id.clone(),
-                            state.model.clone(),
-                            state.mode.clone(),
-                            state.steering_content.clone(),
-                            state.workspace_roots.clone(),
-                            plan,
-                        )
+                        (PromptContext::read(state), plan)
                     }
                 })
                 .await
@@ -2068,65 +2455,22 @@ impl KiroInner {
                         return Ok(());
                     }
                 };
-                self.reply_to_slash_command(reply, model.as_deref());
+                self.reply_to_slash_command(reply, context.model.as_deref());
                 drop(prompt_guard);
                 return Ok(());
             }
             Some(AcpSlashCommandPlan::Reply(reply)) => {
-                self.reply_to_slash_command(reply, model.as_deref());
+                self.reply_to_slash_command(reply, context.model.as_deref());
                 drop(prompt_guard);
                 return Ok(());
             }
         };
 
-        let effective_message = if invokes_command {
-            message.clone()
-        } else {
-            let steered = if self.adapter.delivers_system_prompt_natively() {
-                message.clone()
-            } else if let Some(ref s) = steering {
-                self.adapter.steered_prompt(s, &message)
-            } else {
-                message.clone()
-            };
-            crate::backend::workspace_prompt(&steered, workspace_roots.as_deref())?
-        };
-        let mut prompt_blocks = vec![json!({
-            "type": "text",
-            "text": effective_message,
-        })];
-
-        if let Some(imgs) = images {
-            for image in imgs {
-                prompt_blocks.push(json!({
-                    "type": "image",
-                    "mimeType": image.media_type,
-                    "data": image.data,
-                }));
-            }
-        }
-
-        let mut params = json!({
-            "sessionId": session_id,
-            "prompt": prompt_blocks,
-        });
-
-        let roots_slice = workspace_roots.as_deref().unwrap_or(&[]);
-        self.adapter.decorate_prompt(
-            &mut params,
-            &AcpRequestCtx {
-                session_id: &session_id,
-                model: model.as_deref(),
-                mode: mode.as_deref(),
-                system_prompt: steering.as_deref(),
-                workspace_roots: roots_slice,
-                capabilities: &self.capabilities,
-            },
-        );
+        let params = self.prompt_params(&context, &message, images, invokes_command)?;
 
         self.state.with(|state| state.cancelled = false).await;
 
-        let response = match self.request_prompt_with_retry(params).await {
+        let response = match self.run_prompt(params).await {
             Ok(value) => value,
             Err(err) => {
                 if self.state.with(|state| state.cancelled).await {
@@ -2234,14 +2578,7 @@ impl KiroInner {
             return Ok(());
         }
 
-        if stop_reason == "failed" || stop_reason == "error" {
-            let message = response
-                .get("error")
-                .and_then(|v| v.get("message"))
-                .and_then(Value::as_str)
-                .or_else(|| response.get("message").and_then(Value::as_str))
-                .unwrap_or("Agent prompt failed")
-                .to_string();
+        if let Some(message) = prompt_failure(&response) {
             self.abort_active_turn(&message).await;
             self.emitter.backend_error(&message);
             return Ok(());
@@ -2929,7 +3266,7 @@ std::ops::ControlFlow::Continue(())
             "sessionId": session_id,
             "prompt": [{ "type": "text", "text": prompt }],
         });
-        let response = match self.request_prompt_with_retry(params).await {
+        let response = match self.run_prompt(params).await {
             Ok(value) => value,
             Err(error) => {
                 if self.state.with(|state| state.cancelled).await {
@@ -3025,6 +3362,7 @@ std::ops::ControlFlow::Continue(())
     async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.antigravity_continuation_wake.notify_waiters();
+        self.state.apply(|state| state.prompt_steering.wake());
 
         if self.adapter.backend_kind() == protocol::BackendKind::Antigravity {
             let session_id = self.state.with(|state| state.session_id.clone()).await;
@@ -3076,6 +3414,7 @@ std::ops::ControlFlow::Continue(())
             }
             AcpInbound::Closed { exit_code } => {
                 self.closed.store(true, Ordering::Release);
+                self.state.apply(|state| state.prompt_steering.wake());
                 let code = if self.shutting_down.load(Ordering::Acquire) {
                     Some(0)
                 } else {
@@ -3901,6 +4240,9 @@ std::ops::ControlFlow::Continue({
             );
             return;
         };
+        let advertised = SlashCommandCatalog {
+            commands: commands.clone(),
+        };
         let catalog = SlashCommandCatalog {
             commands: self.adapter.normalize_slash_commands(commands),
         };
@@ -3910,6 +4252,7 @@ std::ops::ControlFlow::Continue({
                 .with({
                     let catalog = catalog.clone();
                     move |state| {
+                        state.advertised_slash_commands = Some(advertised);
                         if state.slash_commands.as_ref() == Some(&catalog) {
                             return std::ops::ControlFlow::Break(());
                         }
@@ -9115,6 +9458,15 @@ fn resolve_agent_session_settings(config: &BackendSpawnConfig) -> protocol::Sess
     }
 }
 
+impl KiroBackend {
+    /// `Backend::steer` for an agent that takes a `session/prompt` sent during
+    /// a turn into that turn. ACP does not define this, so each backend whose
+    /// agent does it opts in.
+    pub(crate) async fn steer_with_prompt(&self, payload: SendMessagePayload) -> SteerOutcome {
+        self.command_handle.inner.steer(payload).await
+    }
+}
+
 impl Backend for KiroBackend {
     async fn relocate_stopped_session(
         _session_id: &SessionId,
@@ -9347,6 +9699,11 @@ impl Backend for KiroBackend {
             if let Some(emitter) = initial_emitter {
                 session.set_subagent_emitter(emitter).await;
             }
+            // The initial prompt is accepted before the caller can steer it.
+            handle
+                .inner
+                .state
+                .apply(|state| state.prompt_steering.accepted_inputs += 1);
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(Ok(handle.clone()));
             }
@@ -9366,14 +9723,18 @@ impl Backend for KiroBackend {
             let initial_handle = handle.clone();
             let initial_command_error_tx = command_error_tx.clone();
             crate::backend::subprocess::spawn(async move {
-                if let Err(err) = initial_handle
+                let result = initial_handle
                     .execute(SessionCommand::SendMessage {
                         origin: initial_origin,
                         message: initial_message,
                         images: initial_images,
                     })
-                    .await
-                {
+                    .await;
+                initial_handle
+                    .inner
+                    .state
+                    .apply(|state| state.prompt_steering.input_finished());
+                if let Err(err) = result {
                     let _ = initial_command_error_tx
                         .send(format!("Failed to send initial ACP prompt: {err}"));
                 }
@@ -9408,6 +9769,10 @@ impl Backend for KiroBackend {
                                         .inner
                                         .in_flight_prompts
                                         .fetch_sub(1, Ordering::SeqCst);
+                                    handle
+                                        .inner
+                                        .state
+                                        .apply(|state| state.prompt_steering.input_finished());
                                     if let Err(err) = result {
                                         let _ = command_error_tx.send(format!(
                                             "Failed to send ACP follow-up prompt: {err}"
@@ -9600,6 +9965,10 @@ impl Backend for KiroBackend {
                                         .inner
                                         .in_flight_prompts
                                         .fetch_sub(1, Ordering::SeqCst);
+                                    handle
+                                        .inner
+                                        .state
+                                        .apply(|state| state.prompt_steering.input_finished());
                                     if let Err(err) = result {
                                         let _ = command_error_tx.send(format!(
                                             "Failed to send resumed ACP follow-up prompt: {err}"
@@ -9749,6 +10118,10 @@ impl Backend for KiroBackend {
                     .inner
                     .in_flight_prompts
                     .fetch_add(1, Ordering::SeqCst);
+                self.command_handle
+                    .inner
+                    .state
+                    .apply(|state| state.prompt_steering.accepted_inputs += 1);
                 if self.input_tx.send(input).is_ok() {
                     true
                 } else {
@@ -9756,6 +10129,10 @@ impl Backend for KiroBackend {
                         .inner
                         .in_flight_prompts
                         .fetch_sub(1, Ordering::SeqCst);
+                    self.command_handle
+                        .inner
+                        .state
+                        .apply(|state| state.prompt_steering.input_finished());
                     false
                 }
             }

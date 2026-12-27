@@ -16,7 +16,7 @@ their separate execution mode.
 
 ## Migration coverage
 
-Passing real runs recorded on 2026-09-09; `real_slash_commands` was recorded on 2026-09-14 (Claude, Codex, Antigravity) and 2026-09-15 (Kiro, Grok, OpenCode, Hermes); `real_mid_turn_steering` was recorded on 2026-09-20 (Codex) and 2026-12-27 (Claude); `real_late_and_stopped_steering` was recorded on 2026-12-27 for Claude only, because the Codex account had no quota left. A dash means the backend does not declare the case’s required capabilities or native skill delivery. The existing Codex configuration case applies only to Codex.
+Passing real runs recorded on 2026-09-09; `real_slash_commands` was recorded on 2026-09-14 (Claude, Codex, Antigravity) and 2026-09-15 (Kiro, Grok, OpenCode, Hermes); `real_mid_turn_steering` was recorded on 2026-09-20 (Codex) and 2026-12-27 (Claude, Antigravity); `real_late_and_stopped_steering` was recorded on 2026-12-27 for Claude and Antigravity only, because the Codex account had no quota left. A dash means the backend does not declare the case’s required capabilities or native skill delivery. The existing Codex configuration case applies only to Codex.
 
 | Scenario | Claude | Codex | Kiro | Antigravity | Grok | OpenCode | Hermes |
 |---|---|---|---|---|---|---|---|
@@ -28,8 +28,8 @@ Passing real runs recorded on 2026-09-09; `real_slash_commands` was recorded on 
 | `real_session_speed` | Pass | Pass | — | — | — | — | — |
 | `real_tool_type_mappings` | Pass | Pass | Pass | Pass | Pass | Pass | Pass |
 | `real_interruption` | Pass | Pass | — | Pass | Pass | — | Pass |
-| `real_mid_turn_steering` | Pass | Pass | — | — | — | — | — |
-| `real_late_and_stopped_steering` | Pass | Not run | — | — | — | — | — |
+| `real_mid_turn_steering` | Pass | Pass | — | Pass | — | — | — |
+| `real_late_and_stopped_steering` | Pass | Not run | — | Pass | — | — | — |
 | `real_interrupt_after_background_response` | Pass | Pass | — | — | — | — | Pass |
 | `real_conversation_on_resumed_session` | Pass | Pass | Pass | Pass | Pass | Pass | Pass |
 | `real_resumed_session_groups_parallel_tool_calls` | Pass | Pass | Pass | Pass | Pass | Pass | Pass |
@@ -450,7 +450,37 @@ user row, so resume replay restores it from there.
 
 `real_late_and_stopped_steering` covers a steer read after a command, one sent
 while the final answer is being written, one unread when the user stops the
-turn, and replay of the first two after a resume.
+turn, and replay of the first two after a resume. The stopped turn answers to
+the cancellation contract: `OperationCancelled` discards an open response, and
+ACP backends declare a running tool on that response.
+
+## Gemini steering
+
+`agy acp` takes a second `session/prompt` sent during a turn as a steer
+([ACP docs](https://antigravity.google/docs/cli/acp.md)). The docs do not say
+what each response means. In direct sessions with agy 1.6.4, the running
+prompt's response arrives as soon as the steer is taken in, and the steer's own
+response then ends the turn. The adapter relies on that: the last outstanding
+response decides the turn, and one lease and one set of per-turn accounting
+cover the whole chain.
+
+- One steer is outstanding at a time. Several sent together arrived out of
+  order, and a cancel sent behind them left one running.
+- A steer is written in the state transition that admits it, so it cannot
+  overtake its prompt or reach a turn that has begun to settle. A steer sent
+  before an accepted prompt is dispatched waits for it.
+- agy refuses a steer while a question or permission is open, and holds a slash
+  command until the turn ends. Both return `Unsupported`, as does any other
+  refusal. A refusal leaves the running prompt alone.
+- agy holds the prompt's response until sub-agents finish, so a steer joins
+  while they run. If the prompt has answered but the turn still waits on
+  children or tools, a steer returns `Unsupported`.
+- Once a steer joins, neither prompt is retried, because a retry could deliver
+  a message twice. If the prompt fails with a steer outstanding, the failure is
+  shown and the turn stays open for the steer's answer.
+
+`KiroBackend::steer_with_prompt` is opt-in. ACP does not define steering, so
+Kiro, Grok and OpenCode do not use it.
 
 ## Child user-question policy and superseding input
 

@@ -5951,14 +5951,12 @@ async fn real_late_and_stopped_steering<B: Backend>(host: &mut Harness<B>) {
             break;
         }
     }
-    assert!(
-        stopped
-            .events()
-            .iter()
-            .any(|event| matches!(event, ChatEvent::OperationCancelled(_))),
-        "{}: the stopped turn did not report its cancellation",
-        stopped.label()
-    );
+    // Cancelling discards the open response, and with it any tool declared
+    // there, so a stopped turn answers to the cancellation contract instead of
+    // the one for completed turns.
+    assert_cancelled_turn(&stopped, false);
+    assert_every_request_is_named(&stopped);
+    assert_every_request_completed_exactly_once(&stopped);
     let after_stop = drain_events_for(host, STEER_IDLE_SETTLE).await;
     assert!(
         !after_stop.iter().any(|event| matches!(
@@ -5972,7 +5970,7 @@ async fn real_late_and_stopped_steering<B: Backend>(host: &mut Harness<B>) {
     );
     let after = ask_expecting_delivery(host, &agent, &launch_prompt()).await;
     assert_ready_handshake(&after);
-    assert_universal_contract(&[launched, steered, stopped, after]);
+    assert_universal_contract(&[launched, steered, after]);
 
     let stored = stored_session(host).await;
     assert_clean_close(host, &agent).await;
@@ -9595,11 +9593,6 @@ fn assert_wrote_file(turn: &Turn, workspace: &Path, payload: &str) {
 
 fn assert_cancellation_contract(interrupted: &Interrupted) {
     let turn = interrupted.turn();
-    assert_no_error_message(&turn.label(), turn.events());
-    assert_no_unknown_backend_event(turn);
-    assert_streams_are_balanced_for_cancellation(turn);
-    assert_no_completion_without_request(turn);
-
     let Some(settled_in) = interrupted.settled_in() else {
         panic!(
             "{}: never reported going idle in the {}s after the interrupt. The stop button leaves \
@@ -9623,6 +9616,14 @@ fn assert_cancellation_contract(interrupted: &Interrupted) {
         turn.label(),
         settled_in.as_secs_f64()
     );
+    assert_cancelled_turn(turn, interrupted.after_completed_response());
+}
+
+fn assert_cancelled_turn(turn: &Turn, after_completed_response: bool) {
+    assert_no_error_message(&turn.label(), turn.events());
+    assert_no_unknown_backend_event(turn);
+    assert_streams_are_balanced_for_cancellation(turn);
+    assert_no_completion_without_request(turn);
 
     let cancellations: Vec<usize> = event_positions(turn, |event| {
         matches!(event, ChatEvent::OperationCancelled(_))
@@ -9640,7 +9641,7 @@ fn assert_cancellation_contract(interrupted: &Interrupted) {
     let mut idles: Vec<usize> = event_positions(turn, |event| {
         matches!(event, ChatEvent::TypingStatusChanged(false))
     });
-    if interrupted.after_completed_response() {
+    if after_completed_response {
         // Claude emits final StreamEnd and natural idle before the client's
         // interrupt arrives. Keep that event, but distinguish it from the idle
         // that must follow the cancellation acknowledgment on every backend.

@@ -2206,6 +2206,7 @@ impl Backend for AntigravityBackend {
             Cap::SetMultipleWorkspaceRoots,
             Cap::ImageInput,
             Cap::Interrupt,
+            Cap::MidTurnSteering,
             Cap::SessionSettings,
             Cap::StartupMcpServers,
             Cap::McpImageResults,
@@ -2373,6 +2374,10 @@ impl Backend for AntigravityBackend {
 
     async fn send(&self, input: AgentInput) -> bool {
         self.0.send(input).await
+    }
+
+    async fn steer(&self, payload: protocol::SendMessagePayload) -> super::SteerOutcome {
+        self.0.steer_with_prompt(payload).await
     }
 
     async fn interrupt(&self) -> bool {
