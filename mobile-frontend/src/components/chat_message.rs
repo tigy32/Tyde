@@ -150,6 +150,22 @@ fn request_scope(usage: &protocol::MessageTokenUsage) -> Option<protocol::TokenU
     usage.request.known_usage().cloned()
 }
 
+/// `in:N (cached N) out:N (reasoning N)`, the same breakdown desktop's token
+/// badge shows. A part that is zero or unreported is omitted.
+fn token_figures(usage: &protocol::TokenUsage) -> String {
+    let part = |label: &str, tokens: Option<u64>| match tokens {
+        Some(tokens) if tokens > 0 => format!(" ({label} {tokens})"),
+        _ => String::new(),
+    };
+    format!(
+        "in:{}{} out:{}{}",
+        usage.prompt_tokens(),
+        part("cached", usage.cached_prompt_tokens),
+        usage.output_tokens,
+        part("reasoning", usage.reasoning_tokens),
+    )
+}
+
 /// The turn + cumulative scopes, shown only inside the expandable details so
 /// the wider cumulative figure never dominates the row by default. Only scopes
 /// the backend actually reported are returned; unavailable/absent scopes are
@@ -393,7 +409,7 @@ pub fn ChatMessageView(
                     return None;
                 }
                 let summary_label = match &request_usage {
-                    Some(u) => format!("Request: in:{} out:{}", u.prompt_tokens(), u.output_tokens),
+                    Some(u) => format!("Request: {}", token_figures(u)),
                     None => "Tokens".to_owned(),
                 };
                 let has_details = !detail_scopes.is_empty();
@@ -440,7 +456,7 @@ pub fn ChatMessageView(
                                     <div class="token-scope token-detail" data-mobile-test="chat-message-token-detail">
                                         <span class="token-label">{format!("{label}: ")}</span>
                                         <span class="token-value">
-                                            {format!("in:{} out:{}", usage.prompt_tokens(), usage.output_tokens)}
+                                            {token_figures(usage)}
                                         </span>
                                     </div>
                                 })
@@ -796,12 +812,19 @@ mod wasm_tests {
     /// The input figure is the whole prompt the model read — uncached input
     /// plus cache hits plus cache writes — the same sum desktop renders. A
     /// warm-cache Claude request must never read `in:56` on mobile (#64), in
-    /// the default request line or in the expanded turn line.
+    /// the default request line or in the expanded turn line. Both lines break
+    /// out cached and reasoning tokens, omitting a zero or unreported part.
     #[wasm_bindgen_test]
     async fn mobile_chat_input_figure_includes_cached_prompt_tokens() {
         let entry = assistant_entry(Some(MessageTokenUsage::request_and_turn_known(
-            cached_usage(56, 580_349, 1_462, 5460),
-            cached_usage(120, 1_160_698, 2_924, 9000),
+            TokenUsage {
+                reasoning_tokens: Some(1200),
+                ..cached_usage(56, 580_349, 1_462, 5460)
+            },
+            TokenUsage {
+                reasoning_tokens: Some(0),
+                ..cached_usage(120, 1_160_698, 2_924, 9000)
+            },
         )));
         let container = mount(entry);
         next_tick().await;
@@ -813,7 +836,7 @@ mod wasm_tests {
             .text_content()
             .unwrap_or_default();
         assert_eq!(
-            summary, "Request: in:581867 out:5460",
+            summary, "Request: in:581867 (cached 580349) out:5460 (reasoning 1200)",
             "request input must count cached prompt tokens"
         );
 
@@ -833,7 +856,7 @@ mod wasm_tests {
             .text_content()
             .unwrap_or_default();
         assert_eq!(
-            detail, "Turn: in:1163742 out:9000",
+            detail, "Turn: in:1163742 (cached 1160698) out:9000",
             "turn input must count cached prompt tokens"
         );
     }
