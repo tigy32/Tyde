@@ -16,7 +16,7 @@ their separate execution mode.
 
 ## Migration coverage
 
-Passing real runs recorded on 2026-09-09; `real_slash_commands` was recorded on 2026-09-14 (Claude, Codex, Antigravity) and 2026-09-15 (Kiro, Grok, OpenCode, Hermes); `real_mid_turn_steering` was recorded on 2026-09-20. A dash means the backend does not declare the case’s required capabilities or native skill delivery. The existing Codex configuration case applies only to Codex.
+Passing real runs recorded on 2026-09-09; `real_slash_commands` was recorded on 2026-09-14 (Claude, Codex, Antigravity) and 2026-09-15 (Kiro, Grok, OpenCode, Hermes); `real_mid_turn_steering` was recorded on 2026-09-20 (Codex) and 2026-12-27 (Claude); `real_late_and_stopped_steering` was recorded on 2026-12-27 for Claude only, because the Codex account had no quota left. A dash means the backend does not declare the case’s required capabilities or native skill delivery. The existing Codex configuration case applies only to Codex.
 
 | Scenario | Claude | Codex | Kiro | Antigravity | Grok | OpenCode | Hermes |
 |---|---|---|---|---|---|---|---|
@@ -28,7 +28,8 @@ Passing real runs recorded on 2026-09-09; `real_slash_commands` was recorded on 
 | `real_session_speed` | Pass | Pass | — | — | — | — | — |
 | `real_tool_type_mappings` | Pass | Pass | Pass | Pass | Pass | Pass | Pass |
 | `real_interruption` | Pass | Pass | — | Pass | Pass | — | Pass |
-| `real_mid_turn_steering` | Pass | Pass | — | — | — | — | Pass |
+| `real_mid_turn_steering` | Pass | Pass | — | — | — | — | — |
+| `real_late_and_stopped_steering` | Pass | Not run | — | — | — | — | — |
 | `real_interrupt_after_background_response` | Pass | Pass | — | — | — | — | Pass |
 | `real_conversation_on_resumed_session` | Pass | Pass | Pass | Pass | Pass | Pass | Pass |
 | `real_resumed_session_groups_parallel_tool_calls` | Pass | Pass | Pass | Pass | Pass | Pass | Pass |
@@ -427,6 +428,29 @@ backend-emitted user messages. Ordinary input remains untagged. Claude, Codex
 and Hermes passed the same real-provider scenario after failing its new origin
 assertion before the emitter fix. The server does not attach origins by matching
 echo order; the interleaved UI/Tychat case is covered by the host sim flow.
+
+## Claude steering
+
+A steered message goes to Claude Code as a user frame with its own `uuid`. The
+CLI reads it at the next model step. If the run ends first, the CLI starts
+another run for it unprompted, so the native `result` alone does not end the
+turn. Each `result` lists the messages it answered in `user_message_uuids`, and
+the adapter keeps the turn open until one lists every steer. A `result` without
+that list while a steer is unread fails the turn explicitly.
+
+An interrupt does not discard unread messages: the CLI answers them next. The
+adapter withdraws each one with `cancel_async_message` ahead of the interrupt.
+A message Claude had already read stays listed until its run's `result`.
+
+Claude refuses a steer as `Unsupported` during compaction, for slash commands,
+and while the turn waits for an answer or a plan decision.
+
+The CLI saves a message read mid-turn as a `queued_command` attachment, not a
+user row, so resume replay restores it from there.
+
+`real_late_and_stopped_steering` covers a steer read after a command, one sent
+while the final answer is being written, one unread when the user stops the
+turn, and replay of the first two after a resume.
 
 ## Child user-question policy and superseding input
 
@@ -2467,15 +2491,10 @@ The MCP handler returns an actual JSON-RPC error, not an enveloped isError
 result (the managed bridge intentionally preserves that inside outer success).
 Native profiling records applied guard configuration and actual halt/buffer
 counts without fabricating provider responses or backend events.
-Claude has no addressed-turn native stdin admission acknowledgement, so it
-explicitly refuses steering without writing the correction. The shared actor
-then cancels and sends. Even a projected live tool cannot fence native tool/turn
-completion against the queued write. The genuine transport frontier regression
-held one correction until the old native result, observed a new native result,
-and failed the unchanged fresh-token assertion despite Accepted. No native
-frames were fabricated. Claude no longer advertises MidTurnSteering; the common
-control and initialization cases retain Claude eligibility through Interrupt,
-background work and slash-command capabilities. The same control oracle requires
+Claude once refused every steer here: a correction held until the old native
+result was answered by a new native run, and failed the unchanged fresh-token
+assertion despite Accepted. That run is now part of the same turn; see
+[Claude steering](#claude-steering). The same control oracle requires
 Accepted to join its addressed turn without cancellation, or Unsupported to
 reach actual cancellation then accepted send and the exact fresh answer. An advertised read-only command must be returned
 untouched as busy during that held tool, without a delivered user echo, then

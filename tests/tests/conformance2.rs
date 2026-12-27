@@ -5783,6 +5783,222 @@ async fn real_mid_turn_steering<B: Backend>(host: &mut Harness<B>) {
     assert_clean_close(host, &agent).await;
 }
 
+/// A shell command that runs until the test releases it.
+struct GatedCommand {
+    command: String,
+    gate: tokio::fs::File,
+}
+
+impl GatedCommand {
+    async fn new(workspace: &Path, name: &str) -> Self {
+        let path = workspace.join(name);
+        let made = tokio::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .await
+            .expect("create the command gate");
+        assert!(made.success(), "the command gate is available");
+        Self {
+            command: format!("read -r line < '{}' && echo released", path.display()),
+            gate: tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .await
+                .expect("open the command gate"),
+        }
+    }
+
+    async fn release(&mut self) {
+        use tokio::io::AsyncWriteExt;
+
+        self.gate
+            .write_all(b"go\n")
+            .await
+            .expect("release the command");
+        self.gate.flush().await.expect("flush the command gate");
+    }
+}
+
+async fn expect_steer_accepted<B: Backend>(host: &Harness<B>, message: &str) {
+    let outcome = host.backend_ref().steer(user_message(message)).await;
+    assert!(
+        matches!(outcome, server::backend::SteerOutcome::Accepted),
+        "{:?}: a running turn refused a steer: {outcome:?}",
+        host.backend()
+    );
+}
+
+/// A steer is answered by the turn that took it, or stopped with it. One is
+/// read after a command, the next arrives while the final answer is already
+/// being written, and the last is still unread when the user stops the turn.
+async fn real_late_and_stopped_steering<B: Backend>(host: &mut Harness<B>) {
+    let agent = spawn_agent(host, &launch_prompt()).await;
+    let launched = collect_turn(host, &agent, &launch_prompt()).await;
+    assert_ready_handshake(&launched);
+
+    let workspace = host.workspace().to_path_buf();
+    let mut command = GatedCommand::new(&workspace, "steer-gate.fifo").await;
+    let joined = unique_payload();
+    let late = unique_payload();
+    let prompt = format!(
+        "First run this exact shell command in the foreground and wait for it to finish — do not \
+         run it in the background: {}\nWhile it runs I will send you a message containing a \
+         secret word. After the command finishes, use no more tools: write the integers from 1 \
+         to 200, one per line, and then WORD=<the secret word> on the last line. If no such \
+         message arrived, write WORD=NONE there instead.",
+        command.command
+    );
+    let joined_steer = format!("The secret word is {joined}.");
+    let late_steer = format!(
+        "One more thing, after you finish what you are writing: also reply with exactly LATE={late}."
+    );
+    send_prompt(host, &agent, &prompt).await;
+    let mut steered = host.turn(&prompt);
+    let mut released = false;
+    let mut sent_late = false;
+    loop {
+        let event = host.next_chat_unbounded().await;
+        let command_requested = matches!(
+            &event,
+            ChatEvent::ToolRequest(request)
+                if matches!(request.tool_type, ToolRequestType::RunCommand { .. })
+        );
+        let writing_answer = released && matches!(event, ChatEvent::StreamDelta(_));
+        let idle = matches!(event, ChatEvent::TypingStatusChanged(false));
+        steered.push_event(event);
+        if command_requested && !released {
+            expect_steer_accepted(host, &joined_steer).await;
+            command.release().await;
+            released = true;
+        } else if writing_answer && !sent_late {
+            expect_steer_accepted(host, &late_steer).await;
+            sent_late = true;
+        }
+        if idle {
+            break;
+        }
+    }
+    assert!(
+        sent_late,
+        "{}: the turn ended before its final answer could be steered",
+        steered.label()
+    );
+    let sent = [prompt.as_str(), joined_steer.as_str(), late_steer.as_str()];
+    assert_eq!(
+        steered
+            .user_messages()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>(),
+        sent,
+        "{}: every steer must be shown exactly once, in order",
+        steered.label()
+    );
+    let answers = steered
+        .assistant_messages()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "199\n200".to_owned(),
+        format!("WORD={joined}"),
+        format!("LATE={late}"),
+    ] {
+        assert!(
+            answers.contains(&expected),
+            "{}: the turn that took both steers never wrote {expected:?}: {answers}",
+            steered.label()
+        );
+    }
+    assert!(
+        !steered
+            .events()
+            .iter()
+            .any(|event| matches!(event, ChatEvent::OperationCancelled(_))),
+        "{}: a steer cancelled the turn it was sent to",
+        steered.label()
+    );
+
+    let blocked = GatedCommand::new(&workspace, "stop-gate.fifo").await;
+    let dropped = unique_payload();
+    let stop_prompt = format!(
+        "Run this exact shell command in the foreground and wait for it to finish — do not run it \
+         in the background: {}\nThen reply with exactly FINISHED.",
+        blocked.command
+    );
+    send_prompt(host, &agent, &stop_prompt).await;
+    let mut stopped = host.turn(&stop_prompt);
+    let mut stopping = false;
+    loop {
+        let event = host.next_chat_unbounded().await;
+        let command_requested = matches!(
+            &event,
+            ChatEvent::ToolRequest(request)
+                if matches!(request.tool_type, ToolRequestType::RunCommand { .. })
+        );
+        let idle = matches!(event, ChatEvent::TypingStatusChanged(false));
+        stopped.push_event(event);
+        if command_requested && !stopping {
+            expect_steer_accepted(host, &format!("Also reply with exactly DROPPED={dropped}."))
+                .await;
+            assert!(
+                host.backend_ref().interrupt().await,
+                "backend refused to stop a steered turn"
+            );
+            stopping = true;
+        }
+        if idle {
+            break;
+        }
+    }
+    assert!(
+        stopped
+            .events()
+            .iter()
+            .any(|event| matches!(event, ChatEvent::OperationCancelled(_))),
+        "{}: the stopped turn did not report its cancellation",
+        stopped.label()
+    );
+    let after_stop = drain_events_for(host, STEER_IDLE_SETTLE).await;
+    assert!(
+        !after_stop.iter().any(|event| matches!(
+            event,
+            ChatEvent::TypingStatusChanged(true)
+                | ChatEvent::MessageAdded(_)
+                | ChatEvent::StreamStart(_)
+        )),
+        "{:?}: stopping the turn left a steer running: {after_stop:?}",
+        host.backend()
+    );
+    let after = ask_expecting_delivery(host, &agent, &launch_prompt()).await;
+    assert_ready_handshake(&after);
+    assert_universal_contract(&[launched, steered, stopped, after]);
+
+    let stored = stored_session(host).await;
+    assert_clean_close(host, &agent).await;
+    let resumed = resume_agent(host, &stored.id).await;
+    let replayed = resumed
+        .replayed_history
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::MessageAdded(message)
+                if matches!(message.sender, MessageSender::User)
+                    && sent.contains(&message.content.as_str()) =>
+            {
+                Some(message.content.as_str())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replayed,
+        sent,
+        "{:?}: resuming lost or repeated a steered message",
+        host.backend()
+    );
+    assert_clean_close(host, &resumed).await;
+}
+
 conformance2_scenario!(
     real_immediate_turn_controls,
     [
@@ -9865,6 +10081,14 @@ conformance2_scenario!(
     ]
 );
 conformance2_scenario!(real_mid_turn_steering, [BackendCapability::MidTurnSteering]);
+conformance2_scenario!(
+    real_late_and_stopped_steering,
+    [
+        BackendCapability::MidTurnSteering,
+        BackendCapability::Interrupt,
+        BackendCapability::ResumeSession
+    ]
+);
 conformance2_scenario!(real_input_origins, []);
 conformance2_scenario!(
     real_interrupt_after_background_response,
