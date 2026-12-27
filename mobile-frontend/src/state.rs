@@ -1261,6 +1261,8 @@ pub struct AppState {
     pub slash_commands: RwSignal<HashMap<AgentRef, protocol::SlashCommandCatalog>>,
     pub agent_message_queue: RwSignal<HashMap<AgentRef, Vec<QueuedMessageEntry>>>,
     pub pending_user_questions: RwSignal<HashMap<AgentRef, Vec<ToolRequest>>>,
+    pub pending_permission_requests:
+        RwSignal<HashMap<AgentRef, protocol::AgentTydePermissionRequest>>,
     pub completed_tool_results: RwSignal<HashMap<(AgentRef, String), ToolExecutionCompletedData>>,
     user_question_drafts:
         std::sync::Arc<std::sync::Mutex<HashMap<(AgentRef, String), MobileUserQuestionDraftState>>>,
@@ -1658,6 +1660,7 @@ impl AppState {
             slash_commands: RwSignal::new(HashMap::new()),
             agent_message_queue: RwSignal::new(HashMap::new()),
             pending_user_questions: RwSignal::new(HashMap::new()),
+            pending_permission_requests: RwSignal::new(HashMap::new()),
             completed_tool_results: RwSignal::new(HashMap::new()),
             user_question_drafts: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             agent_turn_active: RwSignal::new(HashMap::new()),
@@ -2628,6 +2631,9 @@ impl AppState {
             m.retain(|k, _| k.local_host_id != *host);
         });
         self.pending_user_questions.update(|m| {
+            m.retain(|k, _| k.local_host_id != *host);
+        });
+        self.pending_permission_requests.update(|m| {
             m.retain(|k, _| k.local_host_id != *host);
         });
         self.completed_tool_results.update(|m| {

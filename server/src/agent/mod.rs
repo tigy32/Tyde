@@ -538,6 +538,7 @@ enum AgentCommand {
     },
     SetTydePermissions {
         access: protocol::AgentTydePermissions,
+        request_id: Option<uuid::Uuid>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     SetOwner {
@@ -2560,10 +2561,15 @@ impl AgentHandle {
     pub(crate) async fn set_tyde_permissions(
         &self,
         access: protocol::AgentTydePermissions,
+        request_id: Option<uuid::Uuid>,
     ) -> Result<(), String> {
         let (reply, result) = oneshot::channel();
         self.tx
-            .send(AgentCommand::SetTydePermissions { access, reply })
+            .send(AgentCommand::SetTydePermissions {
+                access,
+                request_id,
+                reply,
+            })
             .map_err(|_| "Agent is no longer running".to_owned())?;
         result
             .await
@@ -12226,9 +12232,13 @@ pub(crate) fn spawn_agent_actor(
                             .await;
                             let _ = reply.send(result);
                         }
-                        AgentCommand::SetTydePermissions { access, reply } => {
+                        AgentCommand::SetTydePermissions { access, request_id, reply } => {
                             let result = if !matches!(lifecycle, ActorLifecycle::Running) {
                                 Err("Agent is not running".to_owned())
+                            } else if request_id.is_some()
+                                && request_id != replay_state.pending_permission_request.as_ref().map(|pending| pending.request.id)
+                            {
+                                Err("Permission request is no longer pending".to_owned())
                             } else {
                                 apply_agent_tyde_permissions(AgentStartChangeContext {
                                     current_start: &mut current_start,

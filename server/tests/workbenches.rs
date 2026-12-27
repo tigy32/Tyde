@@ -2850,7 +2850,7 @@ async fn agent_control_workbenches_enforce_auth_access_and_scope() {
     ] {
         fixture
             .client
-            .set_agent_tyde_permissions(&caller_stream, role)
+            .set_agent_tyde_permissions(&caller_stream, role, None)
             .await
             .unwrap();
         expect_kind(
@@ -2888,7 +2888,7 @@ async fn agent_control_workbenches_enforce_auth_access_and_scope() {
     }
     fixture
         .client
-        .set_agent_tyde_permissions(&caller_stream, protocol::AgentTydePermissions::Agent)
+        .set_agent_tyde_permissions(&caller_stream, protocol::AgentTydePermissions::Agent, None)
         .await
         .unwrap();
     expect_kind(

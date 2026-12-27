@@ -963,7 +963,7 @@ pub(crate) async fn route_client_envelope(
                 let agent_id = parse_agent_id(&envelope.stream)?;
                 let payload: protocol::SetAgentTydePermissionsPayload =
                     parse_payload(&envelope, "set_agent_tyde_permissions")?;
-                host.set_agent_tyde_permissions(&agent_id, payload.access)
+                host.set_agent_tyde_permissions(&agent_id, payload.access, payload.request_id)
                     .await
                     .map_err(|error| AppError::invalid("set_agent_tyde_permissions", error))?;
             }

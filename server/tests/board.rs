@@ -199,7 +199,7 @@ async fn tools(caller: &server::AgentControlMcpCaller) -> Vec<String> {
 }
 async fn role(f: &mut Fixture, agent: &TestAgent, access: AgentTydePermissions) {
     f.client
-        .set_agent_tyde_permissions(&agent.stream, access)
+        .set_agent_tyde_permissions(&agent.stream, access, None)
         .await
         .expect("set role");
     next_frame_matching_on(&mut f.client, "role changed", |frame| {

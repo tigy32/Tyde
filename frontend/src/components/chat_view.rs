@@ -1951,7 +1951,7 @@ fn AgentTydePermissionsMenu(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl I
                                         open.set(false);
                                         wasm_bindgen_futures::spawn_local(async move {
                                             if let Err(error) = send_frame(&agent.host_id, agent.instance_stream, protocol::FrameKind::SetAgentTydePermissions,
-                                                &protocol::SetAgentTydePermissionsPayload { access }).await {
+                                                &protocol::SetAgentTydePermissionsPayload { access, request_id: None }).await {
                                                 crate::notices::report_agent_error(&ActiveAgentRef { host_id: agent.host_id, agent_id: agent.agent_id }, &error);
                                             }
                                         });

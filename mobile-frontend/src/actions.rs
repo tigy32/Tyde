@@ -299,6 +299,38 @@ fn agent_instance_stream(state: &AppState, agent_ref: &AgentRef) -> Option<proto
     })
 }
 
+/// Allows (`true`) or denies the agent's pending request. The card stays until
+/// the server says the request is settled.
+pub async fn decide_permission_request(
+    state: &AppState,
+    agent_ref: &AgentRef,
+    request: &protocol::AgentTydePermissionRequest,
+    allow: bool,
+) -> Result<(), String> {
+    let stream = agent_instance_stream(state, agent_ref).ok_or("This chat is closed")?;
+    let host = &agent_ref.local_host_id;
+    if allow {
+        send_action(
+            host,
+            stream,
+            protocol::FrameKind::SetAgentTydePermissions,
+            &protocol::SetAgentTydePermissionsPayload {
+                access: request.access,
+                request_id: Some(request.id),
+            },
+        )
+        .await
+    } else {
+        send_action(
+            host,
+            stream,
+            protocol::FrameKind::DenyAgentTydePermissionRequest,
+            &protocol::DenyAgentTydePermissionRequestPayload { id: request.id },
+        )
+        .await
+    }
+}
+
 fn host_stream(state: &AppState, host: &LocalHostId) -> Result<protocol::StreamPath, String> {
     state
         .host_stream_untracked(host)

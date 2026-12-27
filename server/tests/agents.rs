@@ -9524,6 +9524,7 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
     })
     .await;
     eprintln!("Role credential flow: observer attached");
+    let mut settled_request = None;
     for approve in [false, true] {
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let bearer = child_caller.authorization.strip_prefix("Bearer ").unwrap();
@@ -9615,7 +9616,26 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
         );
         if approve {
             role_client
-                .set_agent_tyde_permissions(&role_stream, pending.access)
+                .set_agent_tyde_permissions(&role_stream, pending.access, settled_request)
+                .await
+                .unwrap();
+            let refused = fixture::next_frame_matching_on(
+                &mut role_client,
+                "allowing the already denied request refused",
+                |env| {
+                    env.kind == FrameKind::CommandError
+                        || (env.stream == role_stream
+                            && env.kind == FrameKind::AgentTydePermissionsChanged)
+                },
+            )
+            .await;
+            assert_eq!(
+                refused.kind,
+                FrameKind::CommandError,
+                "A stale Allow must not grant access or answer a newer request"
+            );
+            role_client
+                .set_agent_tyde_permissions(&role_stream, pending.access, Some(pending.id))
                 .await
                 .unwrap();
         } else {
@@ -9623,6 +9643,7 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
                 .deny_agent_tyde_permission_request(&role_stream, pending.id)
                 .await
                 .unwrap();
+            settled_request = Some(pending.id);
         }
         let settled = fixture::next_frame_matching_on(
             &mut role_client,
@@ -9658,7 +9679,7 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
     let _ = mcp_await_agent(&caller_a, &child_a).await;
     // Return to Agent so the pre-existing role-change flow still observes both transitions.
     role_client
-        .set_agent_tyde_permissions(&role_stream, protocol::AgentTydePermissions::Agent)
+        .set_agent_tyde_permissions(&role_stream, protocol::AgentTydePermissions::Agent, None)
         .await
         .unwrap();
     fixture::next_frame_matching_on(&mut role_client, "reset human-selected role", |env| {
@@ -9681,7 +9702,7 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
         protocol::AgentTydePermissions::Root,
     ] {
         role_client
-            .set_agent_tyde_permissions(&role_stream, access)
+            .set_agent_tyde_permissions(&role_stream, access, None)
             .await
             .unwrap();
         eprintln!("Role credential flow: waiting for promoted state");
@@ -9768,7 +9789,7 @@ async fn agent_control_http_credentials_scope_every_child_tool() {
         assert_eq!(ready["ready"][0]["status"], "idle");
     }
     role_client
-        .set_agent_tyde_permissions(&role_stream, protocol::AgentTydePermissions::Agent)
+        .set_agent_tyde_permissions(&role_stream, protocol::AgentTydePermissions::Agent, None)
         .await
         .unwrap();
     fixture::next_frame_matching_on(&mut role_client, "child demoted", |env| {
@@ -10955,7 +10976,7 @@ async fn agent_control_send_message_steers_by_default_and_interrupt_cancels() {
             );
             fixture
                 .client
-                .set_agent_tyde_permissions(stream, access)
+                .set_agent_tyde_permissions(stream, access, None)
                 .await
                 .expect("assign Tyde permissions");
             fixture::next_frame_matching_on(

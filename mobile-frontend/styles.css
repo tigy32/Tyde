@@ -5857,6 +5857,68 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
     padding: 4px 12px 12px;
 }
 
+.activity-drawer .permission-request-bar {
+    position: relative;
+    width: 100%;
+    border-width: 0 0 1px;
+    background: transparent;
+    text-align: left;
+}
+
+.activity-drawer .permission-request-bar::before {
+    content: "";
+    position: absolute;
+    inset: -8px 0 0;
+}
+
+.activity-drawer .permission-request-bar:not(.open) {
+    border-bottom-color: transparent;
+}
+
+.activity-drawer .permission-request-bar:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: -2px;
+}
+
+.activity-drawer .permission-request-bar .pinned-question-chevron {
+    flex: none;
+    margin-left: auto;
+}
+
+.activity-drawer .permission-request-bar.open .pinned-question-chevron {
+    transform: rotate(180deg);
+}
+
+.permission-request-reason,
+.permission-request-scope,
+.permission-request-error {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.permission-request-reason {
+    color: var(--text-primary);
+    white-space: pre-wrap;
+}
+
+.permission-request-scope {
+    color: var(--text-secondary);
+    font-size: 13px;
+    white-space: pre-line;
+}
+
+.permission-request-error {
+    flex: none;
+    padding: 0 12px 4px;
+    color: var(--accent-error);
+    font-size: 12px;
+}
+
+.permission-request-actions > .ui-button {
+    flex: 1;
+    min-height: 44px;
+}
+
 /* UIKit reserves system bars; the shared shell alone measures the inner viewport. */
 .mobile-app[data-native-host] {
     --tws-safe-top: 0px;

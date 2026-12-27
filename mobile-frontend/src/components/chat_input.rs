@@ -689,14 +689,19 @@ fn active_agent_is_awaiting_user_tracked(state: &AppState) -> bool {
 }
 
 /// A pending question already shows its own form, in the transcript or above the
-/// composer, so only other waits (plan approvals) need the composer's notice.
-fn active_agent_has_pending_question_tracked(state: &AppState) -> bool {
+/// composer, and so does a permission request. Only other waits (plan approvals)
+/// need the composer's notice.
+fn active_agent_has_pending_form_tracked(state: &AppState) -> bool {
     state.active_agent.get().is_some_and(|active| {
-        state.pending_user_questions.with(|questions| {
-            questions
-                .get(&active.as_agent_ref())
-                .is_some_and(|requests| !requests.is_empty())
-        })
+        let owner = active.as_agent_ref();
+        state
+            .pending_permission_requests
+            .with(|requests| requests.contains_key(&owner))
+            || state.pending_user_questions.with(|questions| {
+                questions
+                    .get(&owner)
+                    .is_some_and(|requests| !requests.is_empty())
+            })
     })
 }
 
@@ -1868,9 +1873,8 @@ pub fn ChatInput() -> impl IntoView {
     let awaiting_state = state.clone();
     let is_awaiting_user =
         Memo::new(move |_| active_agent_is_awaiting_user_tracked(&awaiting_state));
-    let question_state = state.clone();
-    let has_pending_question =
-        Memo::new(move |_| active_agent_has_pending_question_tracked(&question_state));
+    let form_state = state.clone();
+    let has_pending_form = Memo::new(move |_| active_agent_has_pending_form_tracked(&form_state));
     // Cancel is offered with an empty draft for a running turn and for a
     // pending question or plan approval alike.
     let can_cancel = Memo::new(move |_| is_running.get() || is_awaiting_user.get());
@@ -2294,7 +2298,7 @@ pub fn ChatInput() -> impl IntoView {
             >
                 {move || composer.announcement.get()}
             </div>
-            <Show when=move || is_awaiting_user.get() && !has_pending_question.get()>
+            <Show when=move || is_awaiting_user.get() && !has_pending_form.get()>
                 <div class="chat-input-queued-title" role="status" data-mobile-test="chat-awaiting-user">
                     <span>"Needs your answer — respond above, or Cancel to withdraw the request."</span>
                 </div>

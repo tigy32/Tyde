@@ -3126,6 +3126,167 @@ mod wasm_tests {
         container.remove();
     }
 
+    #[wasm_bindgen_test]
+    async fn a_permission_request_is_decided_above_the_composer() {
+        let container = make_container();
+        for (property, value) in [
+            ("width", "390px"),
+            ("height", "700px"),
+            ("container-type", "size"),
+        ] {
+            container.style().set_property(property, value).unwrap();
+        }
+        let (state, _mount) = mount_active_chat(container.clone());
+        let owner = state.active_agent.get_untracked().unwrap().as_agent_ref();
+        let stream = StreamPath("stream/1".to_owned());
+        let find = |name: &str| {
+            container
+                .query_selector(&format!("[data-mobile-test='{name}']"))
+                .unwrap()
+                .map(|element| element.dyn_into::<HtmlElement>().unwrap())
+        };
+        let request = |id: u128| protocol::AgentTydePermissionRequest {
+            id: uuid::Uuid::from_u128(id),
+            access: protocol::AgentTydePermissions::Orchestrator,
+            reason: "I need to move board cards.\n".repeat(40),
+        };
+        let bootstrap = |pending| {
+            crate::dispatch::reset_inbound_seq_for_host(&owner.local_host_id);
+            crate::dispatch::dispatch_envelope(
+                &state,
+                &owner.local_host_id,
+                protocol::Envelope::from_payload(
+                    stream.clone(),
+                    protocol::FrameKind::AgentBootstrap,
+                    0,
+                    &protocol::AgentBootstrapPayload {
+                        status: protocol::AgentControlStatus::Idle,
+                        error: None,
+                        events: Vec::new(),
+                        latest_output: Default::default(),
+                        activity: protocol::AgentActivity::AwaitingUser,
+                        last_turn_cancelled: false,
+                        pending_user_questions: Vec::new(),
+                        pending_permission_request: pending,
+                    },
+                )
+                .unwrap(),
+            );
+        };
+        let change = |seq, request| {
+            crate::dispatch::dispatch_envelope(
+                &state,
+                &owner.local_host_id,
+                protocol::Envelope::from_payload(
+                    stream.clone(),
+                    protocol::FrameKind::AgentTydePermissionRequestChanged,
+                    seq,
+                    &protocol::AgentTydePermissionRequestChangedPayload {
+                        agent_id: owner.agent_id.clone(),
+                        request,
+                    },
+                )
+                .unwrap(),
+            );
+        };
+
+        // A phone that connects while the agent is already waiting.
+        bootstrap(Some(request(1)));
+        settle_autoscroll().await;
+        let card = find("permission-request").expect("the pending request is on screen");
+        let text = card.text_content().unwrap();
+        assert!(
+            text.contains("Tyde Orchestrator"),
+            "names the access asked for"
+        );
+        assert!(text.contains("I need to move board cards."), "shows why");
+        assert!(text.contains("Control any agent"), "shows what it grants");
+        assert!(
+            find("chat-awaiting-user").is_none(),
+            "the card replaces the composer's notice"
+        );
+        let composer = find("chat-input-capsule")
+            .unwrap()
+            .get_bounding_client_rect();
+        for name in ["permission-request-deny", "permission-request-allow"] {
+            let button = find(name).unwrap().get_bounding_client_rect();
+            assert!(button.height() >= 44.0, "{name} is a full touch target");
+            assert!(
+                button.top() > container.get_bounding_client_rect().top()
+                    && button.bottom() <= composer.top(),
+                "a long reason never pushes {name} off screen"
+            );
+        }
+
+        let toggle = find("permission-request-toggle").unwrap();
+        toggle.click();
+        next_tick().await;
+        assert!(find("permission-request-allow").is_none());
+        assert!(toggle.text_content().unwrap().contains("Tyde Orchestrator"));
+        toggle.click();
+        next_tick().await;
+
+        {
+            let _guard = crate::bridge::test_reject_sends();
+            find("permission-request-allow").unwrap().click();
+            settle_autoscroll().await;
+        }
+        assert!(
+            container
+                .query_selector("[data-mobile-test='permission-request'] [role='alert']")
+                .unwrap()
+                .is_some(),
+            "a decision that was not sent says so"
+        );
+
+        let _guard = crate::bridge::test_capture_sends();
+        let sent = || {
+            crate::bridge::test_sent_lines()
+                .iter()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        find("permission-request-allow").unwrap().click();
+        settle_autoscroll().await;
+        let frames = sent();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["kind"], "set_agent_tyde_permissions");
+        assert_eq!(frames[0]["stream"], "stream/1");
+        assert_eq!(frames[0]["payload"]["access"], "orchestrator");
+        assert_eq!(
+            frames[0]["payload"]["request_id"],
+            uuid::Uuid::from_u128(1).to_string()
+        );
+        assert!(
+            find("permission-request").is_some(),
+            "only the server settles a request"
+        );
+        change(1, None);
+        next_tick().await;
+        assert!(find("permission-request").is_none());
+
+        // A request that arrives while the chat is open.
+        change(2, Some(request(2)));
+        next_tick().await;
+        find("permission-request-deny").unwrap().click();
+        settle_autoscroll().await;
+        let frames = sent();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1]["kind"], "deny_agent_tyde_permission_request");
+        assert_eq!(
+            frames[1]["payload"]["id"],
+            uuid::Uuid::from_u128(2).to_string()
+        );
+
+        bootstrap(None);
+        next_tick().await;
+        assert!(
+            find("permission-request").is_none(),
+            "reconnecting after the request was settled elsewhere drops it"
+        );
+        container.remove();
+    }
+
     fn cancel_button(container: &HtmlElement) -> HtmlElement {
         container
             .query_selector("[data-mobile-test='chat-send']")

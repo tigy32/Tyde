@@ -14075,12 +14075,13 @@ Ok::<_, AppError>(std::ops::ControlFlow::Continue(state
         &self,
         agent_id: &AgentId,
         access: protocol::AgentTydePermissions,
+        request_id: Option<uuid::Uuid>,
     ) -> Result<(), String> {
         let handle = self
             .agent_handle(agent_id)
             .await
             .ok_or_else(|| "Agent is no longer live".to_owned())?;
-        handle.set_tyde_permissions(access).await?;
+        handle.set_tyde_permissions(access, request_id).await?;
         let agent_id = agent_id.to_owned();
         self.state
             .with(move |state| {

@@ -4817,6 +4817,10 @@ pub struct DenyAgentTydePermissionRequestPayload {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SetAgentTydePermissionsPayload {
     pub access: AgentTydePermissions,
+    /// The request this change allows. The server refuses it once that request
+    /// is settled; `None` is a direct change by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

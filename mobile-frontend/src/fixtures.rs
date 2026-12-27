@@ -427,7 +427,7 @@ pub fn seed_state(state: &AppState) {
             state.show_chat();
         }
         "chat" | "chat-light" | "disconnected" | "error" | "voice" | "images" | "recovery"
-        | "question" => {
+        | "question" | "permission" => {
             state.show_chat();
         }
         _ => {
@@ -443,6 +443,9 @@ pub fn seed_state(state: &AppState) {
     if name == "question" {
         seed_question(state);
     }
+    if name == "permission" {
+        seed_permission_request(state);
+    }
     if name == "chat-light" {
         state.theme.set("light".to_owned());
     }
@@ -453,6 +456,28 @@ pub fn seed_state(state: &AppState) {
                 .to_owned(),
         }));
     }
+}
+
+fn seed_permission_request(state: &AppState) {
+    let owner = state
+        .active_agent
+        .get_untracked()
+        .expect("fixture agent is selected")
+        .as_agent_ref();
+    state.pending_permission_requests.update(|requests| {
+        requests.insert(
+            owner.clone(),
+            protocol::AgentTydePermissionRequest {
+                id: uuid::Uuid::from_u128(1),
+                access: protocol::AgentTydePermissions::Orchestrator,
+                reason: "I need to move board cards for the three changes waiting to merge."
+                    .to_owned(),
+            },
+        );
+    });
+    state.agent_awaiting_user.update(|awaiting| {
+        awaiting.insert(owner);
+    });
 }
 
 fn seed_question(state: &AppState) {

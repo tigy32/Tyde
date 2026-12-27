@@ -831,6 +831,24 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                 state.set_command_error(host, format!("Could not read people: {error}"));
             }
         },
+        FrameKind::AgentTydePermissionRequestChanged => {
+            match envelope.parse_payload::<protocol::AgentTydePermissionRequestChangedPayload>() {
+                Ok(payload) => {
+                    let agent_ref = AgentRef {
+                        local_host_id: host.clone(),
+                        agent_id: payload.agent_id,
+                    };
+                    set_pending_permission_request(state, &agent_ref, payload.request);
+                }
+                Err(error) => report_protocol_error(
+                    state,
+                    host,
+                    bridge::ConnectionInvalidation::ProtocolViolation {
+                        message: format!("Invalid permission request: {error}"),
+                    },
+                ),
+            }
+        }
         FrameKind::AgentOwnerChanged => {
             match envelope.parse_payload::<protocol::AgentOwnerChangedPayload>() {
                 Ok(payload) => state.apply_agent_owner(host, &payload.agent_id, payload.owner),
@@ -1806,6 +1824,9 @@ fn settle_fatal_agent_ui(state: &AppState, agent_ref: &AgentRef) {
     state.pending_user_questions.update(|m| {
         m.remove(agent_ref);
     });
+    state.pending_permission_requests.update(|m| {
+        m.remove(agent_ref);
+    });
     // Cancelled/Retry cards claim live activity ("Retrying in 800ms…") that a
     // dead agent can never follow through on. Terminated supersedes them.
     state.transient_events.update(|m| {
@@ -1881,6 +1902,9 @@ fn drop_agent_state(state: &AppState, agent_ref: &AgentRef) {
         map.remove(agent_ref);
     });
     state.pending_user_questions.update(|map| {
+        map.remove(agent_ref);
+    });
+    state.pending_permission_requests.update(|map| {
         map.remove(agent_ref);
     });
     state.completed_tool_results.update(|map| {
@@ -3525,6 +3549,9 @@ fn apply_host_bootstrap(
     state.pending_user_questions.update(|map| {
         map.retain(|agent, _| agent.local_host_id != *host);
     });
+    state.pending_permission_requests.update(|map| {
+        map.retain(|agent, _| agent.local_host_id != *host);
+    });
     state.completed_tool_results.update(|map| {
         map.retain(|(agent, _), _| agent.local_host_id != *host);
     });
@@ -3663,6 +3690,19 @@ fn apply_host_bootstrap(
     for (agent_ref, activity) in turn_states {
         set_agent_activity(state, agent_ref, activity);
     }
+}
+
+fn set_pending_permission_request(
+    state: &AppState,
+    agent_ref: &AgentRef,
+    request: Option<protocol::AgentTydePermissionRequest>,
+) {
+    state.pending_permission_requests.update(|map| {
+        match request {
+            Some(request) => map.insert(agent_ref.clone(), request),
+            None => map.remove(agent_ref),
+        };
+    });
 }
 
 fn set_agent_activity(state: &AppState, agent_ref: AgentRef, activity: AgentActivity) {
@@ -3961,6 +4001,7 @@ fn apply_agent_bootstrap(
             map.insert(agent_ref.clone(), payload.pending_user_questions);
         }
     });
+    set_pending_permission_request(state, &agent_ref, payload.pending_permission_request);
     set_agent_activity(state, agent_ref.clone(), payload.activity);
     if payload.activity != AgentActivity::Thinking {
         state.streaming_text.update(|map| {

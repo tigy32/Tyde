@@ -7,7 +7,7 @@ use protocol::{
 
 use crate::components::chat_input::backend_label;
 
-use crate::state::{ActiveAgentRef, AppState};
+use crate::state::{ActiveAgentRef, AgentRef, AppState};
 
 #[derive(Clone, PartialEq)]
 struct ActivityRow {
@@ -235,6 +235,18 @@ pub fn ActivityDrawer() -> impl IntoView {
         move |_| activity_snapshot(&state)
     });
     let active = state.active_agent;
+    let permission_request = Memo::new({
+        let state = state.clone();
+        move |_| {
+            let owner = state.active_agent.get()?.as_agent_ref();
+            state
+                .pending_permission_requests
+                .with(|requests| requests.get(&owner).cloned())
+                .map(|request| (owner, request))
+        }
+    });
+    let has_permission_request = move || permission_request.with(Option::is_some);
+    let permission_open = RwSignal::new(false);
     let has_work = move || !snapshot.with(ActivitySnapshot::is_empty);
     let pending_questions: Signal<Vec<protocol::ToolRequest>> = Signal::derive({
         let state = state.clone();
@@ -277,6 +289,24 @@ pub fn ActivityDrawer() -> impl IntoView {
         question_open.set(false);
     });
     Effect::new(move |_| {
+        // Never take the screen from a question being answered.
+        permission_open.set(has_permission_request() && !question_open.get_untracked());
+    });
+    // The two forms share the space above the composer, so one is open at a time.
+    Effect::new(move |_| {
+        if question_open.get() {
+            permission_open.set(false);
+        }
+    });
+    let toggle_permission = Callback::new(move |()| {
+        let open = !permission_open.get_untracked();
+        if open {
+            question_open.set(false);
+            expanded.set(false);
+        }
+        permission_open.set(open);
+    });
+    Effect::new(move |_| {
         if !has_work() {
             expanded.set(false);
         }
@@ -317,12 +347,12 @@ pub fn ActivityDrawer() -> impl IntoView {
     });
 
     view! {
-        <Show when=move || has_work() || has_questions()>
+        <Show when=move || has_work() || has_questions() || has_permission_request()>
             <div class="activity-anchor" data-mobile-test="activity-anchor">
                 <div
                     class="activity-drawer"
                     class:expanded=move || has_work() && expanded.get() && (!has_questions() || question_open.get())
-                    class:question-open=move || has_questions() && question_open.get()
+                    class:question-open=move || has_permission_request() || (has_questions() && question_open.get())
                     data-mobile-test="activity-drawer"
                     on:keydown=move |event: web_sys::KeyboardEvent| {
                         if event.key() == "Escape"
@@ -342,6 +372,14 @@ pub fn ActivityDrawer() -> impl IntoView {
                         }
                     }
                 >
+                    {move || permission_request.get().map(|(owner, request)| view! {
+                        <PermissionRequestSection
+                            owner=owner
+                            request=request
+                            open=permission_open
+                            on_toggle=toggle_permission
+                        />
+                    })}
                     <Show when=move || has_questions() && question_open.get()>
                         <MobilePinnedQuestionSection
                             active_agent=active
@@ -350,7 +388,7 @@ pub fn ActivityDrawer() -> impl IntoView {
                             on_collapse=collapse_question
                         />
                     </Show>
-                    <Show when=move || has_work() || !question_open.get()>
+                    <Show when=move || has_work() || (has_questions() && !question_open.get())>
                         <button
                             type="button"
                             class="activity-toggle"
@@ -466,6 +504,92 @@ pub fn ActivityDrawer() -> impl IntoView {
                 </div>
             </div>
         </Show>
+    }
+}
+
+#[component]
+fn PermissionRequestSection(
+    owner: AgentRef,
+    request: protocol::AgentTydePermissionRequest,
+    open: RwSignal<bool>,
+    on_toggle: Callback<()>,
+) -> impl IntoView {
+    let state = expect_context::<AppState>();
+    let sending = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let reason = request.reason.clone();
+    let access = request.access;
+    let decide = Callback::new(move |allow: bool| {
+        if sending.get_untracked() {
+            return;
+        }
+        sending.set(true);
+        error.set(None);
+        let (state, owner, request) = (state.clone(), owner.clone(), request.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let result =
+                crate::actions::decide_permission_request(&state, &owner, &request, allow).await;
+            // The server may already have settled the request and closed this card.
+            let _ = sending.try_set(false);
+            if let Err(message) = result {
+                log::error!("failed to send permission decision: {message}");
+                let _ = error.try_set(Some(message));
+            }
+        });
+    });
+
+    view! {
+        <section
+            class="pinned-question-section"
+            data-mobile-test="permission-request"
+            aria-label="Permission request"
+        >
+            <button
+                type="button"
+                class="pinned-question-bar permission-request-bar"
+                class:open=move || open.get()
+                data-mobile-test="permission-request-toggle"
+                aria-expanded=move || open.get().to_string()
+                on:click=move |_| on_toggle.run(())
+            >
+                <span class="pinned-question-dot" aria-hidden="true"></span>
+                <span class="pinned-question-title">
+                    {format!("Change permissions to {}?", access.label())}
+                </span>
+                <svg class="pinned-question-chevron" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M3 10L8 5L13 10" />
+                </svg>
+            </button>
+            <Show when=move || open.get()>
+                <div class="pinned-question-body" data-mobile-test="permission-request-body">
+                    <div class="ask-question-body">
+                        <div class="ask-question-list">
+                            <p class="permission-request-reason">{reason.clone()}</p>
+                            <p class="permission-request-scope">{access.control_description()}</p>
+                        </div>
+                        {move || error.get().map(|message| view! {
+                            <p class="permission-request-error" role="alert">{message}</p>
+                        })}
+                        <div class="ask-question-actions permission-request-actions">
+                            <button
+                                type="button"
+                                class="ui-button ui-button-secondary"
+                                data-mobile-test="permission-request-deny"
+                                disabled=move || sending.get()
+                                on:click=move |_| decide.run(false)
+                            >"Deny"</button>
+                            <button
+                                type="button"
+                                class="ui-button ui-button-primary"
+                                data-mobile-test="permission-request-allow"
+                                disabled=move || sending.get()
+                                on:click=move |_| decide.run(true)
+                            >"Allow"</button>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+        </section>
     }
 }
 

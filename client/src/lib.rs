@@ -1273,6 +1273,7 @@ impl Connection {
         &mut self,
         stream: &StreamPath,
         access: protocol::AgentTydePermissions,
+        request_id: Option<uuid::Uuid>,
     ) -> Result<(), FrameError> {
         let seq = self
             .outgoing_seq
@@ -1283,7 +1284,7 @@ impl Connection {
             stream.clone(),
             FrameKind::SetAgentTydePermissions,
             seq,
-            &protocol::SetAgentTydePermissionsPayload { access },
+            &protocol::SetAgentTydePermissionsPayload { access, request_id },
         )
         .map_err(FrameError::Json)?;
         self.outgoing_seq.insert(stream.clone(), seq + 1);
