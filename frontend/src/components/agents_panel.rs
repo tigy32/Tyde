@@ -361,6 +361,7 @@ pub(crate) enum DerivedAgentState {
     /// state most likely to be mistaken for a hang, so it gets its own label.
     CompactionQueued,
     Compacting,
+    SwitchingBackend,
     Terminated,
 }
 
@@ -416,9 +417,13 @@ fn derive_from_liveness(agent: &AgentInfo, liveness: &AgentLiveness<'_>) -> Deri
     if !agent.started {
         return DerivedAgentState::Initializing;
     }
-    // Legacy replacement compaction.
-    if compaction.contains_key(&agent.agent_id) {
-        return DerivedAgentState::Compacting;
+    // Replaced by a new agent: a backend switch, or legacy compaction.
+    if let Some(replacement) = compaction.get(&agent.agent_id) {
+        return if replacement.switching {
+            DerivedAgentState::SwitchingBackend
+        } else {
+            DerivedAgentState::Compacting
+        };
     }
     // In-place context compaction. Reported ahead of thinking/streaming
     // because a deferred operation coexists with a live turn by design — the
@@ -490,6 +495,7 @@ pub(crate) fn status_label(derived: &DerivedAgentState) -> &'static str {
         DerivedAgentState::AwaitingUser => "Needs your answer",
         DerivedAgentState::CompactionQueued => "Compaction queued",
         DerivedAgentState::Compacting => "Compacting context",
+        DerivedAgentState::SwitchingBackend => "Switching backend",
         DerivedAgentState::Idle => "Idle",
         DerivedAgentState::BackgroundWork => "Background work",
         DerivedAgentState::Cancelled => "Cancelled",
@@ -502,7 +508,8 @@ fn status_label_visible(derived: &DerivedAgentState) -> bool {
         DerivedAgentState::Cancelling
         | DerivedAgentState::AwaitingUser
         | DerivedAgentState::CompactionQueued
-        | DerivedAgentState::Compacting => true,
+        | DerivedAgentState::Compacting
+        | DerivedAgentState::SwitchingBackend => true,
         DerivedAgentState::Initializing
         | DerivedAgentState::Thinking
         | DerivedAgentState::Idle
@@ -520,6 +527,7 @@ pub(crate) fn status_icon(derived: &DerivedAgentState) -> &'static str {
         DerivedAgentState::AwaitingUser => "?",
         DerivedAgentState::CompactionQueued => "\u{27F2}", // ⟲ counter-clockwise gapped circle
         DerivedAgentState::Compacting => "\u{27F2}",       // ⟲ counter-clockwise gapped circle
+        DerivedAgentState::SwitchingBackend => "\u{25F7}", // ◷ clock (CSS animates)
         DerivedAgentState::Idle => "\u{2713}",             // ✓
         DerivedAgentState::BackgroundWork => "\u{29D7}",   // ⧗ hourglass
         DerivedAgentState::Cancelled => "\u{2298}",        // ⊘ circled division slash
@@ -535,6 +543,7 @@ pub(crate) fn status_class(derived: &DerivedAgentState) -> &'static str {
         DerivedAgentState::AwaitingUser => "agent-card-status awaiting",
         DerivedAgentState::CompactionQueued => "agent-card-status running",
         DerivedAgentState::Compacting => "agent-card-status running",
+        DerivedAgentState::SwitchingBackend => "agent-card-status running",
         DerivedAgentState::Idle => "agent-card-status completed",
         DerivedAgentState::BackgroundWork => "agent-card-status background",
         DerivedAgentState::Cancelled => "agent-card-status cancelled",
@@ -3721,10 +3730,14 @@ fn agent_card(
                 <MoveAgentProjectDialog state=move_project_state.clone() agent=move_project_agent.clone() open=moving_project />
             </Show>
             <CardContextMenu menu=card_menu label="Agent actions" anchor=card_anchor>
-                {[ ("Tool output…", crate::state::AgentHeaderMenu::ToolOutput), ("Change permissions…", crate::state::AgentHeaderMenu::Permissions) ].into_iter().map(|(label, menu)| {
+                {[ ("Switch backend…", crate::state::AgentHeaderMenu::Backend), ("Tool output…", crate::state::AgentHeaderMenu::ToolOutput), ("Change permissions…", crate::state::AgentHeaderMenu::Permissions) ].into_iter().map(|(label, menu)| {
                     let state = header_menu_state.clone();
                     let agent = header_menu_agent.clone();
-                    let unavailable = agent.origin == protocol::AgentOrigin::BackendNative && menu == crate::state::AgentHeaderMenu::Permissions;
+                    let unavailable = match menu {
+                        crate::state::AgentHeaderMenu::Backend => !agent.origin.can_switch_backend(),
+                        crate::state::AgentHeaderMenu::Permissions => agent.origin == protocol::AgentOrigin::BackendNative,
+                        crate::state::AgentHeaderMenu::ToolOutput => false,
+                    };
                     view! { <button type="button" class="context-menu-item" role="menuitem" disabled=unavailable
                         on:click=move |_| {
                             card_menu.set(None);
@@ -4932,14 +4945,16 @@ mod wasm_tests {
             .collect();
         assert_eq!(
             labels.len(),
-            8,
+            9,
             "the actions menu offers every row action: {labels:?}"
         );
         assert_eq!(
             [
-                labels[0], labels[1], labels[2], labels[3], labels[4], labels[5], labels[7]
+                labels[0], labels[1], labels[2], labels[3], labels[4], labels[5], labels[6],
+                labels[8]
             ],
             [
+                "Switch backend…",
                 "Tool output…",
                 "Change permissions…",
                 "Rename agent",
@@ -4950,10 +4965,10 @@ mod wasm_tests {
             ],
         );
         assert!(
-            labels[6].starts_with("Compact context — unavailable:")
-                && from_button[6].1.as_deref() == Some("true"),
+            labels[7].starts_with("Compact context — unavailable:")
+                && from_button[7].1.as_deref() == Some("true"),
             "unavailable compaction stays visible and says why: {:?}",
-            from_button[6]
+            from_button[7]
         );
         dispatch_key(&menu.clone().dyn_into::<HtmlElement>().unwrap(), "Escape");
         next_tick().await;
@@ -12126,6 +12141,7 @@ mod wasm_tests {
             0,
             &AgentCompactNotifyPayload {
                 status: AgentCompactStatus::Started,
+                switch_to: None,
                 old_agent_id: AgentId("a-old".to_owned()),
                 old_session_id: None,
                 new_agent_id: None,
@@ -12160,6 +12176,7 @@ mod wasm_tests {
             0,
             &AgentCompactNotifyPayload {
                 status: AgentCompactStatus::Failed,
+                switch_to: None,
                 old_agent_id: AgentId("a-old".to_owned()),
                 old_session_id: None,
                 new_agent_id: None,
@@ -12216,6 +12233,7 @@ mod wasm_tests {
             0,
             &AgentCompactNotifyPayload {
                 status: AgentCompactStatus::Completed,
+                switch_to: None,
                 old_agent_id: AgentId("a-old".to_owned()),
                 old_session_id: None,
                 new_agent_id: Some(AgentId("a-new".to_owned())),
@@ -12282,6 +12300,7 @@ mod wasm_tests {
             0,
             &AgentCompactNotifyPayload {
                 status: AgentCompactStatus::Completed,
+                switch_to: None,
                 old_agent_id: AgentId("a-old".to_owned()),
                 old_session_id: None,
                 new_agent_id: Some(AgentId("a-new".to_owned())),
@@ -12407,6 +12426,7 @@ mod wasm_tests {
             0,
             &AgentCompactNotifyPayload {
                 status: AgentCompactStatus::Completed,
+                switch_to: None,
                 old_agent_id: AgentId("a-old".to_owned()),
                 old_session_id: None,
                 new_agent_id: Some(AgentId("a-new".to_owned())),
@@ -12718,6 +12738,7 @@ mod wasm_tests {
                 results: vec![
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Completed,
+                        switch_to: None,
                         old_agent_id: AgentId("a-mgr-old".to_owned()),
                         old_session_id: None,
                         new_agent_id: Some(AgentId("a-mgr-new".to_owned())),
@@ -12727,6 +12748,7 @@ mod wasm_tests {
                     },
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Completed,
+                        switch_to: None,
                         old_agent_id: AgentId("a-rep-old".to_owned()),
                         old_session_id: None,
                         new_agent_id: Some(AgentId("a-rep-new".to_owned())),
@@ -12797,6 +12819,7 @@ mod wasm_tests {
                 results: vec![
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Completed,
+                        switch_to: None,
                         old_agent_id: AgentId("a-ok-old".to_owned()),
                         old_session_id: None,
                         new_agent_id: Some(AgentId("a-ok-new".to_owned())),
@@ -12806,6 +12829,7 @@ mod wasm_tests {
                     },
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: AgentId("a-bad-old".to_owned()),
                         old_session_id: None,
                         new_agent_id: None,

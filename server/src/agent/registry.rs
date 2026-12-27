@@ -907,6 +907,13 @@ pub(crate) enum InitialAgentAliasPersistence {
     GeneratedIfNoUserAlias,
 }
 
+/// A new provider session whose chat opens with another session's transcript.
+pub(crate) struct InheritedHistory {
+    pub session_id: SessionId,
+    /// Told whether the transcript was copied.
+    pub imported: oneshot::Sender<Result<(), String>>,
+}
+
 pub(crate) struct ResolvedSpawnRequest {
     /// Owner of a top-level chat. A sub-agent takes its live parent's owner.
     pub owner: Option<protocol::ProfileId>,
@@ -935,6 +942,7 @@ pub(crate) struct ResolvedSpawnRequest {
     pub resolved_spawn_config: ResolvedSpawnConfig,
     pub resume_session_id: Option<SessionId>,
     pub fork_from_session_id: Option<SessionId>,
+    pub inherited_history: Option<InheritedHistory>,
     pub startup_warning: Option<String>,
     pub startup_failure: Option<AgentStartupFailure>,
     pub initial_alias: Option<InitialAgentAlias>,
@@ -1346,6 +1354,35 @@ impl AgentRegistry {
 
     pub fn parent_agent_id(&self, agent_id: &AgentId) -> Option<AgentId> {
         self.agents.get(agent_id)?.parent_agent_id.clone()
+    }
+
+    /// Moves an agent's live children to its replacement and returns them.
+    /// Native sub-agents stay: they live inside the old provider process.
+    pub(crate) fn reparent_children(
+        &mut self,
+        from: &AgentId,
+        to: &AgentId,
+    ) -> Vec<(AgentId, AgentHandle)> {
+        let mut moved = Vec::new();
+        for (agent_id, entry) in &mut self.agents {
+            if agent_id != to
+                && entry.parent_agent_id.as_ref() == Some(from)
+                && !entry.handle.is_closing()
+                && entry.handle.snapshot().origin != AgentOrigin::BackendNative
+            {
+                entry.parent_agent_id = Some(to.clone());
+                moved.push((agent_id.clone(), entry.handle.clone()));
+            }
+        }
+        self.discovery_tx.send_if_modified(|catalog| {
+            for (agent_id, _) in &moved {
+                if let Some(entry) = catalog.get_mut(agent_id) {
+                    entry.parent_agent_id = Some(to.clone());
+                }
+            }
+            !moved.is_empty()
+        });
+        moved
     }
 
     pub fn has_background_work(&self, agent_id: &AgentId) -> bool {

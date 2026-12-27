@@ -305,7 +305,9 @@ fn derive_child_status(state: &AppState, agent: &crate::state::AgentInfo) -> Chi
         DerivedAgentState::CompactionQueued | DerivedAgentState::Compacting => {
             ChildAgentStatus::Compacting
         }
-        DerivedAgentState::Thinking | DerivedAgentState::Cancelling => ChildAgentStatus::Running,
+        DerivedAgentState::Thinking
+        | DerivedAgentState::Cancelling
+        | DerivedAgentState::SwitchingBackend => ChildAgentStatus::Running,
         DerivedAgentState::AwaitingUser => ChildAgentStatus::AwaitingUser,
         // The tray tracks whether work is in flight, not how the last turn
         // ended; a cancelled child is idle for its purposes. A child's own

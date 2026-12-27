@@ -169,7 +169,9 @@ pub(crate) fn status_to_filter(status: DerivedAgentState) -> AgentStatusFilter {
     match status {
         DerivedAgentState::Initializing => AgentStatusFilter::Initializing,
         // Cancelling is still a running turn for filter purposes.
-        DerivedAgentState::Thinking | DerivedAgentState::Cancelling => AgentStatusFilter::Thinking,
+        DerivedAgentState::Thinking
+        | DerivedAgentState::Cancelling
+        | DerivedAgentState::SwitchingBackend => AgentStatusFilter::Thinking,
         // Queued and active compaction share the `Compacting` filter bucket:
         // the filter vocabulary is persisted in user preferences, and both
         // answer the same question ("which agents are being compacted?").
@@ -316,6 +318,7 @@ fn monitor_status_rank(status: DerivedAgentState) -> u8 {
         | DerivedAgentState::Cancelling
         | DerivedAgentState::CompactionQueued
         | DerivedAgentState::Compacting
+        | DerivedAgentState::SwitchingBackend
         | DerivedAgentState::AwaitingUser => 0,
         DerivedAgentState::Idle
         | DerivedAgentState::Cancelled

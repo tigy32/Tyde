@@ -7523,6 +7523,7 @@ mod wasm_tests {
                 legacy_agent_ref.clone(),
                 protocol::types::AgentCompactNotifyPayload {
                     status: protocol::types::AgentCompactStatus::Completed,
+                    switch_to: None,
                     old_agent_id: legacy_agent_ref.agent_id.clone(),
                     old_session_id: Some(protocol::SessionId("old-session".to_owned())),
                     new_agent_id: Some(protocol::AgentId("replacement-agent".to_owned())),

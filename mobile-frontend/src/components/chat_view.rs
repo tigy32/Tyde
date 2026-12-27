@@ -1103,7 +1103,15 @@ fn ConversationContent(
             .agent_compactions
             .with(|m| m.get(&ar).cloned())?;
         Some(match payload.status {
+            protocol::types::AgentCompactStatus::Started if payload.switch_to.is_some() => {
+                "Switching backend…".to_string()
+            }
             protocol::types::AgentCompactStatus::Started => "Compacting…".to_string(),
+            protocol::types::AgentCompactStatus::Completed if payload.switch_to.is_some() => {
+                payload
+                    .message
+                    .unwrap_or_else(|| "Switched backend".to_string())
+            }
             protocol::types::AgentCompactStatus::Completed => "Compacted".to_string(),
             protocol::types::AgentCompactStatus::Failed => payload
                 .message

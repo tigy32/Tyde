@@ -1334,6 +1334,22 @@ impl Connection {
         write_envelope(&mut self.writer, &envelope).await
     }
 
+    pub async fn switch_agent_backend(
+        &mut self,
+        stream: &StreamPath,
+        payload: protocol::SwitchAgentBackendPayload,
+    ) -> Result<(), FrameError> {
+        let seq =
+            self.outgoing_seq.get(stream).copied().expect(
+                "switch_agent_backend on unknown stream — AgentStart must be received first",
+            );
+        let envelope =
+            Envelope::from_payload(stream.clone(), FrameKind::SwitchAgentBackend, seq, &payload)
+                .map_err(FrameError::Json)?;
+        self.outgoing_seq.insert(stream.clone(), seq + 1);
+        write_envelope(&mut self.writer, &envelope).await
+    }
+
     pub async fn set_agent_name_stream(
         &mut self,
         stream: &Stream,
@@ -1820,6 +1836,10 @@ impl Connection {
                     let _: protocol::AgentOwnerChangedPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;
                 }
+                FrameKind::AgentParentChanged => {
+                    let _: protocol::AgentParentChangedPayload =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                }
                 FrameKind::ProfilesState => {
                     let _: protocol::ProfilesState =
                         envelope.parse_payload().map_err(FrameError::Json)?;
@@ -1900,6 +1920,14 @@ impl Connection {
                     assert!(
                         payload.agent_id == parse_agent_stream(&envelope.stream).agent_id,
                         "Chat owner must target the agent on its stream"
+                    );
+                }
+                FrameKind::AgentParentChanged => {
+                    let payload: protocol::AgentParentChangedPayload =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                    assert!(
+                        payload.agent_id == parse_agent_stream(&envelope.stream).agent_id,
+                        "Agent parent must target the agent on its stream"
                     );
                 }
                 FrameKind::AgentTydePermissionsChanged => {

@@ -2541,6 +2541,36 @@ pub async fn request_context_compaction(
     }
 }
 
+pub fn switch_agent_backend(
+    state: &AppState,
+    agent: ActiveAgentRef,
+    profile: protocol::LaunchProfile,
+) {
+    let stream = state.agents.with_untracked(|agents| {
+        agents
+            .iter()
+            .find(|candidate| {
+                candidate.host_id == agent.host_id && candidate.agent_id == agent.agent_id
+            })
+            .map(|candidate| candidate.instance_stream.clone())
+    });
+    let Some(stream) = stream else {
+        crate::notices::report_agent_error(&agent, "This chat is no longer running.");
+        return;
+    };
+    spawn_local(async move {
+        let payload = protocol::SwitchAgentBackendPayload {
+            backend_kind: profile.backend_kind,
+            launch_profile_id: profile.id,
+        };
+        if let Err(error) =
+            crate::send::switch_agent_backend(&agent.host_id, stream, &payload).await
+        {
+            crate::notices::report_agent_error(&agent, error);
+        }
+    });
+}
+
 pub async fn control_native_goal(
     state: &AppState,
     agent: ActiveAgentRef,

@@ -69,6 +69,22 @@ impl AppState {
         });
     }
 
+    pub fn apply_agent_parent(
+        &self,
+        host: &LocalHostId,
+        agent_id: &protocol::AgentId,
+        parent: protocol::AgentId,
+    ) {
+        self.agents.update(|agents| {
+            if let Some(agent) = agents
+                .iter_mut()
+                .find(|agent| agent.local_host_id == *host && agent.agent_id == *agent_id)
+            {
+                agent.parent_agent_id = Some(parent);
+            }
+        });
+    }
+
     /// The person the active host's lists are filtered to.
     pub fn shown_person_name(&self) -> Option<String> {
         let host = self.active_local_host_id.get()?;

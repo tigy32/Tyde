@@ -1548,6 +1548,24 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                 ),
             }
         }
+        FrameKind::AgentParentChanged => {
+            match envelope.parse_payload::<protocol::AgentParentChangedPayload>() {
+                Ok(payload) => state.agents.update(|agents| {
+                    if let Some(agent) = agents.iter_mut().find(|agent| {
+                        agent.host_id == host_id && agent.agent_id == payload.agent_id
+                    }) {
+                        agent.parent_agent_id = Some(payload.parent_agent_id);
+                    }
+                }),
+                Err(error) => report_dispatch_error(
+                    state,
+                    host_id,
+                    &envelope.stream,
+                    envelope.kind,
+                    format!("failed to parse agent_parent_changed payload: {error}"),
+                ),
+            }
+        }
         FrameKind::AgentTydePermissionsChanged => {
             match envelope.parse_payload::<protocol::AgentTydePermissionsChangedPayload>() {
                 Ok(payload) => {
@@ -5238,8 +5256,23 @@ fn apply_agent_compact_notify(
         payload.new_agent_id.as_ref().map(|a| a.0.as_str()),
     );
     match payload.status {
-        AgentCompactStatus::Started => {
-            state.mark_compaction_started(host_id, payload.old_agent_id);
+        AgentCompactStatus::Started => match payload.switch_to {
+            Some(backend_kind) => {
+                state.mark_backend_switch_started(host_id, payload.old_agent_id, backend_kind)
+            }
+            None => state.mark_compaction_started(host_id, payload.old_agent_id),
+        },
+        AgentCompactStatus::Failed if payload.switch_to.is_some() => {
+            let message = payload
+                .message
+                .unwrap_or_else(|| "This chat could not switch backends.".to_owned());
+            state.finish_backend_switch_failure(
+                &ActiveAgentRef {
+                    host_id: host_id.to_owned(),
+                    agent_id: payload.old_agent_id,
+                },
+                message,
+            );
         }
         AgentCompactStatus::Failed => {
             let message = payload
@@ -5258,6 +5291,17 @@ fn apply_agent_compact_notify(
                 });
                 return;
             };
+            if payload.switch_to.is_some()
+                && let Some(message) = payload.message
+            {
+                crate::notices::report_agent_error(
+                    &ActiveAgentRef {
+                        host_id: host_id.to_owned(),
+                        agent_id: new_agent_id.clone(),
+                    },
+                    message,
+                );
+            }
             // The replacement's `NewAgent` echo may have already landed
             // (typical) or it may still be in flight. If it's already in
             // `state.agents`, finalize the retarget immediately;

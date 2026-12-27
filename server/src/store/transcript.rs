@@ -465,7 +465,7 @@ impl TranscriptStore {
         })
     }
 
-    fn journal_path(&self, session_id: &SessionId) -> PathBuf {
+    pub(crate) fn journal_path(&self, session_id: &SessionId) -> PathBuf {
         self.root.join(format!("{}.jsonl", safe_id(&session_id.0)))
     }
 

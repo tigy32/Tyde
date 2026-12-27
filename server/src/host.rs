@@ -108,7 +108,7 @@ use crate::agent::customization::{
     ResolveSpawnConfigRequest, ResolvedSpawnConfig, resolve_spawn_config,
 };
 use crate::agent::registry::{
-    AgentRegistry, AgentStartupFailure, AgentStatusTransition, InitialAgentAlias,
+    AgentRegistry, AgentStartupFailure, AgentStatusTransition, InheritedHistory, InitialAgentAlias,
     InitialAgentAliasPersistence, RelaySpawnRequest, ResolvedSpawnRequest,
 };
 use crate::agent::{
@@ -815,6 +815,16 @@ struct TeamAgentCompaction {
     target: TeamCompactTarget,
     compaction: AgentCompaction,
     rx: crate::stream::OutputReceiver,
+}
+
+struct BackendSwitch {
+    handle: AgentHandle,
+    start: AgentStartPayload,
+    session_id: SessionId,
+    access_mode: protocol::BackendAccessMode,
+    transcript: TranscriptStore,
+    payload: protocol::SwitchAgentBackendPayload,
+    stream: Stream,
 }
 
 struct AgentCompaction {
@@ -5537,6 +5547,7 @@ impl HostHandle {
                 Ok(result) => results.push(result),
                 Err(error) => results.push(AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Failed,
+                    switch_to: None,
                     old_agent_id: target.agent_id,
                     old_session_id: None,
                     new_agent_id: None,
@@ -5633,6 +5644,7 @@ impl HostHandle {
                 &stream,
                 AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Failed,
+                    switch_to: None,
                     old_agent_id: agent_id,
                     old_session_id: None,
                     new_agent_id: None,
@@ -5649,6 +5661,7 @@ impl HostHandle {
                 &stream,
                 AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Failed,
+                    switch_to: None,
                     old_agent_id: agent_id,
                     old_session_id: None,
                     new_agent_id: None,
@@ -5664,6 +5677,7 @@ impl HostHandle {
                 &stream,
                 AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Failed,
+                    switch_to: None,
                     old_agent_id: agent_id,
                     old_session_id: Some(old_session_id),
                     new_agent_id: None,
@@ -5682,6 +5696,7 @@ impl HostHandle {
                 &stream,
                 AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Failed,
+                    switch_to: None,
                     old_agent_id: agent_id,
                     old_session_id: Some(old_session_id),
                     new_agent_id: None,
@@ -5706,6 +5721,7 @@ impl HostHandle {
                     &stream,
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: agent_id,
                         old_session_id: Some(old_session_id),
                         new_agent_id: None,
@@ -5722,6 +5738,7 @@ impl HostHandle {
                 &stream,
                 AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Failed,
+                    switch_to: None,
                     old_agent_id: agent_id,
                     old_session_id: Some(old_session_id),
                     new_agent_id: None,
@@ -5758,6 +5775,7 @@ impl HostHandle {
                     &stream,
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: agent_id,
                         old_session_id: Some(old_session_id),
                         new_agent_id: None,
@@ -5773,6 +5791,7 @@ impl HostHandle {
                     &stream,
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: agent_id,
                         old_session_id: Some(old_session_id),
                         new_agent_id: None,
@@ -5788,6 +5807,7 @@ impl HostHandle {
             &stream,
             AgentCompactNotifyPayload {
                 status: AgentCompactStatus::Started,
+                switch_to: None,
                 old_agent_id: agent_id.clone(),
                 old_session_id: Some(old_session_id.clone()),
                 new_agent_id: None,
@@ -5828,6 +5848,7 @@ impl HostHandle {
                     &stream,
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: agent_id,
                         old_session_id: Some(old_session_id),
                         new_agent_id: None,
@@ -5843,6 +5864,7 @@ impl HostHandle {
                     &stream,
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: agent_id,
                         old_session_id: Some(old_session_id),
                         new_agent_id: None,
@@ -5860,6 +5882,7 @@ impl HostHandle {
                 &stream,
                 AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Failed,
+                    switch_to: None,
                     old_agent_id: agent_id,
                     old_session_id: Some(old_session_id),
                     new_agent_id: None,
@@ -5893,6 +5916,7 @@ impl HostHandle {
                     &stream,
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: agent_id,
                         old_session_id: Some(old_session_id),
                         new_agent_id: None,
@@ -5910,6 +5934,7 @@ impl HostHandle {
                     &stream,
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: agent_id,
                         old_session_id: Some(old_session_id),
                         new_agent_id: None,
@@ -5957,6 +5982,7 @@ impl HostHandle {
                     &stream,
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: agent_id,
                         old_session_id: Some(old_session_id),
                         new_agent_id: None,
@@ -5979,6 +6005,7 @@ impl HostHandle {
                     &stream,
                     AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Failed,
+                        switch_to: None,
                         old_agent_id: agent_id,
                         old_session_id: Some(old_session_id),
                         new_agent_id: Some(new_agent_id),
@@ -6018,6 +6045,7 @@ impl HostHandle {
                         &stream,
                         AgentCompactNotifyPayload {
                             status: AgentCompactStatus::Failed,
+                            switch_to: None,
                             old_agent_id: agent_id,
                             old_session_id: Some(old_session_id),
                             new_agent_id: Some(new_agent_id),
@@ -6079,6 +6107,7 @@ impl HostHandle {
                 &stream,
                 AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Failed,
+                    switch_to: None,
                     old_agent_id: agent_id,
                     old_session_id: Some(old_session_id),
                     new_agent_id: Some(new_agent_id),
@@ -6092,6 +6121,7 @@ impl HostHandle {
 
         let completed = AgentCompactNotifyPayload {
             status: AgentCompactStatus::Completed,
+            switch_to: None,
             old_agent_id: agent_id.clone(),
             old_session_id: Some(old_session_id.clone()),
             new_agent_id: Some(new_agent_id.clone()),
@@ -6117,6 +6147,7 @@ impl HostHandle {
             &stream,
             AgentCompactNotifyPayload {
                 status: AgentCompactStatus::Failed,
+                switch_to: None,
                 old_agent_id: agent_id,
                 old_session_id: Some(old_session_id),
                 new_agent_id: Some(new_agent_id),
@@ -6127,6 +6158,312 @@ impl HostHandle {
                 )),
             },
         );
+    }
+
+    /// Continues a chat on another backend: the old agent stops, a new agent
+    /// opens with its transcript and queue, and the old one closes only once
+    /// the new one is running. Any failure leaves the old agent in charge.
+    pub(crate) async fn switch_agent_backend_in_background(
+        &self,
+        agent_id: AgentId,
+        payload: protocol::SwitchAgentBackendPayload,
+        stream: Stream,
+    ) -> AppResult<()> {
+        let refuse = |message: &str| AppError::conflict("switch_agent_backend", message.to_owned());
+        let id = agent_id.clone();
+        let (handle, session_id, access_mode, session_store, transcript_store) = self
+            .state
+            .with(move |state| {
+                let handle = state.registry.agent_handle(&id)?;
+                let session_id = handle.snapshot().session_id;
+                Some((
+                    handle,
+                    session_id,
+                    state.registry.agent_access_mode(&id)?,
+                    Arc::clone(&state.session_store),
+                    state.transcript_store.clone(),
+                ))
+            })
+            .await
+            .ok_or_else(|| refuse("The agent is not running"))?;
+        let start = handle.snapshot();
+        if !start.origin.can_switch_backend() {
+            return Err(refuse("Only chats you started can switch backends"));
+        }
+        let session_id = session_id.ok_or_else(|| refuse("The chat has no saved session yet"))?;
+        let record = session_store
+            .get(&session_id)
+            .await
+            .ok_or_else(|| refuse("The chat has no saved session yet"))?;
+        if record.compacted_to_session_id.is_some() {
+            return Err(refuse("This chat already continued in another session"));
+        }
+        let profile = self
+            .resolve_launch_profile(&payload.launch_profile_id)
+            .await
+            .map_err(|error| refuse(&error))?;
+        if profile.backend_kind != payload.backend_kind {
+            return Err(refuse("The launch profile belongs to another backend"));
+        }
+        let host = self.clone();
+        let switch = BackendSwitch {
+            handle,
+            start,
+            session_id,
+            access_mode,
+            transcript: transcript_store,
+            payload,
+            stream,
+        };
+        tokio::spawn(async move { host.run_backend_switch(switch).await });
+        Ok(())
+    }
+
+    async fn run_backend_switch(&self, switch: BackendSwitch) {
+        let notify = AgentCompactNotifyPayload {
+            status: AgentCompactStatus::Started,
+            switch_to: Some(switch.payload.backend_kind),
+            old_agent_id: switch.start.agent_id.clone(),
+            old_session_id: Some(switch.session_id.clone()),
+            new_agent_id: None,
+            new_session_id: None,
+            summary_preview: None,
+            message: None,
+        };
+        send_agent_compact_notify(&switch.stream, notify.clone());
+        let failed = |message| AgentCompactNotifyPayload {
+            status: AgentCompactStatus::Failed,
+            message: Some(message),
+            ..notify.clone()
+        };
+        // A refusal means another switch or compaction holds the agent, so
+        // there is nothing of ours to release.
+        if let Err(message) = switch.handle.begin_replacement().await {
+            send_agent_compact_notify(&switch.stream, failed(message));
+            return;
+        }
+        match self.start_replacement(&switch).await {
+            Ok((new_agent, new_session)) => {
+                self.hand_over_chat(&switch, &notify, new_agent, new_session)
+                    .await;
+            }
+            Err(message) => {
+                let _ = switch.handle.release_compaction().await;
+                send_agent_compact_notify(&switch.stream, failed(message));
+            }
+        }
+    }
+
+    /// Starts the new agent and makes the chat its own. On an error the chat
+    /// still belongs to the old agent.
+    async fn start_replacement(
+        &self,
+        switch: &BackendSwitch,
+    ) -> Result<(AgentId, SessionId), String> {
+        let BackendSwitch {
+            handle,
+            start,
+            session_id: old_session,
+            access_mode,
+            transcript,
+            payload,
+            ..
+        } = switch;
+        let (imported, history_imported) = oneshot::channel();
+        let new_agent = self
+            .spawn_agent_with_origin_config_and_team(
+                SpawnAgentPayload {
+                    launch_context: protocol::AgentLaunchContext::Standard,
+                    name: Some(handle.snapshot().name),
+                    custom_agent_id: start.custom_agent_id.clone(),
+                    parent_agent_id: start.parent_agent_id.clone(),
+                    project_id: start.project_id.clone(),
+                    params: SpawnAgentParams::New {
+                        workspace_roots: start.workspace_roots.clone(),
+                        prompt: backend_switch_prompt(
+                            start.backend_kind,
+                            &transcript.journal_path(old_session),
+                        ),
+                        images: None,
+                        backend_kind: payload.backend_kind,
+                        launch_profile_id: Some(payload.launch_profile_id.clone()),
+                        cost_hint: None,
+                        access_mode: *access_mode,
+                        session_settings: None,
+                    },
+                },
+                SpawnAgentContext {
+                    owner: start.owner.clone(),
+                    origin: start.origin,
+                    input_origin: Some(protocol::MessageOrigin::System),
+                    workflow: start.workflow.clone(),
+                    replaces: Some(ReplacedChat {
+                        history: InheritedHistory {
+                            session_id: old_session.clone(),
+                            imported,
+                        },
+                        tyde_permissions: start.tyde_permissions,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let started = async {
+            let new_session = self.wait_for_agent_session_id_result(&new_agent).await?;
+            history_imported
+                .await
+                .map_err(|_| "The new agent stopped while opening the chat's history".to_owned())?
+                .map_err(|error| format!("The chat's history could not be copied: {error}"))?;
+            self.state
+                .with(|state| state.board.clone())
+                .await
+                .rotate(
+                    start.agent_id.clone(),
+                    new_agent.clone(),
+                    old_session.clone(),
+                    new_session.clone(),
+                    format!(
+                        "Continued on {}",
+                        crate::backend::backend_launch_profile_label(payload.backend_kind)
+                    ),
+                )
+                .await?;
+            Ok::<_, String>(new_session)
+        }
+        .await;
+        match started {
+            Ok(session) => Ok((new_agent, session)),
+            Err(error) => {
+                if let Err(error) = self.close_agent(&new_agent).await {
+                    tracing::error!(%error, "Failed to close an unused replacement agent");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Moves everything else to the agent that now owns the chat. The switch
+    /// has already happened, so what could not follow is reported with it.
+    async fn hand_over_chat(
+        &self,
+        switch: &BackendSwitch,
+        notify: &AgentCompactNotifyPayload,
+        new_agent: AgentId,
+        new_session: SessionId,
+    ) {
+        let old_agent = &switch.start.agent_id;
+        let mut problems = Vec::new();
+        self.move_children(old_agent, &new_agent, &new_session)
+            .await;
+        if let Err(error) = self
+            .move_chat_annotations(&switch.session_id, &new_session)
+            .await
+        {
+            problems.push(format!(
+                "The chat's pin, group and tags could not move: {error}"
+            ));
+        }
+        // Last, so messages sent until now are held and follow the chat.
+        problems.extend(self.move_queue(&switch.handle, &new_agent).await);
+        let completed = |problems: &[String]| AgentCompactNotifyPayload {
+            status: AgentCompactStatus::Completed,
+            new_agent_id: Some(new_agent.clone()),
+            new_session_id: Some(new_session.clone()),
+            message: (!problems.is_empty()).then(|| problems.join("\n\n")),
+            ..notify.clone()
+        };
+        let closed = self
+            .close_agent_with_publication(
+                old_agent,
+                false,
+                Some((switch.stream.clone(), completed(&problems))),
+                AgentCloseIntent::User,
+            )
+            .await;
+        match closed {
+            Ok(true) => return,
+            // Something else is already closing it.
+            Ok(false) => {}
+            // It stays held, so it cannot work alongside the new agent.
+            Err(error) => problems.push(format!("The old agent could not close: {error}")),
+        }
+        send_agent_compact_notify(&switch.stream, completed(&problems));
+    }
+
+    async fn move_queue(&self, from: &AgentHandle, to: &AgentId) -> Vec<String> {
+        let queued = match from.take_replacement_queue().await {
+            Ok(queued) => queued,
+            Err(error) => return vec![format!("Queued messages could not move: {error}")],
+        };
+        let replacement = self.agent_handle(to).await;
+        let mut problems = Vec::new();
+        for entry in queued {
+            let text = entry.message.clone();
+            let input = AgentInput::SendMessage(protocol::SendMessagePayload {
+                message: entry.message,
+                images: (!entry.images.is_empty()).then_some(entry.images),
+                origin: entry.origin,
+                tool_response: None,
+            });
+            let delivered = match replacement.as_ref() {
+                Some(replacement) => replacement.send_input(input).await,
+                None => false,
+            };
+            if !delivered {
+                problems.push(format!("This queued message was not delivered: {text}"));
+            }
+        }
+        problems
+    }
+
+    async fn move_chat_annotations(&self, from: &SessionId, to: &SessionId) -> Result<(), String> {
+        let Some(store) = self
+            .state
+            .with(|state| state.agents_view_preferences_store.clone())
+            .await
+        else {
+            return Ok(());
+        };
+        let (from, to) = (from.clone(), to.clone());
+        let moved = store
+            .call(move |store| {
+                store.replace_session(HostFilterId(LOCAL_HOST_ID.to_owned()), from, to)
+            })
+            .await?;
+        if moved {
+            self.state
+                .with(fan_out_current_agents_view_preferences)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Hands an agent's live children to its replacement, so closing the old
+    /// agent does not close them. Each child saves its own new parent.
+    async fn move_children(&self, from: &AgentId, to: &AgentId, session: &SessionId) {
+        let (from, to, session) = (from.clone(), to.clone(), session.clone());
+        self.state
+            .with(move |state| {
+                for (child, handle) in state.registry.reparent_children(&from, &to) {
+                    handle.set_parent(crate::agent::AgentParent {
+                        agent_id: to.clone(),
+                        session_id: session.clone(),
+                    });
+                    if let Err(error) = profiles_host::fan_out_unattached_agent_frame(
+                        state,
+                        &child,
+                        FrameKind::AgentParentChanged,
+                        &protocol::AgentParentChangedPayload {
+                            agent_id: child.clone(),
+                            parent_agent_id: to.clone(),
+                        },
+                    ) {
+                        tracing::error!(%error, "Failed to publish a child agent's new parent");
+                    }
+                }
+            })
+            .await;
     }
 
     async fn spawn_agent_with_origin(
@@ -6178,6 +6515,7 @@ impl HostHandle {
             swarm_binding,
             mut workflow,
             operation_terminal_claim,
+            replaces,
             admitted_session,
             restoration,
             mut review_startup_admission,
@@ -6646,6 +6984,7 @@ impl HostHandle {
                     resolved_spawn_config,
                     resume_session_id: None,
                     fork_from_session_id: None,
+                    inherited_history: None,
                     startup_warning,
                     startup_failure,
                     initial_alias,
@@ -6703,6 +7042,7 @@ impl HostHandle {
                                 resolved_spawn_config: ResolvedSpawnConfig::failed_startup(),
                                 resume_session_id: Some(session_id.clone()),
                                 fork_from_session_id: None,
+                                inherited_history: None,
                                 startup_warning: None,
                                 startup_failure: Some(AgentStartupFailure::unsupported(format!(
                                     "cannot resume missing session {}",
@@ -6770,6 +7110,7 @@ impl HostHandle {
                                 resolved_spawn_config: ResolvedSpawnConfig::failed_startup(),
                                 resume_session_id: Some(session_id.clone()),
                                 fork_from_session_id: None,
+                                inherited_history: None,
                                 startup_warning: None,
                                 startup_failure: Some(AgentStartupFailure::unsupported(format!(
                                     "cannot resume non-resumable session {}",
@@ -7052,6 +7393,7 @@ let custom_agents = &state.custom_agent_store;
                     resolved_spawn_config,
                     resume_session_id: Some(session_id),
                     fork_from_session_id: None,
+                    inherited_history: None,
                     startup_warning: combined_startup_warning,
                     startup_failure: startup_failure.or(schema_failure).or(settings_failure),
                     initial_alias,
@@ -7113,6 +7455,7 @@ let custom_agents = &state.custom_agent_store;
                                 resolved_spawn_config,
                                 resume_session_id: None,
                                 fork_from_session_id: None,
+                                inherited_history: None,
                                 startup_warning: None,
                                 startup_failure: Some(AgentStartupFailure::internal(format!(
                                     "cannot fork missing session {}",
@@ -7463,6 +7806,7 @@ let custom_agents = &state.custom_agent_store;
                     resolved_spawn_config,
                     resume_session_id: None,
                     fork_from_session_id: Some(from_session_id),
+                    inherited_history: None,
                     startup_warning: combined_startup_warning,
                     startup_failure,
                     initial_alias,
@@ -7482,6 +7826,10 @@ let custom_agents = &state.custom_agent_store;
                     })))
         {
             request.tyde_permissions = protocol::AgentTydePermissions::Root;
+        }
+        if let Some(replaced) = replaces {
+            request.tyde_permissions = replaced.tyde_permissions;
+            request.inherited_history = Some(replaced.history);
         }
         if origin != AgentOrigin::Tychat
             && agent_control.scope == protocol::types::AgentControlMcpScope::ReviewOnly
@@ -16734,6 +17082,7 @@ let project_id = &project_id;
             resolved_spawn_config,
             resume_session_id: None,
             fork_from_session_id: None,
+            inherited_history: None,
             startup_warning: None,
             startup_failure,
             initial_alias: Some(InitialAgentAlias {
@@ -19653,6 +20002,7 @@ Ok::<_, String>(std::ops::ControlFlow::Continue((promotion,)))
             resolved_spawn_config,
             resume_session_id: None,
             fork_from_session_id: None,
+            inherited_history: None,
             startup_warning: None,
             startup_failure: None,
             initial_alias: Some(InitialAgentAlias {
@@ -21903,6 +22253,11 @@ fn spawn_host_inner(
     Ok(host)
 }
 
+struct ReplacedChat {
+    history: InheritedHistory,
+    tyde_permissions: protocol::AgentTydePermissions,
+}
+
 /// Everything a spawn needs beyond the request itself.
 struct SpawnAgentContext {
     human_input: bool,
@@ -21915,6 +22270,8 @@ struct SpawnAgentContext {
     swarm_binding: Option<(SwarmId, SwarmMemberId, SwarmWorkspacePolicy)>,
     workflow: Option<AgentWorkflowMetadata>,
     operation_terminal_claim: Option<SpawnOperationTerminalClaim>,
+    /// Chat this new agent continues on another backend.
+    replaces: Option<ReplacedChat>,
     /// A resume admission claim the caller already holds. Restoration takes the
     /// claim itself so it can decide, inside it, whether the session still
     /// wants restoring at all; the guard rides along so this spawn does not
@@ -21936,6 +22293,7 @@ impl Default for SpawnAgentContext {
             swarm_binding: None,
             workflow: None,
             operation_terminal_claim: None,
+            replaces: None,
             admitted_session: None,
             restoration: None,
             review_startup_admission: None,
@@ -28551,6 +28909,20 @@ fn new_instance_stream(agent_id: &AgentId) -> StreamPath {
     StreamPath(format!("/agent/{}/{}", agent_id, instance_id))
 }
 
+/// The replacement gets the raw transcript rather than a summary, so nothing is
+/// lost and it decides how far back to read.
+fn backend_switch_prompt(from: BackendKind, transcript: &Path) -> String {
+    format!(
+        "You're taking over this chat from {}. The full history is at `{}`, one JSON event per \
+         line, oldest first. It can be huge and single lines can be very long, so don't print it \
+         whole. Read back until you understand the task, check git status, and don't assume \
+         interrupted commands finished. If the last request is unfinished, continue it. \
+         Otherwise wait for the next message.",
+        crate::backend::backend_launch_profile_label(from),
+        transcript.display(),
+    )
+}
+
 fn default_compaction_summary_prompt() -> String {
     r#"You are writing a handoff note for the Tyde agent that will replace you after this session is compacted. It will see only this note — not the conversation. Capture the durable context it needs to continue seamlessly, and nothing else.
 
@@ -28616,6 +28988,7 @@ fn drain_final_agent_compact_notify(
             Err(error) => {
                 return AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Failed,
+                    switch_to: None,
                     old_agent_id: old_agent_id.clone(),
                     old_session_id: None,
                     new_agent_id: None,
@@ -28629,6 +29002,7 @@ fn drain_final_agent_compact_notify(
 
     final_notify.unwrap_or(AgentCompactNotifyPayload {
         status: AgentCompactStatus::Failed,
+        switch_to: None,
         old_agent_id: old_agent_id.clone(),
         old_session_id: None,
         new_agent_id: None,

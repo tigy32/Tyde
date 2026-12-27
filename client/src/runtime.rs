@@ -1356,6 +1356,9 @@ async fn handle_host_envelope(
         FrameKind::AgentOwnerChanged => envelope
             .parse_payload::<protocol::AgentOwnerChangedPayload>()
             .is_ok(),
+        FrameKind::AgentParentChanged => envelope
+            .parse_payload::<protocol::AgentParentChangedPayload>()
+            .is_ok(),
         FrameKind::AgentProjectChanged => {
             let payload: AgentStartPayload = match envelope.parse_payload() {
                 Ok(payload) => payload,

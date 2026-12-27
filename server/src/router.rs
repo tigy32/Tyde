@@ -1005,6 +1005,15 @@ pub(crate) async fn route_client_envelope(
                 host.compact_agent_in_background(agent_id, payload, stream)
                     .await?;
             }
+            FrameKind::SwitchAgentBackend => {
+                let stream_path = envelope.stream.clone();
+                let agent_id = parse_agent_id(&stream_path)?;
+                let payload: protocol::SwitchAgentBackendPayload =
+                    parse_payload(&envelope, "switch_agent_backend")?;
+                let stream = host_output_stream.with_path(stream_path);
+                host.switch_agent_backend_in_background(agent_id, payload, stream)
+                    .await?;
+            }
             FrameKind::CancelBackgroundTask => {
                 let stream_path = envelope.stream.clone();
                 let agent_id = parse_agent_id(&stream_path)?;

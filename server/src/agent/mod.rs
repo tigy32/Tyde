@@ -519,6 +519,12 @@ struct PendingAgentAttach {
     actor: mpsc::UnboundedSender<AgentCommand>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct AgentParent {
+    pub(crate) agent_id: AgentId,
+    pub(crate) session_id: SessionId,
+}
+
 enum AgentCommand {
     MarkAccountingSessionShared {
         reply: oneshot::Sender<Result<(), String>>,
@@ -624,6 +630,19 @@ enum AgentCommand {
     },
     ReleaseCompaction {
         reply: oneshot::Sender<()>,
+    },
+    /// Stops the running turn and holds new messages in the queue. Answered
+    /// once the turn has settled, so a replacement never works alongside this
+    /// agent. `ReleaseCompaction` undoes it.
+    BeginReplacement {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Hands the held queue to the replacement that is about to take over.
+    TakeReplacementQueue {
+        reply: oneshot::Sender<Vec<protocol::QueuedMessageEntry>>,
+    },
+    SetParent {
+        parent: AgentParent,
     },
     AwaitToolPublication {
         tool_id: String,
@@ -2661,6 +2680,30 @@ impl AgentHandle {
         }
     }
 
+    /// Resolves once the running turn has stopped. See
+    /// [`AgentCommand::BeginReplacement`].
+    pub(crate) async fn begin_replacement(&self) -> Result<(), String> {
+        let (reply, result) = oneshot::channel();
+        let _ = self.tx.send(AgentCommand::BeginReplacement { reply });
+        result
+            .await
+            .map_err(|_| "The agent stopped before it could be replaced".to_owned())?
+    }
+
+    pub(crate) async fn take_replacement_queue(
+        &self,
+    ) -> Result<Vec<protocol::QueuedMessageEntry>, String> {
+        let (reply, result) = oneshot::channel();
+        let _ = self.tx.send(AgentCommand::TakeReplacementQueue { reply });
+        result
+            .await
+            .map_err(|_| "The agent stopped before handing over its queue".to_owned())
+    }
+
+    pub(crate) fn set_parent(&self, parent: AgentParent) {
+        let _ = self.tx.send(AgentCommand::SetParent { parent });
+    }
+
     pub async fn release_compaction(&self) -> bool {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -4516,6 +4559,7 @@ pub(crate) fn spawn_agent_actor(
             mut resolved_spawn_config,
             resume_session_id,
             fork_from_session_id,
+            inherited_history,
             startup_warning,
             startup_failure,
             initial_alias,
@@ -5137,13 +5181,20 @@ pub(crate) fn spawn_agent_actor(
                             #[cfg(feature = "test-support")]
                             notify_startup_name_stashed_test_gate(&current_start.name);
                         }
-                        command @ AgentCommand::SetOwner { .. } => {
+                        command @ (AgentCommand::SetOwner { .. }
+                        | AgentCommand::SetParent { .. }) => {
                             pending_owner_commands.push_back(command);
                         }
                         command @ AgentCommand::ApplyGeneratedName { .. } => {
                             pending_name_commands.push_back(command);
                             #[cfg(feature = "test-support")]
                             notify_startup_name_stashed_test_gate(&current_start.name);
+                        }
+                        AgentCommand::BeginReplacement { reply } => {
+                            let _ = reply.send(Err("Wait until the agent has started".to_owned()));
+                        }
+                        AgentCommand::TakeReplacementQueue { reply } => {
+                            let _ = reply.send(Vec::new());
                         }
                         AgentCommand::Compact { reply, .. } => {
                             let _ = reply.send(Err("agent backend is starting".to_owned()));
@@ -5483,6 +5534,10 @@ pub(crate) fn spawn_agent_actor(
         let mut correlated_compaction_observations: VecDeque<CompactionObservationId> =
             VecDeque::new();
         let mut compaction_blocked = false;
+        // Set while a replacement on another backend is starting; new messages
+        // then join the queue it inherits.
+        let mut replacing = false;
+        let mut replacement_reply: Option<oneshot::Sender<Result<(), String>>> = None;
         current_session_id = Some(actor_session_id.clone());
         replay_state.journal = Some(transcript_store.open_session(&actor_session_id));
         replay_state.journal_agent_id = Some(current_start.agent_id.clone());
@@ -5765,6 +5820,17 @@ pub(crate) fn spawn_agent_actor(
                     "Saved task accounting is incomplete or unreadable; historical coverage cannot be certified complete.".to_owned()
                 } else { "Saved chat history is incomplete or unreadable. Native task counters are reported separately.".to_owned() },
             }).await;
+        }
+        if let Some(history) = inherited_history {
+            let imported = seed_fork_transcript_history(
+                &transcript_store,
+                &history.session_id,
+                &actor_session_id,
+                &canonical_stream,
+                &mut event_log,
+            )
+            .await;
+            let _ = history.imported.send(imported);
         }
         if let Some(source_session_id) = fork_source_session_id.as_ref()
             && let Err(error) = seed_fork_transcript_history(
@@ -6084,6 +6150,9 @@ pub(crate) fn spawn_agent_actor(
             // Background tool calls stay open until they finish, so a settled
             // turn may still have open calls.
             let turn_settled = !in_turn && !backend_typing && pending_tool_response_ids.is_empty();
+            if turn_settled && let Some(reply) = replacement_reply.take() {
+                let _ = reply.send(Ok(()));
+            }
             let has_background_work = status_handle.snapshot().await.has_background_work;
             if turn_settled
                 && has_background_work
@@ -7459,6 +7528,9 @@ pub(crate) fn spawn_agent_actor(
                     project_move_waiting_for_backend = false;
                     let Some(event) = maybe_event else {
                         event_log.timing.interrupt();
+                        if let Some(reply) = replacement_reply.take() {
+                            let _ = reply.send(Ok(()));
+                        }
                         if let Some(compaction) = active_compaction.take() {
                             let _ = compaction
                                 .reply
@@ -9522,9 +9594,12 @@ pub(crate) fn spawn_agent_actor(
                             let _ = reply.send(Err(AgentDeliveryFailure::Rejected(DELIVERY_NOT_ACKNOWLEDGED.to_owned())));
                         }
                         AgentCommand::SendInput(input) => {
-                            if resume_replay_gate_pending {
-                                if control_redirect || redirect == RunningTurnRedirect::Interrupt
-                                    || matches!(input, AgentInput::EditQueuedMessage(_))
+                            let hold_for_replacement = replacing
+                                && matches!(&input, AgentInput::SendMessage(message) | AgentInput::SteerMessage(message)
+                                    if message.tool_response.is_none());
+                            if resume_replay_gate_pending || hold_for_replacement {
+                                if resume_replay_gate_pending && (control_redirect || redirect == RunningTurnRedirect::Interrupt
+                                    || matches!(input, AgentInput::EditQueuedMessage(_)))
                                 {
                                     if let Some(reply) = delivery_ack.take() {
                                         let _ = reply.send(Err(AgentDeliveryFailure::Rejected(
@@ -12130,7 +12205,152 @@ pub(crate) fn spawn_agent_actor(
                                     accepting_input_task.store(true, Ordering::SeqCst);
                                 }
                             }
+                            let resume_queue = std::mem::take(&mut replacing)
+                                && matches!(lifecycle, ActorLifecycle::Running)
+                                && pending_tool_response_ids.is_empty();
+                            replacement_reply = None;
                             let _ = reply.send(());
+                            if resume_queue
+                                && let Some(live) = backend.as_ref()
+                                && release_context_compaction_barrier(
+                                    live,
+                                    &mut queue,
+                                    &mut in_turn,
+                                    &mut idle_transition_armed,
+                                    &canonical_stream,
+                                    &mut event_log,
+                                    &mut subscribers,
+                                    &current_start.agent_id,
+                                    &status_handle,
+                                    &review_registry,
+                                    usage_paused || !held_controls.is_empty(),
+                                )
+                                .await
+                                    == QueuedMessageDispatchOutcome::Closed
+                            {
+                                terminalize_closed_queue_dispatch(
+                                    QueueDispatchTerminalContext {
+                                        accepting_input: &accepting_input_task,
+                                        status_handle: &status_handle,
+                                        canonical_stream: &canonical_stream,
+                                        event_log: &mut event_log,
+                                        replay_state: &mut replay_state,
+                                        subscribers: &mut subscribers,
+                                        queue: &mut queue,
+                                        session_store: &session_store,
+                                        transcript_store: &transcript_store,
+                                        context_compaction: &mut context_compaction,
+                                        activity_stats: &mut activity_stats,
+                                        current_session_id: current_session_id.as_ref(),
+                                        pending_alias: &mut pending_alias,
+                                        current_start: &mut current_start,
+                                        start_tx: &start_tx,
+                                        latest_output: &mut latest_output,
+                                        pending_inputs: &mut pending_inputs,
+                                        held_controls: &mut held_controls,
+                                        rx: &mut rx,
+                                        project_moves: &mut project_moves,
+                                        open_tool_call_ids: &mut open_tool_call_ids,
+                                        pending_tool_response_ids: &mut pending_tool_response_ids,
+                                        active_agent_await_ids: &mut active_agent_await_ids,
+                                        accepted_human_inputs: &accepted_human_inputs,
+                                    },
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                        AgentCommand::BeginReplacement { reply } => {
+                            let reject = if matches!(lifecycle, ActorLifecycle::Closing) {
+                                Some("The agent is closing")
+                            } else if replacing {
+                                Some("This chat is already switching backends")
+                            } else if active_compaction.is_some()
+                                || compaction_blocked
+                                || context_compaction.is_some()
+                            {
+                                Some("Wait until compaction finishes")
+                            } else if project_moves.scheduled.is_some()
+                                || project_moves.pending.is_some()
+                            {
+                                Some("Wait until the agent has moved projects")
+                            } else if resume_replay_gate_pending {
+                                Some("Wait until the chat has finished loading")
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = reject {
+                                let _ = reply.send(Err(reason.to_owned()));
+                                continue;
+                            }
+                            let turn_open = in_turn || backend_typing;
+                            if turn_open || !pending_tool_response_ids.is_empty() {
+                                let interrupted = match backend.as_ref() {
+                                    Some(live) => live.interrupt().await,
+                                    None => false,
+                                };
+                                if !interrupted {
+                                    let _ = reply.send(Err(
+                                        "The running turn could not be stopped".to_owned(),
+                                    ));
+                                    continue;
+                                }
+                                if !turn_open {
+                                    retire_cancelled_user_interactions(
+                                        CancelledUserInteractions {
+                                            pending_tool_response_ids: &mut pending_tool_response_ids,
+                                            open_tool_call_ids: &mut open_tool_call_ids,
+                                            open_tool_requests: &mut open_tool_requests,
+                                            completed_tool_call_ids: &mut completed_tool_call_ids,
+                                        },
+                                        &canonical_stream,
+                                        &mut event_log,
+                                        &mut subscribers,
+                                        &mut replay_state,
+                                    )
+                                    .await;
+                                    status_handle.update(|s| {
+                                        s.pending_user_response = None;
+                                        s.blocked_on_user_response = false;
+                                        s.activity_counter = s.activity_counter.saturating_add(1);
+                                    }).await;
+                                }
+                            }
+                            compaction_blocked = true;
+                            replacing = true;
+                            replacement_reply = Some(reply);
+                        }
+                        AgentCommand::TakeReplacementQueue { reply } => {
+                            replacing = false;
+                            let messages = std::mem::take(&mut queue)
+                                .into_iter()
+                                .map(|queued| queued.entry)
+                                .filter(|entry| entry.origin != Some(MessageOrigin::Supervisor))
+                                .collect::<Vec<_>>();
+                            if !messages.is_empty() {
+                                update_queued_messages_snapshot(
+                                    &canonical_stream,
+                                    &mut event_log,
+                                    &mut subscribers,
+                                    &queue,
+                                    &status_handle,
+                                )
+                                .await;
+                            }
+                            let _ = reply.send(messages);
+                        }
+                        AgentCommand::SetParent { parent } => {
+                            apply_agent_parent(
+                                AgentStartChangeContext {
+                                    current_start: &mut current_start,
+                                    start_tx: &start_tx,
+                                    event_log: &mut event_log,
+                                    subscribers: &mut subscribers,
+                                    session_store: &session_store,
+                                },
+                                parent,
+                            )
+                            .await;
                         }
                             AgentCommand::MoveNativeProject { reply, .. } => { let _ = reply.send(Err("Only a live native relay follows its owner project".to_owned())); }
 
@@ -12467,7 +12687,7 @@ pub(crate) fn spawn_agent_actor(
                             // both misdescribe the state and withhold the one
                             // action that could unwedge it, so `Closing` falls
                             // through to the real interrupt below.
-                            if active_compaction.is_some() || compaction_blocked {
+                            if active_compaction.is_some() || (compaction_blocked && !replacing) {
                                 let payload =
                                     compaction_input_rejected_payload(&current_start.agent_id);
                                 append_event(
@@ -13606,6 +13826,25 @@ pub(crate) fn spawn_relay_agent_actor(
             AgentCommand::RecordHandoff { reply, .. } => {
                 let _ = reply.send(Err("Handoff source is not running".to_owned()));
             }
+            AgentCommand::BeginReplacement { reply } => {
+                let _ = reply.send(Err("A native sub-agent cannot switch backends".to_owned()));
+            }
+            AgentCommand::TakeReplacementQueue { reply } => {
+                let _ = reply.send(Vec::new());
+            }
+            AgentCommand::SetParent { parent } => {
+                apply_agent_parent(
+                    AgentStartChangeContext {
+                        current_start: &mut current_start,
+                        start_tx: &start_tx,
+                        event_log: &mut event_log,
+                        subscribers: &mut subscribers,
+                        session_store: &session_store,
+                    },
+                    parent,
+                )
+                .await;
+            }
             AgentCommand::SetOwner { owner, reply } => {
                 let result = apply_agent_owner(
                     AgentStartChangeContext {
@@ -14438,6 +14677,51 @@ async fn apply_agent_owner(
     Ok(())
 }
 
+/// Moves this agent under the replacement of its former parent, which is
+/// already in charge, so a failed save is reported rather than undone.
+async fn apply_agent_parent(context: AgentStartChangeContext<'_>, parent: AgentParent) {
+    let agent_id = context.current_start.agent_id.clone();
+    let saved = match context.current_start.session_id.clone() {
+        Some(session_id) => {
+            let agent_id = agent_id.clone();
+            let parent = parent.clone();
+            run_session_store_io(context.session_store, move |store| {
+                store.set_parent(&session_id, &agent_id, parent.agent_id, parent.session_id)
+            })
+            .await
+        }
+        None => Ok(()),
+    };
+    context.event_log.parent_session_id = Some(parent.session_id);
+    context.current_start.parent_agent_id = Some(parent.agent_id.clone());
+    overwrite_agent_start_payload(context.event_log, context.current_start);
+    context.start_tx.send_replace(context.current_start.clone());
+    broadcast_live_event(
+        context.subscribers,
+        FrameKind::AgentParentChanged,
+        &protocol::AgentParentChangedPayload {
+            agent_id: agent_id.clone(),
+            parent_agent_id: parent.agent_id,
+        },
+    )
+    .await;
+    if let Err(error) = saved {
+        append_event(
+            &format!("/agent/{agent_id}"),
+            context.event_log,
+            context.subscribers,
+            FrameKind::AgentError,
+            &AgentErrorPayload {
+                agent_id,
+                code: AgentErrorCode::Internal,
+                message: format!("This agent's new parent could not be saved: {error}"),
+                fatal: false,
+            },
+        )
+        .await;
+    }
+}
+
 struct HumanDelivery {
     id: protocol::HumanInputId,
     action: protocol::HumanInputAction,
@@ -15250,6 +15534,25 @@ async fn park_terminal_agent(
             AgentCommand::RecordHandoff { reply, .. } => {
                 let _ = reply.send(Err("Handoff source is not running".to_owned()));
             }
+            AgentCommand::BeginReplacement { reply } => {
+                let _ = reply.send(Ok(()));
+            }
+            AgentCommand::TakeReplacementQueue { reply } => {
+                let _ = reply.send(Vec::new());
+            }
+            AgentCommand::SetParent { parent } => {
+                apply_agent_parent(
+                    AgentStartChangeContext {
+                        current_start,
+                        start_tx,
+                        event_log,
+                        subscribers,
+                        session_store,
+                    },
+                    parent,
+                )
+                .await;
+            }
             AgentCommand::SetOwner { owner, reply } => {
                 let result = apply_agent_owner(
                     AgentStartChangeContext {
@@ -15592,6 +15895,25 @@ async fn park_relay_terminal_agent(
             }
             AgentCommand::RecordHandoff { reply, .. } => {
                 let _ = reply.send(Err("Handoff source is not running".to_owned()));
+            }
+            AgentCommand::BeginReplacement { reply } => {
+                let _ = reply.send(Err("A native sub-agent cannot switch backends".to_owned()));
+            }
+            AgentCommand::TakeReplacementQueue { reply } => {
+                let _ = reply.send(Vec::new());
+            }
+            AgentCommand::SetParent { parent } => {
+                apply_agent_parent(
+                    AgentStartChangeContext {
+                        current_start,
+                        start_tx,
+                        event_log,
+                        subscribers,
+                        session_store,
+                    },
+                    parent,
+                )
+                .await;
             }
             AgentCommand::SetOwner { owner, reply } => {
                 let result = apply_agent_owner(

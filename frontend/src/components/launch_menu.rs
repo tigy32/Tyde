@@ -428,9 +428,17 @@ pub fn LaunchChooser(
     #[prop(optional)]
     destination: Option<Memo<Option<LaunchDestination>>>,
     #[prop(optional)] on_created: Option<Callback<()>>,
+    /// Moves this chat to the chosen backend instead of creating an agent.
+    #[prop(optional)]
+    switching: Option<crate::state::ActiveAgentRef>,
 ) -> impl IntoView {
     let state = expect_context::<AppState>();
     let destination = match destination {
+        _ if switching.is_some() => switching
+            .as_ref()
+            .map(|agent| LaunchDestination::NoProject {
+                host_id: agent.host_id.clone(),
+            }),
         Some(destination) => destination.get_untracked(),
         None => state
             .active_project_ref_untracked()
@@ -519,7 +527,12 @@ pub fn LaunchChooser(
             }
         }
     };
+    let is_switch = switching.is_some();
+    let switching = StoredValue::new(switching);
     let initial_profile = state.launch_profile_catalog.with_untracked(|catalogs| {
+        if is_switch {
+            return None;
+        }
         let catalog = catalogs.get(host.as_ref()?)?;
         if let Some(backend) = initial_backend {
             return catalog.entries.iter().find_map(|entry| match entry {
@@ -639,6 +652,10 @@ pub fn LaunchChooser(
         }
         if let Some(profile) = ready_profile.get_untracked() {
             open_sig.set(false);
+            if let Some(agent) = switching.get_value() {
+                crate::actions::switch_agent_backend(&state, agent, profile);
+                return;
+            }
             match selection.get_untracked().1 {
                 Some(project) => begin_new_chat_with_profile_in_project(
                     &state,
@@ -766,19 +783,20 @@ pub fn LaunchChooser(
                 if backdrop_press.get_untracked() && ev.target() == ev.current_target() { open_sig.set(false); }
                 backdrop_press.set(false);
             }>
-            <div class="launch-chooser" role="dialog" aria-modal="true" aria-label="New agent"
+            <div class="launch-chooser" class:launch-chooser-switch=is_switch role="dialog" aria-modal="true"
+                aria-label=if is_switch { "Switch backend" } else { "New agent" }
                 node_ref=dialog_ref on:keydown=on_keydown>
                 <header class="launch-chooser-header">
-                    <div><h2>{move || group_name.get().map_or_else(|| "New agent".to_owned(), |name| format!("New agent in {name}"))}</h2>
-                        {group_id.with_value(Option::is_none).then(|| view! { <p>"Choose a backend and an agent role."</p> })}
+                    <div><h2>{move || if is_switch { "Switch backend".to_owned() } else { group_name.get().map_or_else(|| "New agent".to_owned(), |name| format!("New agent in {name}")) }}</h2>
+                        {(!is_switch && group_id.with_value(Option::is_none)).then(|| view! { <p>"Choose a backend and an agent role."</p> })}
                     </div>
                     <button type="button" class="launch-chooser-close" aria-label="Close agent chooser"
                         on:click=move |_| open_sig.set(false)>"×"</button>
-                    <LaunchDestinationPicker selection on_select=change_destination id_prefix="launch" />
+                    {(!is_switch).then(|| view! { <LaunchDestinationPicker selection on_select=change_destination id_prefix="launch" /> })}
                 </header>
                 <div class="launch-chooser-body">
                     <section class="launch-backends" aria-label="Backend">
-                        <h3>"Backend"</h3>
+                        {(!is_switch).then(|| view! { <h3>"Backend"</h3> })}
                         <input type="search" aria-label="Find a backend" placeholder="Find a backend…"
                             node_ref=search_ref prop:value=move || backend_query.get()
                             on:input=move |ev| backend_query.set(event_target_value(&ev)) />
@@ -834,7 +852,7 @@ pub fn LaunchChooser(
                             }}
                         </div>
                     </section>
-                    <section class="launch-roles" aria-label="Agent role">
+                    {(!is_switch).then(|| view! { <section class="launch-roles" aria-label="Agent role">
                         <h3>"Agent role"</h3>
                         <input type="search" aria-label="Find a role" placeholder="Find a role…"
                             prop:value=move || role_query.get() on:input=move |ev| role_query.set(event_target_value(&ev)) />
@@ -872,14 +890,14 @@ pub fn LaunchChooser(
                                         && (agent.name.to_lowercase().contains(&query) || agent.description.to_lowercase().contains(&query)))
                             }><p class="launch-empty">"No roles match your search."</p></Show>
                         </div>
-                    </section>
+                    </section> })}
                 </div>
                 <footer class="launch-chooser-footer">
                     <div class="launch-summary" aria-live="polite">
-                        <small>"Ready to create"</small>
+                        {(!is_switch).then(|| view! { <small>"Ready to create"</small>
                         <strong>{move || ready_profile.get().map(|profile| format!("{} · {}", profile.label, role_name.get()))
                             .unwrap_or_else(|| "Choose an available backend".to_owned())}</strong>
-                        <small>{context_label}</small>
+                        <small>{context_label}</small> })}
                         <Show when=move || !project_available.get()><small>"The selected project is no longer available."</small></Show>
                         <Show when=move || !group_available()><small>"The selected group is no longer available."</small></Show>
                         <Show when=move || selected_profile.get().is_some() && ready_profile.get().is_none()><small>"The selected backend is no longer available."</small></Show>
@@ -888,8 +906,8 @@ pub fn LaunchChooser(
                     <div class="launch-footer-actions">
                         <div><button type="button" class="launch-cancel" on:click=move |_| open_sig.set(false)>"Cancel"</button>
                             <button type="button" class="launch-create" disabled=move || ready_profile.get().is_none() || !role_available.get() || !project_available.get() || !group_available()
-                                on:click=move |_| create.run(())>"Create agent"</button></div>
-                        <small>"Enter in search to create · Esc to close"</small>
+                                on:click=move |_| create.run(())>{if is_switch { "Switch" } else { "Create agent" }}</button></div>
+                        {(!is_switch).then(|| view! { <small>"Enter in search to create · Esc to close"</small> })}
                     </div>
                 </footer>
             </div>
@@ -902,9 +920,11 @@ mod wasm_tests {
     use super::*;
     use crate::wasm_test_support::ScopedRoot;
     use crate::wasm_test_support::mount_to;
+    use protocol::types::{AgentCompactNotifyPayload, AgentCompactStatus};
     use protocol::{
-        CustomAgentId, LaunchProfile, LaunchProfileCatalog, LaunchProfileId, SessionSettingValue,
-        SessionSettingsValues,
+        AgentId, AgentOrigin, CustomAgentId, Envelope, FrameKind, LaunchProfile,
+        LaunchProfileCatalog, LaunchProfileId, SessionSettingValue, SessionSettingsValues,
+        StreamPath, SwitchAgentBackendPayload,
     };
     use std::collections::HashMap;
     use wasm_bindgen::JsCast;
@@ -3336,5 +3356,244 @@ mod wasm_tests {
                     .as_f64()
                     .unwrap()
         );
+    }
+
+    fn new_agent(
+        id: &str,
+        backend_kind: BackendKind,
+        created_at_ms: u64,
+    ) -> protocol::NewAgentPayload {
+        protocol::NewAgentPayload {
+            owner: None,
+            tyde_permissions: Default::default(),
+            swarm_membership: None,
+            agent_id: AgentId(id.to_owned()),
+            name: "Long task".to_owned(),
+            origin: AgentOrigin::User,
+            backend_kind,
+            launch_profile_id: None,
+            workspace_roots: Vec::new(),
+            custom_agent_id: None,
+            team_id: None,
+            team_member_id: None,
+            project_id: None,
+            parent_agent_id: None,
+            session_id: None,
+            workflow: None,
+            created_at_ms,
+            instance_stream: StreamPath(format!("/agent/{id}/inst")),
+            activity_summary: Default::default(),
+            activity: protocol::AgentActivity::Idle,
+            review_recipient: true,
+        }
+    }
+
+    /// The chat's backend badge opens the new-agent picker without its
+    /// destination and role; choosing a backend moves the same tab to the
+    /// replacement, and a refused switch leaves the chat where it was.
+    #[wasm_bindgen_test]
+    async fn backend_badge_moves_the_open_chat() {
+        const HOST: &str = "switch-host";
+        js_sys::eval(
+            r#"
+            window.__switch_frames = [];
+            window.__TAURI__ = window.__TAURI__ || {};
+            window.__TAURI__.core = window.__TAURI__.core || {};
+            window.__TAURI__.core.invoke = (cmd, args) => {
+                if (cmd === 'send_host_line') window.__switch_frames.push(JSON.parse(args.line));
+                return Promise.resolve();
+            };
+        "#,
+        )
+        .unwrap();
+        let container = make_container();
+        let state = AppState::new();
+        crate::dispatch::prime_host_for_tests(&state, HOST);
+        set_catalog(
+            &state,
+            HOST,
+            vec![
+                ready("claude:default", "Claude", BackendKind::Claude),
+                ready("codex:default", "Codex", BackendKind::Codex),
+            ],
+        );
+        let host_stream = StreamPath(format!("/host/{HOST}"));
+        state.host_streams.update(|streams| {
+            streams.insert(HOST.to_owned(), host_stream.clone());
+        });
+        let send = |stream: &StreamPath, kind, seq, payload: serde_json::Value| {
+            crate::dispatch::dispatch_envelope(
+                &state,
+                HOST,
+                Envelope {
+                    stream: stream.clone(),
+                    kind,
+                    seq,
+                    payload,
+                },
+            );
+        };
+        let announce = |seq, agent: protocol::NewAgentPayload| {
+            let stream = agent.instance_stream.clone();
+            let start = protocol::AgentStartPayload {
+                owner: None,
+                tyde_permissions: Default::default(),
+                swarm_membership: None,
+                agent_id: agent.agent_id.clone(),
+                name: agent.name.clone(),
+                origin: agent.origin,
+                backend_kind: agent.backend_kind,
+                launch_profile_id: None,
+                workspace_roots: Vec::new(),
+                custom_agent_id: None,
+                team_id: None,
+                team_member_id: None,
+                project_id: None,
+                parent_agent_id: None,
+                session_id: None,
+                workflow: None,
+                created_at_ms: agent.created_at_ms,
+            };
+            send(
+                &host_stream,
+                FrameKind::NewAgent,
+                seq,
+                serde_json::to_value(agent).unwrap(),
+            );
+            crate::dispatch::prime_agent_stream_for_tests(&state, HOST, &stream, &start);
+            state.agents.update(|agents| {
+                for agent in agents.iter_mut() {
+                    agent.started = true;
+                }
+            });
+        };
+        let notify = |seq, status, message: Option<&str>| {
+            let done = status == AgentCompactStatus::Completed;
+            send(
+                &StreamPath("/agent/switch-old/inst".to_owned()),
+                FrameKind::AgentCompactNotify,
+                seq,
+                serde_json::to_value(AgentCompactNotifyPayload {
+                    status,
+                    switch_to: Some(BackendKind::Codex),
+                    old_agent_id: AgentId("switch-old".to_owned()),
+                    old_session_id: None,
+                    new_agent_id: done.then(|| AgentId("switch-new".to_owned())),
+                    new_session_id: None,
+                    summary_preview: None,
+                    message: message.map(str::to_owned),
+                })
+                .unwrap(),
+            );
+        };
+        let open = RwSignal::new(false);
+        let _handle = mount_menu(&container, &state, open);
+        state.open_tab(
+            crate::state::TabContent::empty_chat(),
+            "New Chat".to_owned(),
+            true,
+        );
+        announce(0, new_agent("switch-old", BackendKind::Claude, 1));
+        next_tick().await;
+        next_tick().await;
+        let tabs = || {
+            state
+                .center_zone
+                .with_untracked(|zone| zone.all_tabs().count())
+        };
+        let tabs_before = tabs();
+
+        let document = web_sys::window().unwrap().document().unwrap();
+        let badge = || {
+            container
+                .query_selector("[title='Switch backend']")
+                .unwrap()
+                .expect("the chat names its backend")
+                .dyn_into::<HtmlElement>()
+                .unwrap()
+        };
+        assert_eq!(badge().text_content().as_deref(), Some("Claude"));
+        badge().click();
+        next_tick().await;
+        let dialog: HtmlElement = document
+            .query_selector("[role=dialog][aria-label='Switch backend']")
+            .unwrap()
+            .expect("the badge opens the picker")
+            .dyn_into()
+            .unwrap();
+        let bounds = dialog.get_bounding_client_rect();
+        assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
+        let text = visible_text(&dialog);
+        assert!(
+            !text.contains("Agent role") && !text.contains("No project"),
+            "{text}"
+        );
+        let confirm = || {
+            let nodes = dialog.query_selector_all("button").unwrap();
+            (0..nodes.length())
+                .filter_map(|index| nodes.item(index)?.dyn_into::<HtmlElement>().ok())
+                .find(|button| button.text_content().as_deref() == Some("Switch"))
+                .expect("the picker confirms with Switch")
+        };
+        assert!(confirm().has_attribute("disabled"), "nothing is chosen yet");
+        find_button_by_text(&dialog, "Codex").unwrap().click();
+        next_tick().await;
+        confirm().click();
+        next_tick().await;
+        crate::send::settle_stream(HOST, &StreamPath("/agent/switch-old/inst".to_owned())).await;
+        let frames: Vec<Envelope> = serde_json::from_str(
+            &js_sys::eval("JSON.stringify(window.__switch_frames)")
+                .unwrap()
+                .as_string()
+                .unwrap(),
+        )
+        .unwrap();
+        let request: SwitchAgentBackendPayload = frames
+            .iter()
+            .find(|frame| frame.kind == FrameKind::SwitchAgentBackend)
+            .expect("Switch asks the host")
+            .parse_payload()
+            .unwrap();
+        assert_eq!(request.backend_kind, BackendKind::Codex);
+        assert_eq!(request.launch_profile_id.0, "codex:default");
+
+        notify(0, AgentCompactStatus::Started, None);
+        next_tick().await;
+        assert_eq!(
+            badge().text_content().as_deref(),
+            Some("Switching to Codex…")
+        );
+        assert!(badge().has_attribute("disabled"));
+        notify(1, AgentCompactStatus::Failed, Some("Codex could not start"));
+        next_tick().await;
+        assert_eq!(badge().text_content().as_deref(), Some("Claude"));
+        assert!(visible_text(&container).contains("Codex could not start"));
+
+        let composer = || {
+            container
+                .query_selector("textarea")
+                .unwrap()
+                .expect("the chat has a composer")
+                .dyn_into::<web_sys::HtmlTextAreaElement>()
+                .unwrap()
+        };
+        composer().set_value("unsent words");
+        composer()
+            .dispatch_event(&web_sys::Event::new("input").unwrap())
+            .unwrap();
+        next_tick().await;
+        notify(2, AgentCompactStatus::Started, None);
+        announce(1, new_agent("switch-new", BackendKind::Codex, 2));
+        notify(
+            3,
+            AgentCompactStatus::Completed,
+            Some("Queued words were not delivered"),
+        );
+        next_tick().await;
+        next_tick().await;
+        assert_eq!(badge().text_content().as_deref(), Some("Codex"));
+        assert_eq!(tabs(), tabs_before, "the chat stays in its tab");
+        assert_eq!(composer().value(), "unsent words");
+        assert!(visible_text(&container).contains("Queued words were not delivered"));
     }
 }

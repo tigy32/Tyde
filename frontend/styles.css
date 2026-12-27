@@ -662,6 +662,9 @@ details summary:focus:not(:focus-visible) {
     flex-shrink: 0;
 }
 
+.launch-chooser-switch { width: 480px; }
+.launch-chooser-switch .launch-chooser-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.launch-chooser-switch .launch-backends { border: none; }
 .launch-chooser h2 { margin: 0; font-size: 1.7rem; font-weight: 600; }
 .launch-chooser-header p { margin: 6px 0 0; color: var(--text-secondary); }
 .launch-chooser-close {
@@ -2317,6 +2320,25 @@ kbd {
     font-weight: 600;
     padding: 2px 8px;
     border-radius: 4px;
+}
+
+.backend-badge-switch {
+    border: none;
+    font-family: inherit;
+    cursor: pointer;
+}
+
+.backend-badge-switch:hover:not(:disabled) {
+    filter: brightness(1.2);
+}
+
+.backend-badge-switch:focus-visible {
+    outline: 2px solid var(--accent-link);
+    outline-offset: 2px;
+}
+
+.backend-badge-switch:disabled {
+    cursor: default;
 }
 
 .backend-badge.claude {

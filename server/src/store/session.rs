@@ -852,6 +852,29 @@ impl SessionStore {
         })
     }
 
+    pub(crate) fn set_parent(
+        &self,
+        session: &SessionId,
+        agent: &protocol::AgentId,
+        parent_agent: protocol::AgentId,
+        parent_session: SessionId,
+    ) -> Result<(), String> {
+        self.write_transaction(SessionWrite::Ownership, |transaction| {
+            let original = read_raw_records(transaction, &[session])?;
+            let mut records = decode_records(&original)?;
+            records
+                .get_mut(&session.0)
+                .ok_or("Child session is missing")?
+                .parent_id = Some(parent_session);
+            if let Some(mut state) = read_agent_recovery(transaction, agent, session)? {
+                state.parent = AgentRestorationParent::Agent(parent_agent);
+                write_agent_recovery(transaction, agent, session, &state)?;
+            }
+            write_records(transaction, &original, records)?;
+            Ok(((), true))
+        })
+    }
+
     pub(crate) fn restoration_snapshot(&self) -> Result<AgentRestorationSnapshot, String> {
         let mut reader = self.reader()?;
         let connection = reader.transaction().map_err(sql_error)?;

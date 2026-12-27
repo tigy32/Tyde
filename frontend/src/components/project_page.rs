@@ -294,6 +294,7 @@ fn state_glyph(state: DerivedAgentState) -> &'static str {
         | DerivedAgentState::Cancelling => THINK,
         DerivedAgentState::AwaitingUser => AWAIT,
         DerivedAgentState::CompactionQueued | DerivedAgentState::Compacting => COMPACT,
+        DerivedAgentState::SwitchingBackend => THINK,
         DerivedAgentState::Idle => IDLE,
         DerivedAgentState::BackgroundWork => BACKGROUND,
         DerivedAgentState::Cancelled => CLOSE,
@@ -305,7 +306,8 @@ fn state_class(state: DerivedAgentState) -> &'static str {
     match state {
         DerivedAgentState::Thinking
         | DerivedAgentState::CompactionQueued
-        | DerivedAgentState::Compacting => "pp-state pp-state-active",
+        | DerivedAgentState::Compacting
+        | DerivedAgentState::SwitchingBackend => "pp-state pp-state-active",
         DerivedAgentState::AwaitingUser => "pp-state pp-state-await",
         DerivedAgentState::Terminated => "pp-state pp-state-fail",
         DerivedAgentState::Initializing

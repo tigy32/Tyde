@@ -536,6 +536,20 @@ pub async fn compact_agent(host_id: &str, agent_stream: StreamPath) -> Result<()
     .await
 }
 
+pub async fn switch_agent_backend(
+    host_id: &str,
+    agent_stream: StreamPath,
+    payload: &protocol::SwitchAgentBackendPayload,
+) -> Result<(), String> {
+    send_frame(
+        host_id,
+        agent_stream,
+        FrameKind::SwitchAgentBackend,
+        payload,
+    )
+    .await
+}
+
 /// Fire a team-wide compaction request. The server fans out per-member
 /// compactions and emits `TeamCompactNotify` + per-agent
 /// `AgentCompactNotify` events. Routed on the host stream because the

@@ -664,6 +664,9 @@ impl ProtocolValidator {
             FrameKind::AgentOwnerChanged => parse_host_payload::<crate::AgentOwnerChangedPayload>(
                 self, envelope, "AgentOwnerChanged",
             ),
+            FrameKind::AgentParentChanged => parse_host_payload::<crate::AgentParentChangedPayload>(
+                self, envelope, "AgentParentChanged",
+            ),
             FrameKind::ProfilesState => {
                 parse_host_payload::<crate::ProfilesState>(self, envelope, "ProfilesState")
             }
@@ -1483,6 +1486,25 @@ impl ProtocolValidator {
                     ));
                 }
             }
+            FrameKind::AgentParentChanged => {
+                let payload: crate::AgentParentChangedPayload =
+                    envelope.parse_payload().map_err(|error| {
+                        build_violation(
+                            &recent_frames,
+                            envelope,
+                            Some(state.backend_kind),
+                            format!("failed to parse agent parent payload: {error}"),
+                        )
+                    })?;
+                if !state.saw_agent_start || payload.agent_id != state.agent_id {
+                    return Err(build_violation(
+                        &recent_frames,
+                        envelope,
+                        Some(state.backend_kind),
+                        "Agent parent must target the started agent on this stream".to_owned(),
+                    ));
+                }
+            }
             FrameKind::AgentTydePermissionsChanged => {
                 let payload: crate::AgentTydePermissionsChangedPayload =
                     envelope.parse_payload().map_err(|error| {
@@ -1535,6 +1557,17 @@ impl ProtocolValidator {
                         format!("failed to parse AgentCompact payload: {error}"),
                     )
                 })?;
+            }
+            FrameKind::SwitchAgentBackend => {
+                let _: crate::SwitchAgentBackendPayload =
+                    envelope.parse_payload().map_err(|error| {
+                        build_violation(
+                            &recent_frames,
+                            envelope,
+                            Some(state.backend_kind),
+                            format!("failed to parse SwitchAgentBackend payload: {error}"),
+                        )
+                    })?;
             }
             FrameKind::QueuedMessages => {}
             FrameKind::EditQueuedMessage => {}

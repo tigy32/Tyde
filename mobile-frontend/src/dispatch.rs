@@ -861,6 +861,20 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
                 }
             }
         }
+        FrameKind::AgentParentChanged => {
+            match envelope.parse_payload::<protocol::AgentParentChangedPayload>() {
+                Ok(payload) => {
+                    state.apply_agent_parent(host, &payload.agent_id, payload.parent_agent_id)
+                }
+                Err(error) => {
+                    log::error!("failed to parse AgentParentChanged host={host}: {error}");
+                    state.set_command_error(
+                        host,
+                        format!("Could not read a chat's parent: {error}"),
+                    );
+                }
+            }
+        }
         FrameKind::AgentMoveResult => {
             if let Ok(payload) = envelope.parse_payload::<protocol::types::AgentMoveResultPayload>()
                 && let Ok(start) = payload.result
@@ -4612,6 +4626,7 @@ mod wasm_tests {
                 0,
                 &AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Started,
+                    switch_to: None,
                     old_agent_id: old_agent_id.clone(),
                     old_session_id: None,
                     new_agent_id: None,
@@ -4671,6 +4686,7 @@ mod wasm_tests {
                 1,
                 &AgentCompactNotifyPayload {
                     status: AgentCompactStatus::Completed,
+                    switch_to: None,
                     old_agent_id: old_agent_id.clone(),
                     old_session_id: None,
                     new_agent_id: Some(new_agent_id.clone()),
@@ -4744,6 +4760,7 @@ mod wasm_tests {
                     agent_ids: vec![AgentId("agent-a".to_owned())],
                     results: vec![AgentCompactNotifyPayload {
                         status: AgentCompactStatus::Started,
+                        switch_to: None,
                         old_agent_id: AgentId("agent-a".to_owned()),
                         old_session_id: None,
                         new_agent_id: None,

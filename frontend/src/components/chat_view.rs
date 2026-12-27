@@ -329,9 +329,6 @@ pub fn ChatView(
             .unwrap_or_else(|| "[unknown agent]".to_owned())
     };
 
-    let agent_backend =
-        move || -> Option<BackendKind> { current_agent.get().map(|a| a.backend_kind) };
-
     let context_breakdown: Memo<Option<protocol::ContextBreakdown>> = Memo::new(move |_| {
         let active = agent_ref.get()?;
         if current_agent
@@ -919,21 +916,7 @@ pub fn ChatView(
             >
                 <div class="chat-agent-header">
                     <span class="chat-agent-name">{agent_name}</span>
-                    {move || agent_backend().map(|kind| {
-                        let (badge_class, label) = match kind {
-                            BackendKind::Tycode => ("backend-badge tycode", "Tycode"),
-                            BackendKind::Kiro => ("backend-badge acp", "Kiro"),
-                            BackendKind::Claude => ("backend-badge claude", "Claude"),
-                            BackendKind::Codex => ("backend-badge codex", "Codex"),
-                            BackendKind::Antigravity => ("backend-badge antigravity", "Antigravity"),
-                            BackendKind::Hermes => ("backend-badge hermes", "Hermes"),
-                            BackendKind::Grok => ("backend-badge grok", "Grok"),
-                            BackendKind::Bob => ("backend-badge bob", "IBM Bob"),
-                            BackendKind::Opencode => ("backend-badge opencode", "OpenCode"),
-                            BackendKind::Muse => ("backend-badge muse", "Muse"),
-                        };
-                        view! { <span class=badge_class>{label}</span> }
-                    })}
+                    <ChatBackendBadge agent_ref=agent_ref />
                     <Show when=move || owns_composer.get()>
                         <ToolOutputModeToggle agent_ref=agent_ref />
                     </Show>
@@ -1884,6 +1867,95 @@ pub(crate) fn TydePermissionsIcon(
                 protocol::AgentTydePermissions::Root => "M8 2h4l1 3 3 1 2 3-2 3-3 1-1 3H8l-1-3-3-1-2-3 2-3 3-1z M10 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6",
             } />
         </svg>
+    }
+}
+
+/// Names the chat's backend. In a chat that can move, it opens the picker.
+#[component]
+fn ChatBackendBadge(agent_ref: Signal<Option<ActiveAgentRef>>) -> impl IntoView {
+    let state = expect_context::<AppState>();
+    let agents = state.agents;
+    let backend = Memo::new(move |_| {
+        let target = agent_ref.get()?;
+        agents.with(|agents| {
+            agents
+                .iter()
+                .find(|agent| agent.host_id == target.host_id && agent.agent_id == target.agent_id)
+                .map(|agent| {
+                    (
+                        agent.backend_kind,
+                        agent.origin.can_switch_backend(),
+                        agent.started,
+                    )
+                })
+        })
+    });
+    let switch_state = state.clone();
+    let switching_to = Memo::new(move |_| {
+        agent_ref
+            .get()
+            .and_then(|agent| switch_state.backend_switch_target(&agent.agent_id))
+    });
+    let choosing = RwSignal::new(None::<ActiveAgentRef>);
+    let chooser_open = RwSignal::new(false);
+    let open = move || {
+        choosing.set(agent_ref.get_untracked());
+        chooser_open.set(true);
+    };
+    let target = Memo::new(move |_| agent_ref.get());
+    Effect::new(move || {
+        target.with(|_| chooser_open.set(false));
+    });
+    let requested_menu = state.agent_header_menu;
+    Effect::new(move |_| {
+        if let Some((target, crate::state::AgentHeaderMenu::Backend)) = requested_menu.get()
+            && Some(target) == agent_ref.get()
+        {
+            requested_menu.set(None);
+            open();
+        }
+    });
+    view! {
+        {move || backend.get().map(|(kind, can_switch, started)| {
+            let class = backend_badge_class(kind);
+            let label = crate::components::agents_panel::backend_label(kind);
+            if !can_switch {
+                return view! { <span class=class>{label}</span> }.into_any();
+            }
+            view! {
+                <button type="button" class=format!("{class} backend-badge-switch") title="Switch backend"
+                    aria-label=format!("Switch backend, now {label}") aria-haspopup="dialog"
+                    disabled=move || !started || switching_to.get().is_some()
+                    on:click=move |_| open()>
+                    {move || match switching_to.get() {
+                        Some(next) => format!("Switching to {}…", crate::components::agents_panel::backend_label(next)),
+                        None => label.to_owned(),
+                    }}
+                </button>
+            }.into_any()
+        })}
+        <Show when=move || chooser_open.get()>
+            {move || choosing.get().map(|agent| view! {
+                <leptos::portal::Portal>
+                    <crate::components::launch_menu::LaunchChooser open_sig=chooser_open switching=agent.clone() />
+                </leptos::portal::Portal>
+            })}
+        </Show>
+    }
+}
+
+fn backend_badge_class(kind: BackendKind) -> &'static str {
+    match kind {
+        BackendKind::Tycode => "backend-badge tycode",
+        BackendKind::Kiro => "backend-badge acp",
+        BackendKind::Claude => "backend-badge claude",
+        BackendKind::Codex => "backend-badge codex",
+        BackendKind::Antigravity => "backend-badge antigravity",
+        BackendKind::Hermes => "backend-badge hermes",
+        BackendKind::Grok => "backend-badge grok",
+        BackendKind::Bob => "backend-badge bob",
+        BackendKind::Opencode => "backend-badge opencode",
+        BackendKind::Muse => "backend-badge muse",
     }
 }
 

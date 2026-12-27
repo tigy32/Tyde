@@ -13,7 +13,7 @@ use serde_json::Value;
 /// `protocol::TydeReleaseVersion`.
 pub use host_config::{LOCAL_HOST_ID, TydeReleaseVersion};
 
-pub const PROTOCOL_VERSION: u32 = 108;
+pub const PROTOCOL_VERSION: u32 = 109;
 
 // Exported verbatim to TydeMobileService by tools/export-mobile-rtc.py.
 pub mod mobile_rtc {
@@ -800,6 +800,14 @@ pub enum AgentOrigin {
     Workflow,
 }
 
+impl AgentOrigin {
+    /// Only chats a person started can move to another backend; every other
+    /// agent is tracked by whoever created it.
+    pub fn can_switch_backend(self) -> bool {
+        self == Self::User
+    }
+}
+
 /// Tool-visible status for agent-control MCP responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1088,6 +1096,7 @@ pub enum FrameKind {
     ProfileCommand,
     DenyAgentTydePermissionRequest,
     AgentCompact,
+    SwitchAgentBackend,
     ResetTaskUsage,
     Interrupt,
     CloseAgent,
@@ -1215,6 +1224,7 @@ pub enum FrameKind {
     AgentRenamed,
     AgentTydePermissionsChanged,
     AgentOwnerChanged,
+    AgentParentChanged,
     ProfilesState,
     AgentTydePermissionRequestChanged,
     AgentCompactNotify,
@@ -1335,8 +1345,10 @@ impl fmt::Display for FrameKind {
             Self::ProfileCommand => f.write_str("profile_command"),
             Self::ProfilesState => f.write_str("profiles_state"),
             Self::AgentOwnerChanged => f.write_str("agent_owner_changed"),
+            Self::AgentParentChanged => f.write_str("agent_parent_changed"),
             Self::SetAgentTydePermissions => f.write_str("set_agent_tyde_permissions"),
             Self::AgentCompact => f.write_str("agent_compact"),
+            Self::SwitchAgentBackend => f.write_str("switch_agent_backend"),
             Self::ResetTaskUsage => f.write_str("reset_task_usage"),
             Self::Interrupt => f.write_str("interrupt"),
             Self::CloseAgent => f.write_str("close_agent"),
@@ -3926,6 +3938,23 @@ pub struct AgentCompactPayload {
     pub max_summary_bytes: Option<u32>,
 }
 
+/// Continue this chat on another backend. The server replaces the agent with
+/// one on the requested launch profile and reports it as
+/// [`AgentCompactNotifyPayload`] with `switch_to` set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchAgentBackendPayload {
+    pub backend_kind: BackendKind,
+    pub launch_profile_id: LaunchProfileId,
+}
+
+/// A live agent now belongs to the agent that replaced its parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentParentChangedPayload {
+    pub agent_id: AgentId,
+    pub parent_agent_id: AgentId,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentCompactStatus {
@@ -3937,6 +3966,10 @@ pub enum AgentCompactStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCompactNotifyPayload {
     pub status: AgentCompactStatus,
+    /// The backend the replacement runs on when this replacement is a backend
+    /// switch rather than a compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_to: Option<BackendKind>,
     pub old_agent_id: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_session_id: Option<SessionId>,

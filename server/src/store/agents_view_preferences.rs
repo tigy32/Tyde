@@ -276,6 +276,26 @@ impl AgentsViewPreferencesStore {
         self.replace_annotation_target(from, Some(to))
     }
 
+    /// Keeps a chat's pin, group, tags and place when it continues in another
+    /// session.
+    pub fn replace_session(
+        &mut self,
+        host_id: HostFilterId,
+        from: SessionId,
+        to: SessionId,
+    ) -> Result<bool, String> {
+        self.replace_annotation_target(
+            AgentAnnotationTarget::Session {
+                host_id: host_id.clone(),
+                session_id: from,
+            },
+            Some(AgentAnnotationTarget::Session {
+                host_id,
+                session_id: to,
+            }),
+        )
+    }
+
     pub fn remove_transient_agent(
         &mut self,
         host_id: HostFilterId,

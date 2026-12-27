@@ -3790,6 +3790,7 @@ impl Default for SessionsPanelFilters {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AgentHeaderMenu {
+    Backend,
     Permissions,
     ToolOutput,
 }
@@ -4600,6 +4601,8 @@ pub struct CompactionOldInfo {
     /// the replacement's `NewAgent` payload will carry the same
     /// member id, giving a deterministic match.
     pub team_member_id: Option<TeamMemberId>,
+    /// The chat is moving to `backend_kind` rather than compacting.
+    pub switching: bool,
 }
 
 /// Identifier for a per-row review action awaiting server echo. Used as
@@ -4959,7 +4962,43 @@ impl AppState {
             custom_agent_id,
             backend_kind,
             team_member_id,
+            switching: false,
         }
+    }
+
+    pub fn mark_backend_switch_started(
+        &self,
+        host_id: &str,
+        agent_id: AgentId,
+        backend_kind: BackendKind,
+    ) {
+        let info = CompactionOldInfo {
+            backend_kind,
+            switching: true,
+            ..self.compaction_info_for(host_id, &agent_id)
+        };
+        self.compaction_in_progress.update(|map| {
+            map.insert(agent_id, info);
+        });
+    }
+
+    pub fn finish_backend_switch_failure(&self, agent: &ActiveAgentRef, message: String) {
+        self.compaction_in_progress.update(|map| {
+            map.remove(&agent.agent_id);
+        });
+        self.compaction_pending_close.update(|set| {
+            set.retain(|(_, agent_id)| agent_id != &agent.agent_id);
+        });
+        crate::notices::report_agent_error(agent, message);
+    }
+
+    /// The backend a chat is moving to, while it moves.
+    pub fn backend_switch_target(&self, agent_id: &AgentId) -> Option<BackendKind> {
+        self.compaction_in_progress.with(|map| {
+            map.get(agent_id)
+                .filter(|info| info.switching)
+                .map(|info| info.backend_kind)
+        })
     }
 
     /// Find an in-flight compaction whose old-agent fingerprint matches
@@ -5033,6 +5072,21 @@ impl AppState {
             host_id: new_agent.host_id.clone(),
             agent_id: new_agent.agent_id.clone(),
         };
+        // Before the tabs move, or they would open the new agent's empty draft.
+        #[cfg(target_arch = "wasm32")]
+        self.move_composer_drafts(
+            |owner| {
+                matches!(owner,
+                PersistedComposerDraftOwner::ActiveChat { host_id, agent_id, .. }
+                    if host_id == &new_ref.host_id && agent_id == prev_agent_id)
+            },
+            PersistedComposerDraftOwner::ActiveChat {
+                host_id: new_ref.host_id.clone(),
+                agent_id: new_ref.agent_id.clone(),
+                project_id: new_agent.project_id.clone(),
+                session_id: new_agent.session_id.clone(),
+            },
+        );
         let label = new_agent.name.clone();
         let new_ref_for_memory = new_ref.clone();
         let label_for_memory = label.clone();
@@ -6907,19 +6961,30 @@ impl AppState {
     ) {
         // Only a live server assignment may rekey across projects. Cold
         // restoration still requires the original project identity.
-        let matches = |owner: &PersistedComposerDraftOwner| {
-            matches!(owner,
+        self.move_composer_drafts(
+            |owner| {
+                matches!(owner,
+                PersistedComposerDraftOwner::ActiveChat {
+                    host_id: owner_host, agent_id, session_id, ..
+                } if owner_host == host_id && agent_id == &start.agent_id
+                    && (session_id == &start.session_id || session_id.is_none()))
+            },
             PersistedComposerDraftOwner::ActiveChat {
-                host_id: owner_host, agent_id, session_id, ..
-            } if owner_host == host_id && agent_id == &start.agent_id
-                && (session_id == &start.session_id || session_id.is_none()))
-        };
-        let next = PersistedComposerDraftOwner::ActiveChat {
-            host_id: host_id.to_owned(),
-            agent_id: start.agent_id.clone(),
-            project_id: start.project_id.clone(),
-            session_id: start.session_id.clone(),
-        };
+                host_id: host_id.to_owned(),
+                agent_id: start.agent_id.clone(),
+                project_id: start.project_id.clone(),
+                session_id: start.session_id.clone(),
+            },
+        );
+    }
+
+    /// Gives every matching unsent draft, stored or open, to `next`.
+    #[cfg(target_arch = "wasm32")]
+    fn move_composer_drafts(
+        &self,
+        matches: impl Fn(&PersistedComposerDraftOwner) -> bool,
+        next: PersistedComposerDraftOwner,
+    ) {
         self.flush_composer_drafts();
         self.composer_drafts.update(|drafts| {
             let moved = drafts
@@ -6945,7 +7010,7 @@ impl AppState {
         for composer in self.composers_for_flush() {
             if composer
                 .draft_owner
-                .with_untracked(|owner| owner.as_ref().is_some_and(matches))
+                .with_untracked(|owner| owner.as_ref().is_some_and(&matches))
             {
                 composer.draft_owner.set(Some(next.clone()));
             }

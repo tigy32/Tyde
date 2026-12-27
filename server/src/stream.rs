@@ -988,6 +988,7 @@ pub(crate) fn classify(kind: FrameKind) -> OutputLane {
         | FrameKind::AgentActivityChanged
         | FrameKind::AgentTydePermissionsChanged
         | FrameKind::AgentOwnerChanged
+        | FrameKind::AgentParentChanged
         | FrameKind::AgentBackgroundWorkNotify
         | FrameKind::AgentTurnStateNotify
         | FrameKind::TaskTokenUsage
@@ -1088,6 +1089,7 @@ pub(crate) fn classify(kind: FrameKind) -> OutputLane {
         | FrameKind::ProfileCommand
         | FrameKind::ProfilesState
         | FrameKind::AgentCompact
+        | FrameKind::SwitchAgentBackend
         | FrameKind::ResetTaskUsage
         | FrameKind::Interrupt
         | FrameKind::CloseAgent
