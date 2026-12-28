@@ -46,6 +46,7 @@ pub fn is_builtin_team_custom_agent_notify(env: &Envelope) -> bool {
 /// form of the same set (plus built-in-team `CustomAgentNotify` upserts).
 #[allow(dead_code)]
 pub const ROUTINE_CONTROL_PLANE_KINDS: &[FrameKind] = &[
+    FrameKind::AgentLanes,
     FrameKind::ProjectOperation,
     FrameKind::SessionSettings,
     FrameKind::QueuedMessages,

@@ -1579,3 +1579,162 @@ async fn keep_working_lane_wakes_idle_agents_until_stopped_or_moved() {
         assert!(released.elapsed() >= std::time::Duration::from_secs(seconds));
     }
 }
+
+async fn agent_lanes(
+    client: &mut client::Connection,
+    context: &str,
+    predicate: impl Fn(&AgentLanes) -> bool,
+) -> AgentLanes {
+    next_frame_matching_on(client, context, |frame| {
+        frame.kind == FrameKind::AgentLanes
+            && frame
+                .parse_payload::<AgentLanes>()
+                .is_ok_and(|lanes| predicate(&lanes))
+    })
+    .await
+    .parse_payload()
+    .expect("typed agent lanes")
+}
+
+/// Lists that span projects learn every agent's lane without opening a board.
+#[tokio::test]
+async fn agent_lanes_reach_clients_that_open_no_board() {
+    let mut f = Fixture::new().await;
+    f.client
+        .project_create(ProjectCreatePayload {
+            name: "Lanes".into(),
+            roots: vec![ProjectRootPath("/tmp".into())],
+        })
+        .await
+        .expect("create project");
+    let ProjectNotifyPayload::Upsert { project } =
+        next_frame_matching_on(&mut f.client, "project", |frame| {
+            frame.kind == FrameKind::ProjectNotify
+        })
+        .await
+        .parse_payload()
+        .expect("project notify")
+    else {
+        panic!("project upsert")
+    };
+    let (mut watcher, bootstrap) = f.connect_with_bootstrap().await;
+    assert_eq!(bootstrap.agent_lanes, AgentLanes::default());
+
+    let (parent, _) = spawn(&mut f, &project.id, "Parent").await;
+    let (sibling, _) = spawn(&mut f, &project.id, "Sibling").await;
+    let (child, _) = f
+        .spawn_with(SpawnAgentPayload {
+            launch_context: AgentLaunchContext::Standard,
+            name: Some("Child".into()),
+            custom_agent_id: None,
+            parent_agent_id: Some(parent.new_agent.agent_id.clone()),
+            project_id: Some(project.id.clone()),
+            params: SpawnAgentParams::New {
+                workspace_roots: vec!["/tmp".into()],
+                prompt: "Help".into(),
+                images: None,
+                backend_kind: BackendKind::Claude,
+                launch_profile_id: None,
+                cost_hint: None,
+                access_mode: Default::default(),
+                session_settings: None,
+            },
+        })
+        .await;
+    let started = agent_lanes(&mut watcher, "three placed agents", |lanes| {
+        lanes.agents.len() == 3
+    })
+    .await;
+    assert_eq!(started.lanes, ["Active", "Done"]);
+    assert!(started.agents.values().all(|lane| lane == "Active"));
+
+    let board = read(&mut f, &project.id).await;
+    let mut configured = board.lanes.clone();
+    configured[1].position = 2;
+    configured.insert(
+        1,
+        BoardLane {
+            id: BoardLaneId("review".into()),
+            name: "Review".into(),
+            position: 1,
+            instructions: None,
+            keep_working: false,
+        },
+    );
+    let board = lanes(&mut f, &board, configured).await;
+    agent_lanes(&mut watcher, "added lane", |lanes| {
+        lanes.lanes == ["Active", "Review", "Done"]
+    })
+    .await;
+
+    let card_id = board
+        .cards
+        .iter()
+        .find(|card| card.agent_id == parent.new_agent.agent_id)
+        .expect("parent card")
+        .id
+        .clone();
+    move_card(
+        &mut f,
+        &board,
+        &card_id,
+        BoardDestination::Lane {
+            name: "Done".into(),
+        },
+    )
+    .await;
+    let moved = agent_lanes(&mut watcher, "moved card", |lanes| {
+        lanes
+            .agents
+            .get(&parent.new_agent.agent_id)
+            .is_some_and(|lane| lane == "Done")
+    })
+    .await;
+    assert_eq!(
+        moved.agents[&child.new_agent.agent_id], "Done",
+        "a sub-agent follows the chat above it"
+    );
+    assert_eq!(moved.agents[&sibling.new_agent.agent_id], "Active");
+
+    let (_client, bootstrap) = f.connect_with_bootstrap().await;
+    assert_eq!(
+        bootstrap.agent_lanes, moved,
+        "a new client starts with the current lanes"
+    );
+
+    // An unreadable board is reported instead of leaving old lanes in place.
+    let db = rusqlite::Connection::open(server::store::session::SessionStore::database_path(
+        &f.session_store_path(),
+    ))
+    .expect("open board storage");
+    let saved: String = db
+        .query_row(
+            "SELECT record FROM board_lanes WHERE id='review'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("saved lane");
+    for (record, name, readable) in [
+        ("broken", "Renamed", false),
+        (&saved, "Renamed again", true),
+    ] {
+        db.execute(
+            "UPDATE board_lanes SET record=? WHERE id='review'",
+            [record],
+        )
+        .expect("edit saved lane");
+        f.client
+            .set_agent_name(&sibling.stream, name.into())
+            .await
+            .expect("rename agent");
+        let published = agent_lanes(&mut watcher, "lanes after storage edit", |lanes| {
+            lanes.error.is_none() == readable
+        })
+        .await;
+        if readable {
+            assert_eq!(published, moved);
+        } else {
+            assert!(published.lanes.is_empty() && published.agents.is_empty());
+        }
+    }
+}

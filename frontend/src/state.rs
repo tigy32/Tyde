@@ -3718,6 +3718,7 @@ pub struct AgentsPanelFilters {
     pub hide_sub_agents: bool,
     pub hide_inactive: bool,
     pub show_other_projects: bool,
+    pub hidden_lanes: Vec<String>,
 }
 
 /// Short-lived, non-persisted optimistic overlay for in-flight Agents-view
@@ -4281,6 +4282,7 @@ pub struct AppState {
     /// People on each host and what this device joined. Kept while a host
     /// reconnects, so a person's view does not flicker.
     pub profiles_by_host: RwSignal<HashMap<String, protocol::ProfilesState>>,
+    pub agent_lanes_by_host: RwSignal<HashMap<String, protocol::AgentLanes>>,
     pub assigning_owner: RwSignal<Option<crate::components::people::AssignTarget>>,
     pub host_settings_schema_by_host: RwSignal<HashMap<String, serde_json::Value>>,
     pub configured_secrets_by_host: RwSignal<HashMap<String, Vec<protocol::ConfiguredSecret>>>,
@@ -4791,6 +4793,7 @@ impl AppState {
             workbench_support_by_host: RwSignal::new(HashMap::new()),
             host_settings_by_host: RwSignal::new(HashMap::new()),
             profiles_by_host: RwSignal::new(HashMap::new()),
+            agent_lanes_by_host: RwSignal::new(HashMap::new()),
             assigning_owner: RwSignal::new(None),
             host_settings_schema_by_host: RwSignal::new(HashMap::new()),
             configured_secrets_by_host: RwSignal::new(HashMap::new()),
@@ -7704,6 +7707,9 @@ impl AppState {
         });
         self.profiles_by_host.update(|profiles| {
             profiles.remove(host_id);
+        });
+        self.agent_lanes_by_host.update(|hosts| {
+            hosts.remove(host_id);
         });
         self.workbench_support_by_host.update(|support| {
             support.remove(host_id);

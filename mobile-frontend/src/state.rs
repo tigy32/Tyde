@@ -1149,6 +1149,7 @@ pub struct AppState {
     // Projects
     pub projects: RwSignal<Vec<ProjectInfo>>,
     pub profiles_by_host: RwSignal<crate::profiles::ProfilesByHost>,
+    pub agent_lanes_by_host: RwSignal<HashMap<LocalHostId, protocol::AgentLanes>>,
     pub active_project: RwSignal<Option<ActiveProjectRef>>,
     pub board_project: RwSignal<Option<ActiveProjectRef>>,
     pub(crate) hidden_board_lanes:
@@ -1622,6 +1623,7 @@ impl AppState {
             board_project: RwSignal::new(None),
             hidden_board_lanes: RwSignal::new(HashMap::new()),
             profiles_by_host: RwSignal::new(HashMap::new()),
+            agent_lanes_by_host: RwSignal::new(HashMap::new()),
             boards: RwSignal::new(HashMap::new()),
             board_errors: RwSignal::new(HashMap::new()),
             project_picker_open: RwSignal::new(false),
@@ -2687,6 +2689,9 @@ impl AppState {
             m.remove(host);
         });
         self.profiles_by_host.update(|m| {
+            m.remove(host);
+        });
+        self.agent_lanes_by_host.update(|m| {
             m.remove(host);
         });
         self.swarm_drafts_by_host.update(|m| {

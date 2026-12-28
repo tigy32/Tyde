@@ -18549,7 +18549,12 @@ button.swarm-card-member:hover { background: var(--surface-hover); }
 .agents-filter-menu { position: absolute; top: 8px; right: 8px; z-index: 3; }
 .agents-filter-menu summary::-webkit-details-marker { display: none; }
 .agents-filter-menu summary:focus-visible { outline: 2px solid var(--accent-link); outline-offset: 2px; }
-.agents-filter-menu .panel-filters { position: absolute; right: 0; width: min(250px, calc(100cqw - 16px)); padding: 8px; flex-direction: column; background: var(--surface-2); border: 1px solid var(--border-primary); border-radius: 5px; box-shadow: 0 4px 12px #0004; }
+.agents-filter-menu .panel-filters { position: absolute; right: 0; width: min(250px, calc(100cqw - 16px)); padding: 8px; flex-direction: column; background: var(--surface-2); border: 1px solid var(--border-primary); border-radius: 5px; box-shadow: 0 4px 12px #0004; max-height: 70vh; overflow-y: auto; flex-wrap: nowrap; }
+.agents-filter-menu .panel-filters > * { flex-shrink: 0; }
+.agents-filter-menu.filter-applied summary { color: var(--accent-link); }
+.agents-filter-lanes { display: flex; flex-direction: column; width: 100%; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border-primary); }
+.agents-filter-error { padding: var(--space-1) var(--space-2); color: var(--error); overflow-wrap: anywhere; }
+.agents-filter-heading { padding: var(--space-1) var(--space-2); font-weight: 600; color: var(--text-secondary); }
 
 .sidebar-layout-error { grid-column: 1 / 6; grid-row: 1; z-index: 6; background: var(--surface-2); color: var(--error); padding: 7px 12px; font-size: 0.923rem; }
 /* Task detail surfaces share one flat backend list at both sizes. */

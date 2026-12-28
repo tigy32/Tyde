@@ -152,6 +152,7 @@ pub fn prime_host_with_bootstrap_for_tests(
     };
     let mut bootstrap = BootstrapHostPayload {
         profiles: Default::default(),
+        agent_lanes: Default::default(),
         workbench_support: Default::default(),
         self_improvement: Default::default(),
         tychat: protocol::TychatStatePayload::default(),
@@ -1534,6 +1535,18 @@ pub fn dispatch_envelope(state: &AppState, host_id: &str, envelope: Envelope) {
                 &envelope.stream,
                 envelope.kind,
                 format!("failed to parse profiles_state payload: {error}"),
+            ),
+        },
+        FrameKind::AgentLanes => match envelope.parse_payload::<protocol::AgentLanes>() {
+            Ok(payload) => state.agent_lanes_by_host.update(|hosts| {
+                hosts.insert(host_id.to_string(), payload);
+            }),
+            Err(error) => report_dispatch_error(
+                state,
+                host_id,
+                &envelope.stream,
+                envelope.kind,
+                format!("failed to parse agent_lanes payload: {error}"),
             ),
         },
         FrameKind::AgentOwnerChanged => {
@@ -7201,6 +7214,9 @@ fn apply_host_bootstrap(state: &AppState, host_id: &str, payload: HostBootstrapP
         map.insert(host_id.to_string(), payload.settings);
     });
     state.apply_profiles(host_id, payload.profiles);
+    state.agent_lanes_by_host.update(|hosts| {
+        hosts.insert(host_id.to_string(), payload.agent_lanes);
+    });
     state.host_settings_schema_by_host.update(|schemas| {
         schemas.insert(host_id.to_string(), payload.settings_schema);
     });
@@ -8118,6 +8134,7 @@ pub(crate) mod restore_fixtures {
             seq,
             &HostBootstrapPayload {
                 profiles: Default::default(),
+                agent_lanes: Default::default(),
                 workbench_support: Default::default(),
                 self_improvement: Default::default(),
                 tychat: protocol::TychatStatePayload::default(),

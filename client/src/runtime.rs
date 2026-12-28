@@ -1351,7 +1351,8 @@ async fn handle_host_envelope(
             let _ = host_tx.send(HostEvent::CommandError(payload)).await;
             true
         }
-        // Profiles are a view concern the runtime's callers do not use.
+        // Profiles and lanes are view concerns the runtime's callers do not use.
+        FrameKind::AgentLanes => envelope.parse_payload::<protocol::AgentLanes>().is_ok(),
         FrameKind::ProfilesState => envelope.parse_payload::<protocol::ProfilesState>().is_ok(),
         FrameKind::AgentOwnerChanged => envelope
             .parse_payload::<protocol::AgentOwnerChangedPayload>()

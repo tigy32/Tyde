@@ -1088,6 +1088,7 @@ pub(crate) fn classify(kind: FrameKind) -> OutputLane {
         | FrameKind::SetAgentTydePermissions
         | FrameKind::ProfileCommand
         | FrameKind::ProfilesState
+        | FrameKind::AgentLanes
         | FrameKind::AgentCompact
         | FrameKind::SwitchAgentBackend
         | FrameKind::ResetTaskUsage

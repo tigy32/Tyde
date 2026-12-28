@@ -8,7 +8,8 @@ use crate::components::ui::{
 };
 use crate::profiles::{awaiting_label, can_be_assigned};
 use crate::state::{
-    ActiveAgentRef, ActiveProjectRef, AgentInfo, AgentRef, AppState, LocalHostId, ProjectInfo,
+    ActiveAgentRef, ActiveProjectRef, AgentInfo, AgentRef, AppState, LocalHostId, MobileShellError,
+    ProjectInfo,
 };
 use leptos::prelude::*;
 use protocol::{
@@ -19,6 +20,7 @@ use wasm_bindgen::JsCast;
 
 const STORAGE_HIDE_SUB_AGENTS: &str = "tyde-mobile-agents-hide-sub-agents";
 const STORAGE_SHOW_WORKBENCHES: &str = "tyde-mobile-agents-show-workbenches";
+const STORAGE_HIDDEN_LANES: &str = "tyde-mobile-agents-hidden-lanes";
 const BOOL_TRUE: &str = "true";
 const BOOL_FALSE: &str = "false";
 
@@ -76,8 +78,41 @@ pub(crate) fn restore_bool_pref(key: &str, default: bool) -> bool {
     }
 }
 
+fn persist_hidden_lanes(lanes: &[String]) -> Result<(), String> {
+    let raw = serde_json::to_string(lanes).map_err(|error| error.to_string())?;
+    local_storage()
+        .ok_or("storage is unavailable")?
+        .set_item(STORAGE_HIDDEN_LANES, &raw)
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn restore_hidden_lanes() -> Result<Vec<String>, String> {
+    let saved = local_storage()
+        .ok_or("storage is unavailable")?
+        .get_item(STORAGE_HIDDEN_LANES)
+        .map_err(|error| format!("{error:?}"))?;
+    saved.map_or(Ok(Vec::new()), |raw| {
+        serde_json::from_str(&raw).map_err(|error| error.to_string())
+    })
+}
+
+pub(crate) fn report_lane_storage_error(state: &AppState, message: String) {
+    log::error!("{message}");
+    state.mobile_shell_error.set(Some(MobileShellError {
+        code: protocol::MobileAccessErrorCode::Internal,
+        message,
+    }));
+}
+
 /// This phone's own list switches, used wherever it joined nobody.
-pub(crate) fn own_sidebar_preferences() -> AgentsSidebarPreferences {
+pub(crate) fn own_sidebar_preferences() -> Result<AgentsSidebarPreferences, String> {
+    Ok(AgentsSidebarPreferences {
+        hidden_lanes: restore_hidden_lanes()?,
+        ..own_bool_preferences()
+    })
+}
+
+fn own_bool_preferences() -> AgentsSidebarPreferences {
     AgentsSidebarPreferences {
         hide_sub_agents: restore_bool_pref(STORAGE_HIDE_SUB_AGENTS, true),
         show_workbenches: restore_bool_pref(STORAGE_SHOW_WORKBENCHES, false),
@@ -97,7 +132,13 @@ pub(crate) fn own_sidebar_preferences() -> AgentsSidebarPreferences {
 pub fn AgentsView() -> impl IntoView {
     let state = use_context::<AppState>().unwrap();
     let segment: RwSignal<AgentsSegment> = RwSignal::new(AgentsSegment::Agents);
-    let own_sidebar = RwSignal::new(own_sidebar_preferences());
+    let own_sidebar = RwSignal::new(own_sidebar_preferences().unwrap_or_else(|error| {
+        report_lane_storage_error(
+            &state,
+            format!("Could not read which lanes are hidden, so all are shown: {error}"),
+        );
+        own_bool_preferences()
+    }));
     // A person's switches travel with them; without one the phone keeps its own.
     let sidebar = {
         let state = state.clone();
@@ -125,6 +166,15 @@ pub fn AgentsView() -> impl IntoView {
                     state.change_view(&host, ProfileViewUpdate::SetSidebar { sidebar: next })
                 }
                 None => {
+                    if next.hidden_lanes
+                        != own_sidebar.with_untracked(|own| own.hidden_lanes.clone())
+                        && let Err(error) = persist_hidden_lanes(&next.hidden_lanes)
+                    {
+                        report_lane_storage_error(
+                            &state,
+                            format!("Could not save which lanes are hidden: {error}"),
+                        );
+                    }
                     persist_bool_pref(STORAGE_HIDE_SUB_AGENTS, next.hide_sub_agents);
                     persist_bool_pref(STORAGE_SHOW_WORKBENCHES, next.show_workbenches);
                     own_sidebar.set(next);
@@ -329,8 +379,44 @@ fn AgentFilters(
             ..sidebar.get_untracked()
         });
     };
+    let state = expect_context::<AppState>();
+    let error_state = state.clone();
+    let lanes_error = Memo::new(move |_| {
+        error_state.active_local_host_id.get().and_then(|host| {
+            error_state
+                .agent_lanes_by_host
+                .with(|hosts| hosts.get(&host).and_then(|lanes| lanes.error.clone()))
+        })
+    });
+    // A hidden lane stays listed when no agent uses it, so it can be shown again.
+    let lanes = Memo::new(move |_| {
+        let mut lanes = state
+            .active_local_host_id
+            .get()
+            .and_then(|host| {
+                state
+                    .agent_lanes_by_host
+                    .with(|hosts| hosts.get(&host).map(|lanes| lanes.lanes.clone()))
+            })
+            .unwrap_or_default();
+        sidebar.with(|sidebar| {
+            for lane in &sidebar.hidden_lanes {
+                if !lanes.contains(lane) {
+                    lanes.push(lane.clone());
+                }
+            }
+        });
+        lanes
+    });
+    let toggle_lane = Callback::new(move |(lane, shown): (String, bool)| {
+        let mut next = sidebar.get_untracked();
+        next.set_lane_shown(&lane, shown);
+        save_sidebar.run(next);
+    });
+    let lanes_hidden =
+        Signal::derive(move || sidebar.with(|sidebar| !sidebar.hidden_lanes.is_empty()));
     view! {
-        <FilterPopover open=RwSignal::new(false) label="Filters" group_label="Agent filters"
+        <FilterPopover open=RwSignal::new(false) active=lanes_hidden label="Filters" group_label="Agent filters"
             test_toggle="agents-filter-toggle" test_popover="agents-filter-popover">
             <label class="agents-filter-option">
                 <span>"Sub-agents"</span>
@@ -346,6 +432,28 @@ fn AgentFilters(
                     prop:checked=move || sidebar.with(|sidebar| sidebar.show_workbenches)
                     on:change=toggle_workbenches />
             </label>
+            <Show when=move || lanes_error.with(Option::is_some) || lanes.with(|lanes| !lanes.is_empty())>
+                <div class="agents-filter-lanes" role="group" aria-labelledby="agents-filter-lanes-title">
+                    <div class="agents-filter-heading" id="agents-filter-lanes-title">"Lanes"</div>
+                    {move || lanes_error.get().map(|error| view! {
+                        <div class="agents-filter-error" role="alert">{format!("Lanes could not be read: {error}")}</div>
+                    })}
+                    <For each=move || lanes.get() key=|lane| lane.clone() let:lane>
+                        {
+                            let hidden_name = lane.clone();
+                            let toggled = lane.clone();
+                            view! {
+                                <label class="agents-filter-option">
+                                    <span>{lane.clone()}</span>
+                                    <input type="checkbox" aria-label=lane
+                                        prop:checked=move || sidebar.with(|sidebar| !sidebar.hidden_lanes.contains(&hidden_name))
+                                        on:change=move |event| toggle_lane.run((toggled.clone(), event_target_checked(&event))) />
+                                </label>
+                            }
+                        }
+                    </For>
+                </div>
+            </Show>
             <HiddenProjects />
         </FilterPopover>
     }
@@ -671,14 +779,22 @@ fn render_agents_body(
                         }.into_any();
                     }
 
-                    let visible_agents: Vec<_> = if sidebar.with(|sidebar| sidebar.hide_sub_agents) {
-                        agents
-                            .into_iter()
-                            .filter(|agent| agent.parent_agent_id.is_none())
-                            .collect()
-                    } else {
-                        agents
-                    };
+                    let visible_agents: Vec<_> = sidebar.with(|sidebar| {
+                        state.agent_lanes_by_host.with(|hosts| {
+                            agents
+                                .into_iter()
+                                .filter(|agent| {
+                                    !(sidebar.hide_sub_agents && agent.parent_agent_id.is_some())
+                                        && !hosts.get(&agent.local_host_id).is_some_and(|lanes| {
+                                            lanes.hides(&sidebar.hidden_lanes, &agent.agent_id)
+                                        })
+                                })
+                                .collect()
+                        })
+                    });
+                    if visible_agents.is_empty() && swarms.is_empty() {
+                        return view! { <EmptyState title="No agents match your filters" data_mobile_test="agents-filtered-empty" /> }.into_any();
+                    }
                     let projects: Vec<ProjectInfo> = active_host
                         .as_ref()
                         .map(|host| {
@@ -1709,6 +1825,114 @@ mod wasm_tests {
             Some(BOOL_FALSE),
             "showing sub-agents must persist the selection"
         );
+    }
+
+    fn lane_checkbox(container: &HtmlElement, lane: &str) -> web_sys::HtmlInputElement {
+        container
+            .query_selector(&format!("input[aria-label='{lane}']"))
+            .unwrap()
+            .unwrap_or_else(|| panic!("{lane} checkbox in the open filter menu"))
+            .dyn_into()
+            .unwrap()
+    }
+
+    /// Each lane has a checkbox; unchecking it hides that lane's agents here,
+    /// follows live moves, and survives reopening the app.
+    #[wasm_bindgen_test]
+    async fn agents_lane_checkboxes_hide_lanes_and_persist() {
+        set_hide_sub_agents_pref(false);
+        test_storage().remove_item(STORAGE_HIDDEN_LANES).unwrap();
+        let host = LocalHostId("lane-filter-host".to_owned());
+        let lanes = |working: &str| protocol::AgentLanes {
+            lanes: vec!["In Progress".into(), "Done".into()],
+            agents: [
+                (AgentId("working".into()), working.to_owned()),
+                (AgentId("finished".into()), "Done".to_owned()),
+                (AgentId("helper".into()), "Done".to_owned()),
+            ]
+            .into(),
+            error: None,
+        };
+        let mount = |container: &HtmlElement| {
+            let state = AppState::new();
+            state.active_local_host_id.set(Some(host.clone()));
+            state.agents.set(vec![
+                fixture(&host, "working", "Working chat", None),
+                fixture(&host, "finished", "Finished chat", None),
+                child_fixture(&host, "helper", "Finished helper", "finished"),
+                fixture(&host, "loose", "Loose chat", None),
+            ]);
+            state.agent_lanes_by_host.update(|hosts| {
+                hosts.insert(host.clone(), lanes("In Progress"));
+            });
+            let provided = state.clone();
+            let handle = mount_to(container.clone(), move || {
+                provide_context(provided);
+                view! { <AgentsView /> }
+            });
+            (state, handle)
+        };
+        let text = |container: &HtmlElement| container.text_content().unwrap_or_default();
+
+        let container = make_container();
+        let (state, handle) = mount(&container);
+        next_tick().await;
+        open_filters(&container);
+        next_tick().await;
+        assert!(lane_checkbox(&container, "In Progress").checked());
+        let done = lane_checkbox(&container, "Done");
+        assert!(done.checked(), "lanes start shown");
+        done.click();
+        next_tick().await;
+        let shown = text(&container);
+        assert!(!shown.contains("Finished chat") && !shown.contains("Finished helper"));
+        assert!(
+            shown.contains("Working chat") && shown.contains("Loose chat"),
+            "other lanes and chats without a board stay: {shown}"
+        );
+
+        state.agent_lanes_by_host.update(|hosts| {
+            hosts.insert(host.clone(), lanes("Done"));
+        });
+        next_tick().await;
+        assert!(
+            !text(&container).contains("Working chat"),
+            "a chat moved to a hidden lane leaves the list"
+        );
+        state
+            .agents
+            .update(|agents| agents.retain(|agent| agent.name != "Loose chat"));
+        next_tick().await;
+        assert!(text(&container).contains("No agents match your filters"));
+        state.agent_lanes_by_host.update(|hosts| {
+            hosts.insert(
+                host.clone(),
+                protocol::AgentLanes {
+                    error: Some("board storage".into()),
+                    ..Default::default()
+                },
+            );
+        });
+        next_tick().await;
+        let unread = text(&container);
+        assert!(
+            unread.contains("Lanes could not be read") && unread.contains("Finished chat"),
+            "an unreadable board says so and hides nothing: {unread}"
+        );
+        drop(handle);
+        container.remove();
+
+        let container = make_container();
+        let (_state, _handle) = mount(&container);
+        next_tick().await;
+        assert!(!text(&container).contains("Finished chat"));
+        open_filters(&container);
+        next_tick().await;
+        let done = lane_checkbox(&container, "Done");
+        assert!(!done.checked(), "the hidden lane is remembered");
+        done.click();
+        next_tick().await;
+        assert!(text(&container).contains("Finished chat"));
     }
 
     #[wasm_bindgen_test]

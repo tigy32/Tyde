@@ -948,6 +948,7 @@ pub(crate) struct HostState {
     profiles: Arc<ProfilesHandle>,
     profile_work: mpsc::UnboundedSender<profiles_host::ProfileWorkRequest>,
     project_people: Vec<protocol::ProjectPeople>,
+    agent_lanes: protocol::AgentLanes,
     /// Board projects each host stream follows, with the last state payload
     /// published to it. Fan-out skips a subscriber whose board did not change.
     board_subscriptions: HashMap<StreamPath, HashMap<ProjectId, Option<serde_json::Value>>>,
@@ -4129,6 +4130,7 @@ impl HostHandle {
         };
         let bootstrap = HostBootstrapPayload {
             profiles,
+            agent_lanes: state.agent_lanes.clone(),
             workbench_support,
             self_improvement: host.config.projection(),
             tychat: tychat_snapshot,
@@ -21846,6 +21848,7 @@ fn spawn_host_inner(
         profiles: Arc::clone(&profiles),
         profile_work,
         project_people: Vec::new(),
+        agent_lanes: protocol::AgentLanes::default(),
         board_subscriptions: HashMap::new(),
         board_membership_changes: watch::channel(()).0,
         lane_keep_working: watch::channel(LaneKeepWorking::default()).0,

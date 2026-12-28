@@ -13,7 +13,7 @@ use serde_json::Value;
 /// `protocol::TydeReleaseVersion`.
 pub use host_config::{LOCAL_HOST_ID, TydeReleaseVersion};
 
-pub const PROTOCOL_VERSION: u32 = 109;
+pub const PROTOCOL_VERSION: u32 = 110;
 
 // Exported verbatim to TydeMobileService by tools/export-mobile-rtc.py.
 pub mod mobile_rtc {
@@ -1226,6 +1226,7 @@ pub enum FrameKind {
     AgentOwnerChanged,
     AgentParentChanged,
     ProfilesState,
+    AgentLanes,
     AgentTydePermissionRequestChanged,
     AgentCompactNotify,
     ContextCompactionNotify,
@@ -1344,6 +1345,7 @@ impl fmt::Display for FrameKind {
             }
             Self::ProfileCommand => f.write_str("profile_command"),
             Self::ProfilesState => f.write_str("profiles_state"),
+            Self::AgentLanes => f.write_str("agent_lanes"),
             Self::AgentOwnerChanged => f.write_str("agent_owner_changed"),
             Self::AgentParentChanged => f.write_str("agent_parent_changed"),
             Self::SetAgentTydePermissions => f.write_str("set_agent_tyde_permissions"),
@@ -1923,6 +1925,8 @@ pub struct HostBootstrapPayload<S = Value> {
     #[serde(default)]
     pub profiles: crate::ProfilesState,
     #[serde(default)]
+    pub agent_lanes: AgentLanes,
+    #[serde(default)]
     pub workbench_support: WorkbenchSupport,
     #[serde(default)]
     pub self_improvement: crate::SelfImprovementState,
@@ -2251,6 +2255,19 @@ pub struct AgentsSidebarPreferences {
     pub project_visibility: AgentsSidebarProjectVisibility,
     #[serde(default)]
     pub always_show_backend_icons: bool,
+    /// Names of the board lanes whose agents the list leaves out, in every
+    /// project. Boards keep their own per-project choice.
+    #[serde(default)]
+    pub hidden_lanes: Vec<String>,
+}
+
+impl AgentsSidebarPreferences {
+    pub fn set_lane_shown(&mut self, lane: &str, shown: bool) {
+        self.hidden_lanes.retain(|hidden| hidden != lane);
+        if !shown {
+            self.hidden_lanes.push(lane.to_owned());
+        }
+    }
 }
 
 impl Default for AgentsSidebarPreferences {
@@ -2262,6 +2279,7 @@ impl Default for AgentsSidebarPreferences {
             show_workbenches: false,
             project_visibility: AgentsSidebarProjectVisibility::ContextualDefault,
             always_show_backend_icons: false,
+            hidden_lanes: Vec::new(),
         }
     }
 }
@@ -11942,6 +11960,43 @@ pub struct BoardStatePayload {
     pub lanes: Vec<BoardLane>,
     pub cards: Vec<BoardCard>,
 }
+/// Where every live agent sits on its project's board, for lists that span
+/// projects. Lanes are identified by name because each project owns its lanes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLanes {
+    /// Lanes of the projects that have live agents, in board order.
+    pub lanes: Vec<String>,
+    /// Sub-agents take the lane of the chat above them. Agents without a board
+    /// are absent.
+    pub agents: HashMap<AgentId, String>,
+    /// Lanes could not be read, so no agent's lane is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl AgentLanes {
+    /// Adds one board's lanes. A lane other boards lack goes right after the
+    /// lane that precedes it on its own board.
+    pub fn merge_lanes<'a>(&mut self, board: impl IntoIterator<Item = &'a String>) {
+        let mut next = 0;
+        for name in board {
+            next = match self.lanes.iter().position(|lane| lane == name) {
+                Some(at) => at + 1,
+                None => {
+                    self.lanes.insert(next, name.clone());
+                    next + 1
+                }
+            };
+        }
+    }
+
+    pub fn hides(&self, hidden: &[String], agent: &AgentId) -> bool {
+        self.agents
+            .get(agent)
+            .is_some_and(|lane| hidden.contains(lane))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BoardReadPayload {
     pub project_id: ProjectId,

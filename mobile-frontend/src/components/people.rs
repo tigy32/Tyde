@@ -261,8 +261,17 @@ pub fn PeopleSection() -> impl IntoView {
     let join = Callback::new(move |profile_id: ProfileId| {
         state.with_value(|state| {
             if let Some(host) = state.active_local_host_id.get_untracked() {
-                let device_view =
-                    state.device_view(&host, super::agents_view::own_sidebar_preferences());
+                let sidebar = match super::agents_view::own_sidebar_preferences() {
+                    Ok(sidebar) => sidebar,
+                    Err(error) => {
+                        super::agents_view::report_lane_storage_error(
+                            state,
+                            format!("Could not join. Pick your lanes in the Agents filters and try again: {error}"),
+                        );
+                        return;
+                    }
+                };
+                let device_view = state.device_view(&host, sidebar);
                 state.profile_command(
                     &host,
                     ProfileCommandPayload::Join {

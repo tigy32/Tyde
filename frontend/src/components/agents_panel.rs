@@ -10,7 +10,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use protocol::{
     AgentAnnotationTarget, AgentGroup, AgentGroupId, AgentGroupsSnapshot, AgentGroupsUpdate,
-    AgentId, AgentOrigin, AgentPinsSnapshot, AgentPinsUpdate, AgentsSidebarPreferences,
+    AgentId, AgentLanes, AgentOrigin, AgentPinsSnapshot, AgentPinsUpdate, AgentsSidebarPreferences,
     AgentsSidebarProjectVisibility, AgentsViewPreferencesUpdate, FrameKind, ProfileViewUpdate,
     ProjectId, SetAgentNamePayload, SidebarFolder, Swarm, SwarmId, SwarmLifecycle,
     SwarmMemberState,
@@ -235,6 +235,7 @@ fn sidebar_to_panel_filters(sidebar: &AgentsSidebarPreferences) -> AgentsPanelFi
         hide_sub_agents: sidebar.hide_sub_agents,
         hide_inactive: sidebar.hide_inactive,
         show_other_projects: effective_show_other_projects(sidebar.project_visibility),
+        hidden_lanes: sidebar.hidden_lanes.clone(),
     }
 }
 
@@ -1798,6 +1799,11 @@ fn sidebar_agents(state: &AppState, filters: &AgentsPanelFilters, query: &str) -
                                 return query.is_empty() || a.name.to_lowercase().contains(query);
                             }
                             !swarm_owned.contains(&agent_ref(a))
+                                && !state.agent_lanes_by_host.with(|hosts| {
+                                    hosts.get(&a.host_id).is_some_and(|lanes| {
+                                        lanes.hides(&filters.hidden_lanes, &a.agent_id)
+                                    })
+                                })
                                 && !a.project_id.as_ref().is_some_and(|project_id| {
                                     hidden_projects
                                         .contains(&(a.host_id.clone(), project_id.clone()))
@@ -2331,6 +2337,38 @@ pub fn AgentsPanel() -> impl IntoView {
         sidebar.always_show_backend_icons = !sidebar.always_show_backend_icons;
         persist_sidebar(&toggle_icons_state, sidebar);
     };
+    let lanes_state = state.clone();
+    // A hidden lane stays listed when no agent uses it, so it can be shown again.
+    let lanes = Memo::new(move |_| {
+        let mut merged = AgentLanes::default();
+        lanes_state.configured_hosts.with(|configured| {
+            lanes_state.agent_lanes_by_host.with(|hosts| {
+                for lanes in configured.iter().filter_map(|host| hosts.get(&host.id)) {
+                    merged.merge_lanes(&lanes.lanes);
+                }
+            })
+        });
+        let hidden = current_filters.get().hidden_lanes;
+        for lane in hidden {
+            if !merged.lanes.contains(&lane) {
+                merged.lanes.push(lane);
+            }
+        }
+        merged.lanes
+    });
+    let lanes_error_state = state.clone();
+    let lanes_error = Memo::new(move |_| {
+        lanes_error_state
+            .agent_lanes_by_host
+            .with(|hosts| hosts.values().find_map(|lanes| lanes.error.clone()))
+    });
+    let lanes_hidden = Memo::new(move |_| !current_filters.get().hidden_lanes.is_empty());
+    let toggle_lane_state = state.clone();
+    let toggle_lane = Callback::new(move |(lane, shown): (String, bool)| {
+        let mut sidebar = untrack(|| toggle_lane_state.effective_agents_sidebar_preferences());
+        sidebar.set_lane_shown(&lane, shown);
+        persist_sidebar(&toggle_lane_state, sidebar);
+    });
     let toolbar_state = state.clone();
     let hidden_state = state.clone();
     let hidden_projects = Memo::new(move |_| {
@@ -2397,7 +2435,7 @@ pub fn AgentsPanel() -> impl IntoView {
                     </svg>
                 </button>
             </div>
-            <details class="agents-filter-menu" on:keydown=move |ev: web_sys::KeyboardEvent| {
+            <details class="agents-filter-menu" class:filter-applied=move || lanes_hidden.get() on:keydown=move |ev: web_sys::KeyboardEvent| {
                 if ev.key() == "Escape" {
                     ev.prevent_default();
                     ev.stop_propagation();
@@ -2451,6 +2489,29 @@ pub fn AgentsPanel() -> impl IntoView {
                             on:change=toggle_backend_icons />
                         <span class="settings-toggle-slider" aria-hidden="true"></span>
                     </label>
+                    <Show when=move || lanes_error.with(Option::is_some) || lanes.with(|lanes| !lanes.is_empty())>
+                        <div class="agents-filter-lanes" role="group" aria-labelledby="agents-filter-lanes-title">
+                            <div class="agents-filter-heading" id="agents-filter-lanes-title">"Lanes"</div>
+                            {move || lanes_error.get().map(|error| view! {
+                                <div class="agents-filter-error" role="alert">{format!("Lanes could not be read: {error}")}</div>
+                            })}
+                            <For each=move || lanes.get() key=|lane| lane.clone() let:lane>
+                                {
+                                    let hidden_name = lane.clone();
+                                    let toggled = lane.clone();
+                                    view! {
+                                        <label class="agents-filter-option settings-toggle">
+                                            <span>{lane.clone()}</span>
+                                            <input type="checkbox" aria-label=lane
+                                                prop:checked=move || current_filters.with(|filters| !filters.hidden_lanes.contains(&hidden_name))
+                                                on:change=move |ev| toggle_lane.run((toggled.clone(), event_target_checked(&ev))) />
+                                            <span class="settings-toggle-slider" aria-hidden="true"></span>
+                                        </label>
+                                    }
+                                }
+                            </For>
+                        </div>
+                    </Show>
                     <For each=move || hidden_projects.get() key=|hidden| hidden.clone() let:hidden>
                         {
                             let (host_id, project_id, name) = hidden;
@@ -13052,6 +13113,110 @@ mod wasm_tests {
             !card_rendered("agent-abc") && !card_rendered("agent-xyz"),
             "Home with other projects hidden lists no project agents"
         );
+    }
+
+    /// Each lane has a switch in the filter menu. Turning one off hides that
+    /// lane's chats in every project and saves the choice on the server.
+    #[wasm_bindgen_test]
+    async fn lane_switches_hide_lanes_across_projects() {
+        let calls = install_send_stub_with_dialog_ok();
+        let container = make_container();
+        let style = web_sys::window()
+            .unwrap()
+            .document()
+            .unwrap()
+            .create_element("style")
+            .unwrap();
+        style.set_text_content(Some(include_str!("../../styles.css")));
+        container.append_child(&style).unwrap();
+        let state = primed_sidebar_state(AgentsSidebarPreferences {
+            hide_sub_agents: false,
+            ..Default::default()
+        });
+        state
+            .configured_hosts
+            .set(vec![configured_host("local", "Local Host")]);
+        state.projects.set(vec![
+            project_info("local", "abc", "ABC Project", 0),
+            project_info("local", "xyz", "XYZ Project", 1),
+        ]);
+        for (id, project, parent) in [
+            ("abc-working", Some("abc"), None),
+            ("abc-done", Some("abc"), None),
+            ("abc-done-helper", Some("abc"), Some("abc-done")),
+            ("xyz-done", Some("xyz"), None),
+            ("loose", None, None),
+        ] {
+            push_agent_with_scope(&state, "local", id, id, true, project, parent);
+        }
+        let lane = |id: &str, lane: &str| (AgentId(id.to_owned()), lane.to_owned());
+        state.agent_lanes_by_host.update(|hosts| {
+            hosts.insert(
+                "local".to_owned(),
+                AgentLanes {
+                    lanes: vec!["In Progress".into(), "Done".into()],
+                    agents: [
+                        lane("abc-working", "In Progress"),
+                        lane("abc-done", "Done"),
+                        lane("abc-done-helper", "Done"),
+                        lane("xyz-done", "Done"),
+                    ]
+                    .into(),
+                    error: None,
+                },
+            );
+        });
+        let _handle = mount_panel(&container, state.clone());
+        for _ in 0..4 {
+            next_tick().await;
+        }
+        let listed = |id: &str| {
+            container
+                .query_selector(&format!("[data-agent-id='{id}'] .agent-card"))
+                .unwrap()
+                .is_some()
+        };
+        assert!(filter_enabled(&container, "In Progress") && filter_enabled(&container, "Done"));
+        assert!(listed("abc-working") && listed("abc-done") && listed("xyz-done"));
+        container
+            .query_selector("details")
+            .unwrap()
+            .expect("filter menu")
+            .set_attribute("open", "")
+            .unwrap();
+        let top = |label: &str| {
+            filter_control(&container, label)
+                .parent_element()
+                .unwrap()
+                .get_bounding_client_rect()
+                .top()
+        };
+        assert!(
+            top("Done") >= top("In Progress") + 24.0,
+            "each lane sits on its own row"
+        );
+
+        filter_control(&container, "Done").click();
+        for _ in 0..4 {
+            next_tick().await;
+        }
+        assert!(!filter_enabled(&container, "Done"));
+        assert!(!listed("abc-done") && !listed("abc-done-helper") && !listed("xyz-done"));
+        assert!(
+            listed("abc-working") && listed("loose"),
+            "other lanes and chats without a board stay"
+        );
+        assert_eq!(
+            last_view_pref_update(&calls)["sidebar"]["hidden_lanes"],
+            serde_json::json!(["Done"])
+        );
+
+        filter_control(&container, "Done").click();
+        for _ in 0..4 {
+            next_tick().await;
+        }
+        assert!(listed("abc-done") && listed("xyz-done"));
+        container.remove();
     }
 
     /// Clicking a selector pins an explicit durable value through the server

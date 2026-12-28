@@ -224,9 +224,13 @@ impl HostHandle {
             BoardReply::Caller(reply) if reply.is_closed() => return,
             BoardReply::Caller(_) => None,
         };
+        let mutation = !matches!(request.command, BoardCommandPayload::Read(_));
         let result = self
             .apply_board_command(request.command, request.caller, subscriber)
             .await;
+        if mutation && result.is_ok() {
+            self.publish_agent_lanes().await;
+        }
         match request.reply {
             BoardReply::Caller(reply) => {
                 let _ = reply.send(result);
@@ -244,6 +248,39 @@ impl HostHandle {
                 }
             }
         }
+    }
+
+    async fn publish_agent_lanes(&self) {
+        let board = self.state.with(|state| state.board.clone()).await;
+        let next = match board.agent_lanes().await {
+            Ok(next) => next,
+            Err(error) => {
+                tracing::error!(%error, "Cannot read agent lanes");
+                protocol::AgentLanes {
+                    error: Some(error),
+                    ..Default::default()
+                }
+            }
+        };
+        let payload = match serde_json::to_value(&next) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::error!(%error, "Cannot encode agent lanes");
+                return;
+            }
+        };
+        self.state
+            .with(move |state| {
+                if state.agent_lanes == next {
+                    return;
+                }
+                state.agent_lanes = next;
+                state.host_streams.retain(|_, subscriber| {
+                    emit_or_queue_host_frame(subscriber, FrameKind::AgentLanes, payload.clone())
+                        .is_ok()
+                });
+            })
+            .await;
     }
 
     async fn apply_board_command(
@@ -454,6 +491,7 @@ pub(super) fn start_live_updates(
                     }
                 }
             }
+            host.publish_agent_lanes().await;
         }
     };
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {

@@ -1844,6 +1844,10 @@ impl Connection {
                     let _: protocol::ProfilesState =
                         envelope.parse_payload().map_err(FrameError::Json)?;
                 }
+                FrameKind::AgentLanes => {
+                    let _: protocol::AgentLanes =
+                        envelope.parse_payload().map_err(FrameError::Json)?;
+                }
                 FrameKind::AgentTydePermissionsChanged => {
                     let _: protocol::AgentTydePermissionsChangedPayload =
                         envelope.parse_payload().map_err(FrameError::Json)?;

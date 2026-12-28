@@ -670,6 +670,9 @@ impl ProtocolValidator {
             FrameKind::ProfilesState => {
                 parse_host_payload::<crate::ProfilesState>(self, envelope, "ProfilesState")
             }
+            FrameKind::AgentLanes => {
+                parse_host_payload::<crate::AgentLanes>(self, envelope, "AgentLanes")
+            }
             FrameKind::ProfileCommand => parse_host_payload::<crate::ProfileCommandPayload>(
                 self, envelope, "ProfileCommand",
             ),

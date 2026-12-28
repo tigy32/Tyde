@@ -117,6 +117,24 @@ impl BoardHandle {
             .map_err(|error| failure(&id, BoardErrorCode::Storage, error))?
     }
 
+    pub(crate) async fn agent_lanes(&self) -> Result<AgentLanes, String> {
+        let board = self.clone();
+        self.store
+            .apply_board(move |db| {
+                let parents = board
+                    .agents
+                    .borrow()
+                    .values()
+                    .filter_map(|entry| {
+                        let start = entry.start.borrow();
+                        Some((start.agent_id.clone(), start.parent_agent_id.clone()?))
+                    })
+                    .collect();
+                agent_lanes(db, board.live_cards()?, &parents)
+            })
+            .await
+    }
+
     pub(crate) async fn settle_card(
         &self,
         start: AgentStartPayload,
@@ -309,6 +327,58 @@ fn lane_of(card: &BoardCard, cards: &[BoardCard]) -> Result<BoardLaneId, String>
         },
     }
 }
+fn agent_lanes(
+    db: &mut Connection,
+    live: Vec<(ProjectId, AgentStartPayload)>,
+    parents: &HashMap<AgentId, AgentId>,
+) -> Result<AgentLanes, String> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    reconcile(&tx, &live)?;
+    let mut projects: HashMap<ProjectId, Vec<AgentStartPayload>> = HashMap::new();
+    for (project, start) in live {
+        projects.entry(project).or_default().push(start);
+    }
+    let mut boards = projects
+        .into_iter()
+        .map(|(project, live)| Ok(visible(read(&tx, &project, live)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    tx.commit().map_err(storage)?;
+    // The most detailed board sets the order that the others fit into.
+    boards.sort_by(|a, b| {
+        (b.lanes.len().cmp(&a.lanes.len())).then_with(|| a.project_id.0.cmp(&b.project_id.0))
+    });
+    let mut result = AgentLanes::default();
+    for board in &boards {
+        result.merge_lanes(board.lanes.iter().map(|lane| &lane.name));
+        for card in &board.cards {
+            let lane_id = lane_of(card, &board.cards)?;
+            let lane = board
+                .lanes
+                .iter()
+                .find(|lane| lane.id == lane_id)
+                .ok_or("board card is in a missing lane")?;
+            result
+                .agents
+                .insert(card.agent_id.clone(), lane.name.clone());
+        }
+    }
+    for agent in parents.keys() {
+        let mut root = agent;
+        for _ in 0..parents.len() {
+            match parents.get(root) {
+                Some(parent) => root = parent,
+                None => break,
+            }
+        }
+        if let Some(lane) = result.agents.get(root).cloned() {
+            result.agents.insert(agent.clone(), lane);
+        }
+    }
+    Ok(result)
+}
+
 fn persist_card(db: &Connection, project: &ProjectId, card: &BoardCard) -> Result<(), String> {
     let mut row = card.clone();
     row.retained = true;

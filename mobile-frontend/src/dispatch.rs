@@ -126,6 +126,7 @@ pub fn prime_host_with_bootstrap_for_tests(
     };
     let mut bootstrap = BootstrapHostPayload {
         profiles: Default::default(),
+        agent_lanes: Default::default(),
         workbench_support: Default::default(),
         self_improvement: Default::default(),
         tychat: Default::default(),
@@ -829,6 +830,15 @@ pub fn dispatch_envelope(state: &AppState, host: &LocalHostId, envelope: Envelop
             Err(error) => {
                 log::error!("failed to parse ProfilesState host={host}: {error}");
                 state.set_command_error(host, format!("Could not read people: {error}"));
+            }
+        },
+        FrameKind::AgentLanes => match envelope.parse_payload::<protocol::AgentLanes>() {
+            Ok(payload) => state.agent_lanes_by_host.update(|hosts| {
+                hosts.insert(host.clone(), payload);
+            }),
+            Err(error) => {
+                log::error!("failed to parse AgentLanes host={host}: {error}");
+                state.set_command_error(host, format!("Could not read lanes: {error}"));
             }
         },
         FrameKind::AgentTydePermissionRequestChanged => {
@@ -3472,6 +3482,9 @@ fn apply_host_bootstrap(
         map.insert(host.clone(), payload.settings);
     });
     state.apply_profiles(host, payload.profiles);
+    state.agent_lanes_by_host.update(|hosts| {
+        hosts.insert(host.clone(), payload.agent_lanes);
+    });
     // mobile-frontend has no mobile_access state of its own (it IS the
     // mobile client) — the field is intentionally unused.
     let _ = payload.mobile_access;
@@ -4902,6 +4915,7 @@ mod wasm_tests {
         };
         let bootstrap = settings_model::HostBootstrapPayload {
             profiles: Default::default(),
+            agent_lanes: Default::default(),
             workbench_support: Default::default(),
             self_improvement: Default::default(),
             tychat: protocol::TychatStatePayload::default(),

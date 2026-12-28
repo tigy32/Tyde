@@ -708,6 +708,7 @@ async fn agents_sidebar_preferences_update_notifies_and_persists_to_bootstrap() 
         show_workbenches: true,
         project_visibility: AgentsSidebarProjectVisibility::CurrentProjectOnly,
         always_show_backend_icons: true,
+        hidden_lanes: vec!["Done".into()],
     };
 
     send_set_agents_view_preferences(
