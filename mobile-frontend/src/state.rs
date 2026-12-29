@@ -1073,6 +1073,9 @@ pub struct AppState {
 
     // Multi-host
     pub paired_hosts: RwSignal<Vec<PairedHostSummary>>,
+    /// Set once the stored hosts are loaded and their connections attached.
+    /// Until then an empty `paired_hosts` means "not known yet".
+    pub hosts_attached: RwSignal<bool>,
     pub connection_statuses: RwSignal<HashMap<LocalHostId, ConnectionStatus>>,
     /// Tracks the `connection_instance_id` of the MQTT connection for which
     /// the frontend last sent Hello.  Used to detect same-connection status
@@ -1568,6 +1571,7 @@ impl AppState {
             active_local_host_id: RwSignal::new(None),
 
             paired_hosts: RwSignal::new(Vec::new()),
+            hosts_attached: RwSignal::new(false),
             connection_statuses: RwSignal::new(HashMap::new()),
             active_connection_instance_ids: RwSignal::new(HashMap::new()),
             host_streams: RwSignal::new(HashMap::new()),

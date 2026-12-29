@@ -894,6 +894,7 @@ async fn install_event_listeners(state: AppState) {
             );
         }
     }
+    state.hosts_attached.set(true);
 }
 
 fn handle_host_line_event(state: &AppState, event: bridge::HostLineEvent) {

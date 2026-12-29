@@ -10,10 +10,15 @@ use mobile_shell_types::native::{
     NativeEndpoint, NativeQuickLaunchCatalog, NativeQuickLaunchHost, NativeQuickLaunchProject,
     NativeQuickLaunchRequest, NativeQuickLaunchResult,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use wasm_bindgen::{JsValue, closure::Closure};
 
-use crate::state::{AppState, ConnectionStatus, LocalHostId};
+use crate::bridge::web::idb;
+use crate::state::{
+    AppState, ConnectionStatus, LocalHostId, PendingSubmission, PendingSubmissionState,
+    SubmissionTarget,
+};
 
 type SpawnOutcome = Result<protocol::AgentId, String>;
 
@@ -41,10 +46,16 @@ pub fn install(state: AppState) {
             return;
         }
     }
-    install_entry_point(state.clone());
-    let catalog = Memo::new(move |_| catalog(&state));
+    let outbox = Outbox(RwSignal::new(HashMap::new()));
+    install_entry_point(state.clone(), outbox);
+    deliver_saved_requests(state.clone(), outbox);
+    // The shell drops the saved projects of any host missing from a catalog,
+    // so nothing is published before the paired hosts are known.
+    let catalog = Memo::new(move |_| state.hosts_attached.get().then(|| catalog(&state)));
     Effect::new(move |_| {
-        let catalog = catalog.get();
+        let Some(catalog) = catalog.get() else {
+            return;
+        };
         leptos::task::spawn_local(async move {
             if let Err(error) =
                 crate::native::call::<_, ()>(NativeEndpoint::QuickLaunchCatalog, &catalog).await
@@ -83,13 +94,13 @@ fn catalog(state: &AppState) -> NativeQuickLaunchCatalog {
     }
 }
 
-fn install_entry_point(state: AppState) {
+fn install_entry_point(state: AppState, outbox: Outbox) {
     let entry = Closure::<dyn Fn(String) -> js_sys::Promise>::new(move |request: String| {
         let state = state.clone();
         wasm_bindgen_futures::future_to_promise(async move {
             let request: NativeQuickLaunchRequest = serde_json::from_str(&request)
                 .map_err(|error| js_sys::Error::new(&format!("Invalid request: {error}")))?;
-            let result = launch(&state, request)
+            let result = launch(&state, outbox, request)
                 .await
                 .map_err(|error| JsValue::from(js_sys::Error::new(&error)))?;
             serde_json::to_string(&result)
@@ -106,37 +117,271 @@ fn install_entry_point(state: AppState) {
     entry.forget();
 }
 
+/// Requests a Shortcut handed over that no host has been sent yet. Each is
+/// stored before anything else happens, so a failed connection, a reload or a
+/// closed app never costs the user a dictated request and its screenshot.
+#[derive(Clone, Copy)]
+struct Outbox(RwSignal<HashMap<String, SavedRequest>>);
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredRequest {
+    request: NativeQuickLaunchRequest,
+    /// Set before the request goes on the wire. A sent request found by a
+    /// later run may have started an agent, so only the user may resend it.
+    sent: bool,
+}
+
+#[derive(Clone)]
+struct SavedRequest {
+    stored: StoredRequest,
+    /// A delivery attempt owns this request.
+    claimed: bool,
+    /// The host stream that already failed to take it; only a newer one is
+    /// worth another automatic attempt.
+    tried: Option<protocol::StreamPath>,
+}
+
+impl Outbox {
+    fn key(id: &str) -> String {
+        format!("{}{id}", idb::SHORTCUT_KEY_PREFIX)
+    }
+
+    async fn store(id: &str, stored: &StoredRequest) -> Result<(), String> {
+        let json = serde_json::to_string(stored).map_err(|error| error.to_string())?;
+        idb::put(idb::STORE_RECOVERY, &Self::key(id), &json)
+            .await
+            .map_err(|error| format!("Could not save the request: {error}"))
+    }
+
+    /// Stores a request, claimed by the caller.
+    async fn save(self, request: NativeQuickLaunchRequest) -> Result<String, String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let stored = StoredRequest {
+            request,
+            sent: false,
+        };
+        Self::store(&id, &stored).await?;
+        self.0.update(|requests| {
+            requests.insert(
+                id.clone(),
+                SavedRequest {
+                    stored,
+                    claimed: true,
+                    tried: None,
+                },
+            );
+        });
+        Ok(id)
+    }
+
+    /// Adds the requests an earlier run of the app left behind.
+    async fn restore(self, state: &AppState) -> Result<(), String> {
+        for key in idb::keys(idb::STORE_RECOVERY).await? {
+            let Some(id) = key.strip_prefix(idb::SHORTCUT_KEY_PREFIX) else {
+                continue;
+            };
+            if self.0.with_untracked(|requests| requests.contains_key(id)) {
+                continue;
+            }
+            let Some(json) = idb::get(idb::STORE_RECOVERY, &key).await? else {
+                continue;
+            };
+            let stored: StoredRequest = serde_json::from_str(&json)
+                .map_err(|_| "A saved Shortcut request could not be read".to_owned())?;
+            let host = LocalHostId(stored.request.host_id.clone());
+            let journaled = state.pending_submissions.with_untracked(|records| {
+                records.values().any(|record| record.human_input_id.0 == id)
+            });
+            if journaled || host_label(state, &host).is_none() {
+                idb::delete(idb::STORE_RECOVERY, &key).await?;
+                continue;
+            }
+            self.0.update(|requests| {
+                requests.insert(
+                    id.to_owned(),
+                    SavedRequest {
+                        stored,
+                        claimed: false,
+                        tried: None,
+                    },
+                );
+            });
+        }
+        Ok(())
+    }
+
+    fn release(self, id: &str, tried: Option<protocol::StreamPath>) {
+        self.0.update(|requests| {
+            if let Some(saved) = requests.get_mut(id) {
+                saved.claimed = false;
+                saved.tried = tried;
+            }
+        });
+    }
+
+    /// Drops a request that has another owner now.
+    async fn remove(self, id: &str) -> Result<(), String> {
+        idb::delete(idb::STORE_RECOVERY, &Self::key(id))
+            .await
+            .map_err(|error| format!("A saved Shortcut request could not be cleared: {error}"))?;
+        self.0.update(|requests| {
+            requests.remove(id);
+        });
+        Ok(())
+    }
+}
+
+fn host_label(state: &AppState, host: &LocalHostId) -> Option<String> {
+    state.paired_hosts.with_untracked(|hosts| {
+        hosts
+            .iter()
+            .find(|paired| paired.local_host_id == *host)
+            .map(|paired| paired.host_label.clone())
+    })
+}
+
+fn report(state: &AppState, message: String) {
+    state
+        .mobile_shell_error
+        .set(Some(crate::state::MobileShellError {
+            code: protocol::MobileAccessErrorCode::TransportFailed,
+            message,
+        }));
+}
+
+/// Starts saved requests once their host is selected and bootstrapped.
+fn deliver_saved_requests(state: AppState, outbox: Outbox) {
+    let restoring = state.clone();
+    leptos::task::spawn_local(async move {
+        let attached = restoring.hosts_attached;
+        until(move || attached.get().then_some(())).await;
+        if let Err(error) = outbox.restore(&restoring).await {
+            report(&restoring, error);
+        }
+    });
+    Effect::new(move |_| {
+        let Some(host) = state.active_local_host_id.get() else {
+            return;
+        };
+        let connected = state
+            .connection_statuses
+            .with(|statuses| statuses.get(&host) == Some(&ConnectionStatus::Connected));
+        if !state.hosts_attached.get()
+            || !connected
+            || !state.host_bootstrap_applied_for_current_stream(&host)
+        {
+            return;
+        }
+        let Some(stream) = state.host_stream_untracked(&host) else {
+            return;
+        };
+        state.host_settings_by_host.track();
+        state.launch_profile_catalog_by_host.track();
+        if crate::actions::default_spawn_backend(&state, &host, None).is_none() {
+            return;
+        }
+        let ready = outbox.0.with(|requests| {
+            requests
+                .iter()
+                .filter(|(_, saved)| {
+                    !saved.claimed
+                        && saved.stored.request.host_id == host.0
+                        && saved.tried.as_ref() != Some(&stream)
+                })
+                .map(|(id, saved)| (id.clone(), saved.stored.clone()))
+                .collect::<Vec<_>>()
+        });
+        for (id, stored) in ready {
+            outbox.0.update(|requests| {
+                if let Some(saved) = requests.get_mut(&id) {
+                    saved.claimed = true;
+                }
+            });
+            let (state, stream) = (state.clone(), stream.clone());
+            leptos::task::spawn_local(async move {
+                if let Err(error) = start(&state, outbox, &id, stored, stream).await {
+                    report(&state, error);
+                }
+            });
+        }
+    });
+}
+
 async fn launch(
     state: &AppState,
+    outbox: Outbox,
     request: NativeQuickLaunchRequest,
 ) -> Result<NativeQuickLaunchResult, String> {
-    let host = LocalHostId(request.host_id);
-    let label = state
-        .paired_hosts
-        .with_untracked(|hosts| {
-            hosts
-                .iter()
-                .find(|paired| paired.local_host_id == host)
-                .map(|paired| paired.host_label.clone())
-        })
-        .ok_or("This host is no longer paired with Tyde")?;
-    let prompt = request.prompt.trim();
-    if prompt.is_empty() {
+    if request.prompt.trim().is_empty() {
         return Err("Say what the agent should do".into());
     }
-    let host_stream = bootstrapped_stream(state, &host, &label).await?;
-    let project = state
-        .projects
-        .with_untracked(|projects| {
-            projects
-                .iter()
-                .find(|info| info.local_host_id == host && info.project.id.0 == request.project_id)
-                .map(|info| info.project.clone())
-        })
-        .ok_or_else(|| format!("That project no longer exists on {label}"))?;
-    let (backend_kind, launch_profile_id) =
+    let host = LocalHostId(request.host_id.clone());
+    let id = outbox.save(request.clone()).await?;
+    let attached = state.hosts_attached;
+    tokio::select! {
+        () = until(move || attached.get().then_some(())) => {}
+        () = crate::app::sleep(CONNECT_WINDOW) => {
+            outbox.release(&id, None);
+            return Err("Tyde is still loading. Your request is saved and will start once it connects.".into());
+        }
+    }
+    let Some(label) = host_label(state, &host) else {
+        outbox.remove(&id).await?;
+        return Err("This host is no longer paired with Tyde".into());
+    };
+    if state.active_local_host_id.get_untracked().as_ref() != Some(&host) {
+        outbox.release(&id, None);
+        return Err(format!(
+            "Your request is saved. Switch to {label} in Tyde to start it."
+        ));
+    }
+    let stream = match bootstrapped_stream(state, &host, &label).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            outbox.release(&id, None);
+            return Err(format!(
+                "{}. Your request is saved and will start once {label} connects.",
+                error.trim_end_matches('.')
+            ));
+        }
+    };
+    let stored = StoredRequest {
+        request,
+        sent: false,
+    };
+    let agent_id = start(state, outbox, &id, stored, stream).await?;
+    Ok(NativeQuickLaunchResult {
+        agent_id: agent_id.0,
+    })
+}
+
+/// Starts a claimed request on a bootstrapped host. On failure the request is
+/// back in the outbox if it was never sent, or in the host's recovery cards if
+/// it needs the user.
+async fn start(
+    state: &AppState,
+    outbox: Outbox,
+    id: &str,
+    mut stored: StoredRequest,
+    host_stream: protocol::StreamPath,
+) -> Result<protocol::AgentId, String> {
+    let request = stored.request.clone();
+    let host = LocalHostId(request.host_id);
+    let label = host_label(state, &host).ok_or("This host is no longer paired with Tyde")?;
+    let project = state.projects.with_untracked(|projects| {
+        projects
+            .iter()
+            .find(|info| info.local_host_id == host && info.project.id.0 == request.project_id)
+            .map(|info| info.project.clone())
+    });
+    let Some((backend_kind, launch_profile_id)) =
         crate::actions::default_spawn_backend(state, &host, None)
-            .ok_or_else(|| format!("{label} has no agent backend enabled"))?;
+    else {
+        outbox.release(id, None);
+        return Err(format!(
+            "{label} has no agent backend enabled. Your request is saved and will start once it does."
+        ));
+    };
     let images = request.image_jpeg_base64.map(|data| {
         vec![protocol::ImageData {
             media_type: "image/jpeg".into(),
@@ -153,14 +398,14 @@ async fn launch(
         name: None,
         custom_agent_id: None,
         parent_agent_id: None,
-        project_id: Some(project.id.clone()),
+        project_id: Some(protocol::ProjectId(request.project_id)),
         params: protocol::SpawnAgentParams::New {
             workspace_roots: project
-                .root_paths()
-                .into_iter()
+                .iter()
+                .flat_map(|project| project.root_paths())
                 .map(|root| root.0)
                 .collect(),
-            prompt: format!("{prompt}\n\n({note})"),
+            prompt: format!("{}\n\n({note})", request.prompt.trim()),
             images,
             backend_kind,
             launch_profile_id,
@@ -169,17 +414,84 @@ async fn launch(
             session_settings: None,
         },
     };
-    let stream = host_stream
-        .spawn_child(uuid::Uuid::new_v4())
-        .map_err(|error| error.to_string())?;
+    let input_id = protocol::HumanInputId(id.to_owned());
+    let unsendable = if stored.sent {
+        Some((
+            PendingSubmissionState::DeliveryUnknown,
+            None,
+            format!("A Shortcut request may not have reached {label}"),
+        ))
+    } else if project.is_none() {
+        let reason = format!("That project no longer exists on {label}");
+        Some((
+            PendingSubmissionState::NotSent,
+            Some(reason.clone()),
+            reason,
+        ))
+    } else {
+        None
+    };
+    if let Some((submission_state, detail, reason)) = unsendable {
+        if let Err(error) = hold_for_user(
+            state,
+            &host,
+            input_id.clone(),
+            payload,
+            submission_state,
+            detail,
+        )
+        .await
+        {
+            // The outbox still holds the only durable copy.
+            forget_submission(state, &input_id);
+            outbox.release(id, Some(host_stream));
+            return Err(format!("{reason}. {error}"));
+        }
+        outbox.remove(id).await?;
+        return Err(format!("{reason}. Your request is saved in Tyde."));
+    }
+    stored.sent = true;
+    if let Err(error) = Outbox::store(id, &stored).await {
+        outbox.release(id, Some(host_stream));
+        return Err(error);
+    }
+    let stream = match host_stream.spawn_child(uuid::Uuid::new_v4()) {
+        Ok(stream) => stream,
+        Err(error) => {
+            outbox.release(id, Some(host_stream));
+            return Err(error.to_string());
+        }
+    };
     let (sender, receiver) = oneshot::channel();
     let key = (host.clone(), stream.clone());
     PENDING_SPAWNS.with(|pending| pending.borrow_mut().insert(key.clone(), sender));
-    let sent =
-        crate::send::send_frame(&host, stream, protocol::FrameKind::SpawnAgent, &payload).await;
+    let sent = crate::send::send_frame_with_custody(
+        &host,
+        stream,
+        protocol::FrameKind::SpawnAgent,
+        &payload,
+        Some(crate::recovery::InputCustody {
+            id: input_id.clone(),
+            origin: None,
+            draft: None,
+        }),
+    )
+    .await;
     if let Err(error) = sent {
         PENDING_SPAWNS.with(|pending| pending.borrow_mut().remove(&key));
-        return Err(format!("Could not send to {label}: {error}"));
+        // A rejected frame never reached the transport, so the outbox keeps
+        // the request and the journal's copy of it would be a second owner.
+        forget_submission(state, &input_id);
+        stored.sent = false;
+        let restored = Outbox::store(id, &stored).await;
+        outbox.release(id, Some(host_stream));
+        restored?;
+        return Err(format!(
+            "Could not send to {label}: {error}. Your request is saved and will start once {label} reconnects."
+        ));
+    }
+    if let Err(error) = outbox.remove(id).await {
+        report(state, error);
     }
     let watched = (state.clone(), host.clone(), host_stream);
     let disconnected = until(move || {
@@ -196,15 +508,81 @@ async fn launch(
         () = disconnected => Err(()),
     };
     PENDING_SPAWNS.with(|pending| pending.borrow_mut().remove(&key));
-    let agent_id =
-        outcome.map_err(|()| format!("{label} disconnected before the agent started"))??;
-    Ok(NativeQuickLaunchResult {
-        agent_id: agent_id.0,
-    })
+    match outcome {
+        Ok(Ok(agent_id)) => Ok(agent_id),
+        Ok(Err(reason)) => {
+            let held = hold_for_user(
+                state,
+                &host,
+                input_id,
+                payload,
+                PendingSubmissionState::NotSent,
+                Some(reason.clone()),
+            )
+            .await;
+            let outcome = match held {
+                Ok(()) => "Your request is saved in Tyde.".to_owned(),
+                Err(error) => error,
+            };
+            Err(format!("{}. {outcome}", reason.trim_end_matches('.')))
+        }
+        Err(()) => Err(format!(
+            "{label} disconnected before confirming the agent. Check Tyde before sending it again."
+        )),
+    }
+}
+
+fn forget_submission(state: &AppState, id: &protocol::HumanInputId) {
+    state.pending_submissions.update(|records| {
+        records.retain(|_, record| record.human_input_id != *id);
+    });
+}
+
+/// Hands a request the host cannot run as asked to the recovery cards, where
+/// the user can edit, resend or discard it. Succeeds once that is durable.
+async fn hold_for_user(
+    state: &AppState,
+    host: &LocalHostId,
+    human_input_id: protocol::HumanInputId,
+    payload: protocol::SpawnAgentPayload,
+    submission_state: PendingSubmissionState,
+    failure_reason: Option<String>,
+) -> Result<(), String> {
+    let protocol::SpawnAgentParams::New { prompt, images, .. } = &payload.params else {
+        return Err("Only a new chat can be held".into());
+    };
+    let (text, images) = (prompt.clone(), images.clone().unwrap_or_default());
+    let next = state
+        .pending_submissions
+        .with_untracked(|records| records.keys().map(|id| id.0 + 1).max().unwrap_or(0));
+    let local_submission_id = crate::bridge::web::reserve_unsent_submission_id(next);
+    let origin = state.mint_submission_origin();
+    state.pending_submissions.update(|records| {
+        records.retain(|_, record| record.human_input_id != human_input_id);
+        records.insert(
+            local_submission_id,
+            PendingSubmission {
+                human_input_id,
+                failure_reason,
+                action: protocol::HumanInputAction::Send,
+                local_submission_id,
+                origin,
+                local_host_id: host.clone(),
+                connection_instance_id: None,
+                spawn_payload: Some(payload),
+                target: SubmissionTarget::NewChat,
+                text,
+                images,
+                tool_response: None,
+                state: submission_state,
+            },
+        );
+    });
+    crate::recovery::commit_current().await
 }
 
 /// Waits for a usable host stream, reconnecting through failures until
-/// [`CONNECT_WINDOW`] closes: the dictated request is lost if this gives up.
+/// [`CONNECT_WINDOW`] closes.
 pub(crate) async fn bootstrapped_stream(
     state: &AppState,
     host: &LocalHostId,
@@ -403,9 +781,30 @@ mod wasm_tests {
         wasm_bindgen_futures::JsFuture::from(promise)
     }
 
+    async fn saved_requests() -> Vec<String> {
+        idb::keys(idb::STORE_RECOVERY)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|key| key.starts_with(idb::SHORTCUT_KEY_PREFIX))
+            .collect()
+    }
+
+    async fn failure(launch: wasm_bindgen_futures::JsFuture) -> Result<String, String> {
+        launch
+            .await
+            .err()
+            .ok_or("The Shortcut must report this failure")?
+            .dyn_into::<js_sys::Error>()
+            .map(|error| String::from(error.message()))
+            .map_err(|_| "The failure is not an Error".into())
+    }
+
     /// The Siri shortcut publishes this host's top-level projects to the
     /// native shell, then starts a background agent in the chosen project
-    /// once the host has bootstrapped, reporting the server's outcome.
+    /// once the host has bootstrapped, reporting the server's outcome. It may
+    /// run before the client knows its hosts, and a request it cannot deliver
+    /// outlives the failure and the app.
     #[wasm_bindgen_test]
     async fn shortcut_starts_agent_in_chosen_project_after_bootstrap() {
         let _sends = crate::bridge::test_capture_sends();
@@ -430,14 +829,14 @@ mod wasm_tests {
         let state = AppState::new();
         let host = LocalHostId("quick-launch-host".into());
         let host_stream = protocol::StreamPath("/host/quick-launch".into());
-        state.paired_hosts.set(vec![PairedHostSummary {
+        let paired = vec![PairedHostSummary {
             local_host_id: host.clone(),
             host_label: "Studio".into(),
             direct_origin: None,
             credential_fingerprint: "fp".into(),
             auto_connect: false,
             last_connected_at_ms: None,
-        }]);
+        }];
         state.host_streams.update(|streams| {
             streams.insert(host.clone(), host_stream.clone());
         });
@@ -481,6 +880,7 @@ mod wasm_tests {
             .dyn_into::<web_sys::HtmlElement>()
             .unwrap();
         let handle = mount_to(container, move || {
+            crate::recovery::begin(&mounted);
             install(mounted);
         });
 
@@ -497,15 +897,23 @@ mod wasm_tests {
                     .map_err(|_| "No quick launch catalog was published".to_owned())
             };
             next_tick().await;
+            let started = launch(serde_json::json!({"host_id": "quick-launch-host",
+                "project_id": "aerospace", "prompt": " the ship clips through the wall ",
+                "image_jpeg_base64": "c2NyZWVu"}));
+            while saved_requests().await.is_empty() {
+                next_tick().await;
+            }
+            check(
+                catalogs.length() == 0,
+                "A cold start must not publish an empty catalog over the saved projects",
+            )?;
+            crate::app::apply_paired_hosts_list(&state, paired.clone());
+            state.hosts_attached.set(true);
+            next_tick().await;
             check(
                 published()?.hosts.len() == 1 && published()?.hosts[0].projects.is_none(),
                 "Projects are unknown until the host bootstraps",
             )?;
-
-            let started = launch(serde_json::json!({"host_id": "quick-launch-host",
-                "project_id": "aerospace", "prompt": " the ship clips through the wall ",
-                "image_jpeg_base64": "c2NyZWVu"}));
-            next_tick().await;
             check(
                 spawn_frames().is_empty(),
                 "Nothing is spawned before the host bootstraps",
@@ -516,7 +924,9 @@ mod wasm_tests {
             state.connection_statuses.update(|statuses| {
                 statuses.insert(host.clone(), ConnectionStatus::Connected);
             });
-            next_tick().await;
+            while spawn_frames().is_empty() {
+                next_tick().await;
+            }
             let catalog = published()?;
             let projects = catalog.hosts[0]
                 .projects
@@ -600,7 +1010,9 @@ mod wasm_tests {
             // suspended: nothing is sent until it answers a liveness probe.
             let rejected = launch(serde_json::json!({"host_id": "quick-launch-host",
                 "project_id": "aerospace", "prompt": "fix the score", "image_jpeg_base64": null}));
-            next_tick().await;
+            while sent_frames(protocol::FrameKind::Heartbeat).is_empty() {
+                next_tick().await;
+            }
             check(
                 spawn_frames().len() == 1,
                 "Nothing is spawned before the host answers the probe",
@@ -669,16 +1081,60 @@ mod wasm_tests {
                 )
                 .unwrap(),
             );
-            let failure = rejected
-                .await
-                .err()
-                .ok_or("A server rejection must fail the shortcut")?;
-            let message = failure
-                .dyn_into::<js_sys::Error>()
-                .map_err(|_| "Rejection is not an Error")?;
             check(
-                String::from(message.message()) == "backend claude is not enabled",
-                "Siri reports the server's reason",
+                failure(rejected).await?
+                    == "backend claude is not enabled. Your request is saved in Tyde.",
+                "Siri reports the server's reason and that nothing was lost",
+            )?;
+            let held = state.surfaced_new_chat_submissions(&host);
+            check(
+                held.len() == 1
+                    && held[0].text.starts_with("fix the score")
+                    && held[0].state_detail() == "backend claude is not enabled",
+                "A refused request waits in the host's recovery cards",
+            )?;
+            check(
+                saved_requests().await.is_empty(),
+                "A request the host answered is never sent again",
+            )?;
+
+            // A deleted project keeps its identity, so a resend fails openly
+            // instead of starting the agent somewhere else.
+            let deleted = launch(serde_json::json!({"host_id": "quick-launch-host",
+                "project_id": "deleted", "prompt": "add a boss", "image_jpeg_base64": null}));
+            while sent_frames(protocol::FrameKind::Heartbeat).len() == 1 {
+                next_tick().await;
+            }
+            let probe: protocol::HeartbeatPayload = sent_frames(protocol::FrameKind::Heartbeat)[1]
+                .parse_payload()
+                .unwrap();
+            crate::dispatch::dispatch_envelope(
+                &state,
+                &host,
+                protocol::Envelope::from_payload(
+                    host_stream.clone(),
+                    protocol::FrameKind::HeartbeatAck,
+                    1,
+                    &probe,
+                )
+                .unwrap(),
+            );
+            check(
+                failure(deleted).await?
+                    == "That project no longer exists on Studio. Your request is saved in Tyde.",
+                "The Shortcut names the missing project",
+            )?;
+            let held = state.surfaced_new_chat_submissions(&host);
+            check(
+                held.len() == 2
+                    && held.iter().any(|record| {
+                        record.text.starts_with("add a boss")
+                            && record.spawn_payload.as_ref().is_some_and(|payload| {
+                                payload.project_id == Some(protocol::ProjectId("deleted".into()))
+                            })
+                    })
+                    && spawn_frames().len() == 2,
+                "A request for a deleted project is held for the user, not started elsewhere",
             )?;
 
             // A probe whose owner requested a replacement hands the Shortcut
@@ -718,11 +1174,126 @@ mod wasm_tests {
                     .with_untracked(|rtts| rtts.contains_key(&host)),
                 "The joined Shortcut does not start a second recovery",
             )?;
+
+            // An unreachable host keeps the request, screenshot included.
+            state.connection_statuses.update(|statuses| {
+                statuses.insert(
+                    host.clone(),
+                    ConnectionStatus::NeedsAction {
+                        code: protocol::MobileAccessErrorCode::UnknownDevice,
+                        message: "repair".into(),
+                    },
+                );
+            });
+            let unreachable = launch(serde_json::json!({"host_id": "quick-launch-host",
+                "project_id": "aerospace", "prompt": "the menu overlaps",
+                "image_jpeg_base64": "bWVudQ=="}));
+            check(
+                failure(unreachable).await?
+                    == "Studio needs attention. Open Tyde to reconnect it. Your request is saved \
+                        and will start once Studio connects.",
+                "The Shortcut says the request was kept",
+            )?;
+            check(
+                spawn_frames().len() == 2 && saved_requests().await.len() == 1,
+                "The undelivered request is stored, not sent",
+            )?;
             Ok(())
         }
         .await;
 
         drop(handle);
+        let result = match result {
+            Ok(()) => {
+                // The app is closed and reopened: a new client over the same
+                // storage sends the request once its host has bootstrapped.
+                // One it was cut off while sending may have started an agent.
+                let interrupted = StoredRequest {
+                    request: NativeQuickLaunchRequest {
+                        host_id: host.0.clone(),
+                        project_id: "aerospace".into(),
+                        prompt: "the score resets".into(),
+                        image_jpeg_base64: None,
+                    },
+                    sent: true,
+                };
+                Outbox::store("interrupted", &interrupted).await.unwrap();
+                let reopened = AppState::new();
+                reopened.projects.set(state.projects.get_untracked());
+                crate::app::apply_paired_hosts_list(&reopened, paired);
+                let mounted = reopened.clone();
+                let container = web_sys::window()
+                    .unwrap()
+                    .document()
+                    .unwrap()
+                    .create_element("div")
+                    .unwrap()
+                    .dyn_into::<web_sys::HtmlElement>()
+                    .unwrap();
+                let handle = mount_to(container, move || {
+                    crate::recovery::begin(&mounted);
+                    install(mounted);
+                });
+                reopened.hosts_attached.set(true);
+                let stream = protocol::StreamPath("/host/quick-launch-reopened".into());
+                reopened.host_streams.update(|streams| {
+                    streams.insert(host.clone(), stream.clone());
+                });
+                reopened.bootstrapped_host_streams.update(|streams| {
+                    streams.insert(host.clone(), stream.clone());
+                });
+                reopened.connection_statuses.update(|statuses| {
+                    statuses.insert(host.clone(), ConnectionStatus::Connected);
+                });
+                // Enabling a backend on the live connection releases it.
+                for _ in 0..5 {
+                    saved_requests().await;
+                    next_tick().await;
+                }
+                let waited = spawn_frames().len() == 2;
+                reopened
+                    .host_settings_by_host
+                    .set(state.host_settings_by_host.get_untracked());
+                while !saved_requests().await.is_empty() || spawn_frames().len() == 2 {
+                    next_tick().await;
+                }
+                let frames = spawn_frames();
+                let payload: protocol::SpawnAgentPayload = frames[2].parse_payload().unwrap();
+                let delivered = match payload.params {
+                    protocol::SpawnAgentParams::New { prompt, images, .. } => {
+                        prompt.starts_with("the menu overlaps\n\n(")
+                            && images.is_some_and(|images| images[0].data == "bWVudQ==")
+                    }
+                    _ => false,
+                };
+                let held = reopened.surfaced_new_chat_submissions(&host);
+                let interrupted_held = held.len() == 1
+                    && held[0].text.starts_with("the score resets")
+                    && held[0].state == PendingSubmissionState::DeliveryUnknown;
+                drop(handle);
+                if waited
+                    && interrupted_held
+                    && frames.len() == 3
+                    && frames[2].stream.spawn_parent().as_ref() == Some(&stream)
+                    && delivered
+                {
+                    Ok(())
+                } else {
+                    Err(
+                        "Reopening must start the unsent request once and hold the interrupted one"
+                            .to_owned(),
+                    )
+                }
+            }
+            failed => failed,
+        };
+        for key in idb::keys(idb::STORE_RECOVERY).await.unwrap() {
+            if key.starts_with(idb::SHORTCUT_KEY_PREFIX)
+                || (key.starts_with(idb::RECOVERY_KEY_PREFIX) && key.contains("quick-launch-host"))
+            {
+                idb::delete(idb::STORE_RECOVERY, &key).await.unwrap();
+            }
+        }
         js_sys::Reflect::delete_property(&window, &"__tydeQuickLaunch".into()).unwrap();
         js_sys::Reflect::delete_property(&window, &"__tydeNativeHost".into()).unwrap();
         assert!(result.is_ok(), "{}", result.unwrap_err());

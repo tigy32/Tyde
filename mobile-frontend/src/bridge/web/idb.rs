@@ -27,6 +27,7 @@ pub const STORE_PSK: &str = "psk";
 // The immutable loader opens schema1. A separate key namespace preserves it.
 pub const STORE_RECOVERY: &str = STORE_HOSTS;
 pub const RECOVERY_KEY_PREFIX: &str = "input-recovery:";
+pub const SHORTCUT_KEY_PREFIX: &str = "shortcut-request:";
 
 fn jserr(value: JsValue) -> String {
     value
