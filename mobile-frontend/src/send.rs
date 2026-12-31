@@ -168,10 +168,7 @@ async fn submit<T: Serialize>(
             kind,
             retained_payload,
             retained_custody,
-            matches!(
-                error,
-                SendFrameError::Rejected(SendRejected::ConnectionClosed)
-            ),
+            error,
         )
         .await;
     }

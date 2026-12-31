@@ -202,6 +202,11 @@ pub fn SessionsView() -> impl IntoView {
                                     spawn_local(async move {
                                         if let Err(e) = resume_session(&state, &host, sid).await {
                                             log::error!("failed to resume session: {e}");
+                                            crate::app::report_shell_error(
+                                                &state,
+                                                protocol::MobileAccessErrorCode::TransportFailed,
+                                                format!("Couldn’t resume the session. {e}"),
+                                            );
                                         }
                                     });
                                 });
@@ -372,7 +377,7 @@ async fn resume_session(
 ) -> Result<(), String> {
     let host_stream = state
         .host_stream_untracked(host_id)
-        .ok_or("no host stream")?;
+        .ok_or("Reconnect to the host and try again.")?;
 
     let active_project = state.active_project.get_untracked();
     let payload = protocol::SpawnAgentPayload {

@@ -39,8 +39,8 @@ pub use service::{
 #[cfg(all(test, target_arch = "wasm32"))]
 pub use connection::{
     TEST_CONNECTION_INSTANCE_ID, TestSendGuard, test_capture_sends, test_clean_sends,
-    test_defer_sends, test_emit_send_outcome, test_reject_sends, test_resolve_next_send,
-    test_send_attempts, test_sent_lines,
+    test_defer_sends, test_emit_send_outcome, test_outgoing_queue, test_reject_sends,
+    test_resolve_next_send, test_send_attempts, test_sent_lines,
 };
 
 // ── Paired-host queries ───────────────────────────────────────────────────

@@ -354,9 +354,11 @@ input, textarea, select {
 .mobile-shell-error-message {
     min-width: 0;
     flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    align-self: center;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-height: min(8rem, 25vh);
+    overflow-y: auto;
     font-size: 13px;
 }
 
@@ -5962,15 +5964,6 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
     margin: var(--space-2) var(--space-3) 0;
 }
 
-[data-native-host] .mobile-shell-error-message {
-    align-self: center;
-    white-space: normal;
-    overflow-wrap: anywhere;
-    text-overflow: clip;
-    max-height: min(8rem, 25vh);
-    overflow-y: auto;
-}
-
 [data-native-host] .error-banner-dismiss {
     min-width: 44px;
     min-height: 44px;
@@ -6177,8 +6170,6 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
 }
 
 [data-native-host] .connection-banner[hidden] { display: none; }
-[data-native-host] .mobile-shell-error-banner { flex-wrap: wrap; }
-[data-native-host] .mobile-shell-error-message { flex: 1 1 16rem; }
 [data-native-host] .connection-banner-action { min-width: 44px; min-height: 44px; }
 
 

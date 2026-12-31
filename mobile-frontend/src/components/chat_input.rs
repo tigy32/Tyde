@@ -2788,7 +2788,13 @@ fn settle_submission(
             // The composer still holds the text — nothing moved, nothing to
             // restore. Say exactly why it did not go.
             composer.announcement.set(String::new());
-            report_send_error(state, error.to_string());
+            let message = match error {
+                SendFrameError::Rejected(crate::bridge::SendRejected::InputCustodyUnavailable(
+                    reason,
+                )) => format!("Message not sent. {reason}"),
+                other => other.to_string(),
+            };
+            report_send_error(state, message);
         }
     }
     composer.finish();

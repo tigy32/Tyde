@@ -228,11 +228,12 @@ async fn write(store: &str, key: &str, value: Option<&str>) -> Result<(), String
         }
     });
     let failed = sender;
+    let aborted = tx.clone();
     let abort = Closure::<dyn FnMut()>::new(move || {
         if let Some(sender) = failed.borrow_mut().take() {
-            let _ = sender.send(Err(
-                "IndexedDB transaction aborted; input was not committed".into(),
-            ));
+            let cause = aborted.error().map(|error| error.name());
+            log::error!("IndexedDB transaction aborted: {cause:?}");
+            let _ = sender.send(Err("Couldn’t save changes on this device".into()));
         }
     });
     tx.set_oncomplete(Some(complete.as_ref().unchecked_ref()));

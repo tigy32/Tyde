@@ -132,6 +132,34 @@ pub fn test_clean_sends() -> TestSendGuard {
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
+pub fn test_outgoing_queue(host: LocalHostId) -> impl FnOnce() -> usize {
+    let guard = test_clean_sends();
+    let (tx, rx) = mpsc::channel(CONNECTION_CHANNEL_CAPACITY);
+    let (control, control_rx) = watch::channel(ConnectionControl::Running);
+    let manager = manager();
+    let active = ActiveConnection {
+        tx,
+        control,
+        actor_instance_id: 0,
+        connection_instance_id: Some(TEST_CONNECTION_INSTANCE_ID),
+        audio_pending: Rc::default(),
+    };
+    let previous = manager
+        .inner
+        .borrow_mut()
+        .active
+        .insert(host.clone(), active);
+    assert!(previous.is_none());
+    move || {
+        let active = manager.inner.borrow_mut().active.remove(&host);
+        assert!(active.is_some());
+        drop(control_rx);
+        drop(guard);
+        rx.len()
+    }
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
 pub fn test_capture_sends() -> TestSendGuard {
     test_send_guard(TestSendBehavior::Capture {
         lines: Vec::new(),

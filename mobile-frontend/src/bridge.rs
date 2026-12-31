@@ -24,12 +24,12 @@ pub struct Accepted {
     pub local_submission_id: LocalSubmissionId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendRejected {
     NotConnected,
     QueueFull,
     ConnectionClosed,
-    InputCustodyUnavailable,
+    InputCustodyUnavailable(String),
 }
 
 impl std::fmt::Display for SendRejected {
@@ -38,9 +38,7 @@ impl std::fmt::Display for SendRejected {
             Self::NotConnected => f.write_str("host is not connected"),
             Self::QueueFull => f.write_str("host outbound queue is full"),
             Self::ConnectionClosed => f.write_str("host connection closed"),
-            Self::InputCustodyUnavailable => {
-                f.write_str("input recovery is unavailable; request was not transmitted")
-            }
+            Self::InputCustodyUnavailable(reason) => f.write_str(reason),
         }
     }
 }

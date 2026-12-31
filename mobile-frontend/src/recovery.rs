@@ -1,6 +1,6 @@
 use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
     rc::Rc,
 };
 
@@ -31,7 +31,7 @@ fn default_compress_images() -> bool {
     true
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Journal {
     version: u32,
     revision: u64,
@@ -55,6 +55,12 @@ struct Journal {
 }
 
 impl Journal {
+    fn key(host: Option<&LocalHostId>) -> Result<String, String> {
+        let owner = serde_json::to_string(&host)
+            .map_err(|_| "Input recovery host key could not be encoded")?;
+        Ok(format!("{}{owner}", idb::RECOVERY_KEY_PREFIX))
+    }
+
     fn capture(state: &AppState, revision: u64) -> Self {
         let host = state.active_local_host_id.get();
         let mut pending = state
@@ -73,7 +79,7 @@ impl Journal {
         Self {
             version: 1,
             revision,
-            host: state.active_local_host_id.get(),
+            host,
             tab: state.active_tab.get(),
             viewing_chat: state.viewing_chat.get(),
             origin: state.chat_origin_tab.get(),
@@ -90,6 +96,13 @@ impl Journal {
             settings: state.draft_session_settings.get(),
             pending,
         }
+    }
+
+    async fn save(&self) -> Result<(), String> {
+        let value = serde_json::to_string(self)
+            .map_err(|_| "Input recovery could not be encoded".to_owned())?;
+        let key = Self::key(self.host.as_ref())?;
+        idb::put(idb::STORE_RECOVERY, &key, &value).await
     }
 
     fn restore(mut self, state: &AppState) -> Result<(), String> {
@@ -171,9 +184,19 @@ impl Journal {
     }
 }
 
-struct Write {
-    journal: Journal,
-    reply: Option<oneshot::Sender<Result<(), String>>>,
+enum Commit {
+    Admission,
+    Snapshot,
+}
+
+type Receipt = (Commit, oneshot::Sender<Result<(), String>>);
+
+enum Write {
+    Save {
+        journal: Rc<Journal>,
+        reply: Option<Receipt>,
+    },
+    Retry,
 }
 
 #[derive(Clone)]
@@ -270,15 +293,20 @@ impl InputCustody {
     }
 }
 
-#[derive(Clone)]
 struct Runtime {
     state: AppState,
     sender: mpsc::UnboundedSender<Write>,
-    revision: Rc<Cell<u64>>,
-    prepared: Rc<RefCell<HashMap<LocalSubmissionId, Option<CapturedDraft>>>>,
+    latest: RefCell<Option<Rc<Journal>>>,
+    prepared: RefCell<HashMap<LocalSubmissionId, Option<CapturedDraft>>>,
 }
 
-thread_local! { static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) }; }
+thread_local! { static RUNTIME: RefCell<Option<Rc<Runtime>>> = const { RefCell::new(None) }; }
+
+fn runtime() -> Result<Rc<Runtime>, String> {
+    RUNTIME
+        .with(|slot| slot.borrow().clone())
+        .ok_or_else(|| "Input recovery is not initialized".into())
+}
 
 fn fail(state: &AppState, message: String) {
     state.recovery_status.set(RecoveryStatus::Failed);
@@ -289,40 +317,48 @@ fn fail(state: &AppState, message: String) {
 }
 
 impl Runtime {
-    fn enqueue(&self, reply: Option<oneshot::Sender<Result<(), String>>>) -> Result<(), String> {
-        let revision = self
-            .revision
-            .get()
-            .checked_add(1)
-            .ok_or("Input recovery revision exhausted")?;
-        self.revision.set(revision);
-        let mut journal = untrack(|| Journal::capture(&self.state, revision));
+    fn enqueue(&self, reply: Option<Receipt>) -> Result<(), String> {
+        let mut latest = self.latest.borrow_mut();
+        let revision = latest.as_ref().map_or(0, |journal| journal.revision);
+        let mut journal = Journal::capture(&self.state, revision);
         // Durable custody moves the captured draft in the same transaction,
         // even while the visible composer is awaiting transport admission.
-        if self.prepared.borrow().values().flatten().any(|draft| {
-            draft.host == journal.host
-                && draft.agent == journal.agent
-                && draft.draft_id == journal.draft_id
-                && draft.edit_id == journal.edit_id
-                && draft.project == journal.project
-                && draft.backend == journal.backend
-                && draft.custom_agent == journal.custom_agent
-                && draft.settings == journal.settings
-                && draft.text == journal.text
-                && draft.compress_images == journal.compress_images
-                && draft.images == journal.images
-        }) {
+        if self
+            .prepared
+            .borrow()
+            .values()
+            .flatten()
+            .any(|draft| draft.matches(&self.state))
+        {
             journal.text.clear();
             journal.images.clear();
         }
+        // Observing an edit already queued for custody must not write it a
+        // second time. Explicit commits still wait for their own transaction.
+        if reply.is_none() && latest.as_deref() == Some(&journal) {
+            return Ok(());
+        }
+        journal.revision = revision
+            .checked_add(1)
+            .ok_or("Input recovery revision exhausted")?;
+        let journal = Rc::new(journal);
+        self.submit(Write::Save {
+            journal: journal.clone(),
+            reply,
+        })?;
+        latest.replace(journal);
+        Ok(())
+    }
+
+    fn submit(&self, write: Write) -> Result<(), String> {
         self.sender
-            .send(Write { journal, reply })
+            .send(write)
             .map_err(|_| "Input recovery writer is unavailable".into())
     }
 
-    async fn commit(&self) -> Result<(), String> {
+    async fn commit(&self, kind: Commit) -> Result<(), String> {
         let (sender, receiver) = oneshot::channel();
-        self.enqueue(Some(sender))?;
+        untrack(|| self.enqueue(Some((kind, sender))))?;
         receiver
             .await
             .map_err(|_| "Input recovery transaction completion was lost".to_owned())?
@@ -337,38 +373,92 @@ pub fn begin(state: &AppState) {
     let runtime = Runtime {
         state: state.clone(),
         sender,
-        revision: Rc::new(Cell::new(0)),
-        prepared: Rc::new(RefCell::new(HashMap::new())),
+        latest: RefCell::default(),
+        prepared: RefCell::default(),
     };
     RUNTIME.with(|slot| {
-        *slot.borrow_mut() = Some(runtime);
+        *slot.borrow_mut() = Some(Rc::new(runtime));
     });
     let writer_state = state.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        let mut committed = 0;
-        while let Some(write) = receiver.recv().await {
-            let result: Result<(), String> = async {
-                if write.journal.revision <= committed {
-                    return Err("Input recovery writes arrived out of order".into());
+        let mut failed = HashMap::<Option<LocalHostId>, Option<Rc<Journal>>>::new();
+        let mut queued = VecDeque::new();
+        while let Some(write) = if queued.is_empty() {
+            receiver.recv().await
+        } else {
+            queued.pop_front()
+        } {
+            let alert = writer_state.mobile_shell_error.try_get_untracked();
+            match write {
+                Write::Retry => {
+                    // Resolve the outstanding saves here, not at tap time. A
+                    // previous Retry may already have committed some or all.
+                    if failed.is_empty() {
+                        continue;
+                    }
+                    let pending = failed.values().flatten().cloned().collect::<Vec<_>>();
+                    for journal in pending {
+                        if let Err(error) = journal.save().await {
+                            fail(&writer_state, error);
+                        } else {
+                            failed.remove(&journal.host);
+                        }
+                    }
                 }
-                let value = serde_json::to_string(&write.journal)
-                    .map_err(|_| "Input recovery could not be encoded".to_owned())?;
-                let key = format!(
-                    "{}{}",
-                    idb::RECOVERY_KEY_PREFIX,
-                    serde_json::to_string(&write.journal.host)
-                        .map_err(|_| "Input recovery host key could not be encoded".to_owned())?
-                );
-                idb::put(idb::STORE_RECOVERY, &key, &value).await?;
-                committed = write.journal.revision;
-                Ok(())
+                Write::Save { journal, reply } => {
+                    let owner = &journal.host;
+                    // Keep tracking edits and withdrawals while storage is
+                    // suspended, even if the user moves to another host.
+                    if reply.is_none()
+                        && let Some(pending) = failed.get_mut(owner)
+                    {
+                        *pending = Some(journal);
+                        continue;
+                    }
+                    let result = journal.save().await;
+                    if let Err(error) = &result {
+                        queued.extend(std::iter::from_fn(|| receiver.try_recv().ok()));
+                        let same_host = |next: &Write| matches!(next, Write::Save { journal, .. } if &journal.host == owner);
+                        if reply.is_none() && queued.iter().any(same_host) {
+                            log::warn!("Superseded mobile autosave failed");
+                            continue;
+                        }
+                        fail(&writer_state, error.clone());
+                        if matches!(reply, Some((Commit::Admission, _))) {
+                            // Only the post-rollback observation may be retried.
+                            // A queued Retry must never persist an unsent request.
+                            failed.insert(owner.clone(), None);
+                            queued.retain_mut(|next| {
+                                if !same_host(next) {
+                                    return true;
+                                }
+                                if let Write::Save { reply, .. } = next
+                                    && let Some((_, reply)) = reply.take()
+                                {
+                                    let _ = reply.send(Err(error.clone()));
+                                }
+                                false
+                            });
+                        } else {
+                            failed.insert(owner.clone(), Some(journal));
+                        }
+                    } else {
+                        failed.remove(owner);
+                    }
+                    if let Some((_, reply)) = reply {
+                        let _ = reply.send(result);
+                    }
+                }
             }
-            .await;
-            if let Err(error) = &result {
-                fail(&writer_state, error.clone());
-            }
-            if let Some(reply) = write.reply {
-                let _ = reply.send(result);
+            if failed.is_empty()
+                && writer_state.recovery_status.try_get_untracked() == Some(RecoveryStatus::Failed)
+            {
+                batch(|| {
+                    writer_state.recovery_status.set(RecoveryStatus::Ready);
+                    if writer_state.mobile_shell_error.try_get_untracked() == alert {
+                        writer_state.mobile_shell_error.set(None);
+                    }
+                });
             }
         }
     });
@@ -387,9 +477,7 @@ pub fn begin(state: &AppState) {
 }
 
 pub async fn restore(state: &AppState) -> Result<(), String> {
-    let runtime = RUNTIME
-        .with(|slot| slot.borrow().clone())
-        .ok_or("Input recovery is not initialized")?;
+    let runtime = runtime()?;
     let selection = state.active_local_host_id.get_untracked();
     let hosts = crate::bridge::list_paired_hosts().await?;
     let known = hosts
@@ -406,20 +494,15 @@ pub async fn restore(state: &AppState) -> Result<(), String> {
             idb::delete(idb::STORE_RECOVERY, &key).await?;
         }
     }
-    let key = format!(
-        "{}{}",
-        idb::RECOVERY_KEY_PREFIX,
-        serde_json::to_string(&selection)
-            .map_err(|_| "Input recovery host key could not be encoded")?
-    );
+    let key = Journal::key(selection.as_ref())?;
     if let Some(value) = idb::get(idb::STORE_RECOVERY, &key).await? {
         let journal: Journal = serde_json::from_str(&value)
             .map_err(|_| "Input recovery journal could not be decoded")?;
         if journal.host != selection {
             return Err("Input recovery belongs to a different host".into());
         }
-        runtime.revision.set(journal.revision);
-        journal.restore(state)?;
+        journal.clone().restore(state)?;
+        runtime.latest.replace(Some(Rc::new(journal)));
     }
     state.recovery_status.set(RecoveryStatus::Ready);
     Ok(())
@@ -428,11 +511,12 @@ pub async fn restore(state: &AppState) -> Result<(), String> {
 pub fn observe(state: &AppState) {
     let state = state.clone();
     Effect::new(move |_| {
-        if state.recovery_status.get() != RecoveryStatus::Ready {
+        if !matches!(
+            state.recovery_status.get(),
+            RecoveryStatus::Ready | RecoveryStatus::Failed
+        ) {
             return;
         }
-        // Read tracked user-owned values, never connection status or transcript.
-        let _ = Journal::capture(&state, 0);
         let runtime = RUNTIME.with(|slot| slot.borrow().clone());
         if let Some(runtime) = runtime
             && let Err(error) = runtime.enqueue(None)
@@ -452,8 +536,8 @@ pub async fn prepare_transport(
         return Ok(());
     };
     let result: Result<(), String> = async {
-        let envelope: protocol::Envelope = serde_json::from_str(line)
-            .map_err(|_| "Input custody frame could not be decoded".to_owned())?;
+        let envelope: protocol::Envelope =
+            serde_json::from_str(line).map_err(|_| "Couldn’t read the request".to_owned())?;
         let requested_input_id = custody.as_ref().map(|input| input.id.clone());
         let (human_input_id, action, target, input, spawn_payload) = match envelope.kind {
             protocol::FrameKind::SendMessage
@@ -462,7 +546,7 @@ pub async fn prepare_transport(
                 let (id, action, input) = if envelope.kind == protocol::FrameKind::HumanInput {
                     let payload = envelope
                         .parse_payload::<protocol::HumanInputPayload>()
-                        .map_err(|_| "Input custody payload is invalid")?;
+                        .map_err(|_| "Couldn’t read the message")?;
                     (payload.id, payload.action, payload.input)
                 } else {
                     (
@@ -476,7 +560,7 @@ pub async fn prepare_transport(
                         },
                         envelope
                             .parse_payload::<protocol::SendMessagePayload>()
-                            .map_err(|_| "Input custody payload is invalid")?,
+                            .map_err(|_| "Couldn’t read the message")?,
                     )
                 };
                 let owners = runtime.state.agents.with_untracked(|agents| {
@@ -489,9 +573,7 @@ pub async fn prepare_transport(
                         .collect::<Vec<_>>()
                 });
                 let [owner] = owners.as_slice() else {
-                    return Err(
-                        "Input custody requires the exact current agent stream owner".into(),
-                    );
+                    return Err("Reopen the chat and try again.".into());
                 };
                 (
                     id,
@@ -504,7 +586,7 @@ pub async fn prepare_transport(
             protocol::FrameKind::SpawnAgent => {
                 let payload = envelope
                     .parse_payload::<protocol::SpawnAgentPayload>()
-                    .map_err(|_| "New-chat custody payload is invalid")?;
+                    .map_err(|_| "Couldn’t read the chat request")?;
                 let (message, images) = match &payload.params {
                     protocol::SpawnAgentParams::New { prompt, images, .. }
                     | protocol::SpawnAgentParams::Fork { prompt, images, .. } => {
@@ -515,7 +597,9 @@ pub async fn prepare_transport(
                     }
                 };
                 (
-                    requested_input_id.unwrap_or_else(|| protocol::HumanInputId(uuid::Uuid::new_v4().to_string())),
+                    requested_input_id.unwrap_or_else(|| {
+                        protocol::HumanInputId(uuid::Uuid::new_v4().to_string())
+                    }),
                     protocol::HumanInputAction::Send,
                     SubmissionTarget::NewChat,
                     protocol::SendMessagePayload {
@@ -530,27 +614,31 @@ pub async fn prepare_transport(
             _ => return Ok(()),
         };
         if runtime.state.active_local_host_id.get_untracked().as_ref() != Some(host) {
-            return Err("The selected host changed; this request was not transmitted".into());
+            return Err("The selected host changed. Check the host and try again.".into());
         }
         if runtime.state.recovery_status.get_untracked() != RecoveryStatus::Ready {
-            return Err("Input recovery is unavailable; this request was not transmitted".into());
+            return Err("Draft saving is unavailable.".into());
         }
         if !runtime.state.can_hold_submission_untracked(host) {
-            return Err("Input recovery is full; resolve held requests before sending".into());
+            return Err(
+                "Too many requests are unresolved. Review them before sending more.".into(),
+            );
         }
-        let origin = custody.as_ref().and_then(|input| input.origin).or_else(|| runtime
-            .state
-            .pending_submissions
-            .with_untracked(|records| {
-                records
-                    .values()
-                    .find(|record| {
-                        record.local_host_id == *host
-                            && record.human_input_id == human_input_id
-                            && record.target == target
-                    })
-                    .map(|record| record.origin)
-            }))
+        let origin = custody
+            .as_ref()
+            .and_then(|input| input.origin)
+            .or_else(|| {
+                runtime.state.pending_submissions.with_untracked(|records| {
+                    records
+                        .values()
+                        .find(|record| {
+                            record.local_host_id == *host
+                                && record.human_input_id == human_input_id
+                                && record.target == target
+                        })
+                        .map(|record| record.origin)
+                })
+            })
             .unwrap_or_else(|| runtime.state.mint_submission_origin());
         let record = PendingSubmission {
             human_input_id,
@@ -570,20 +658,35 @@ pub async fn prepare_transport(
         let captured = custody.and_then(|input| input.draft);
         if let Some(draft) = &captured {
             let images = draft.wire_images()?;
-            if draft.host.as_ref() != Some(host) || draft.target != record.target || draft.text.trim() != record.text || images != record.images {
-                return Err("Input custody does not match the originating draft".into());
+            if draft.host.as_ref() != Some(host)
+                || draft.target != record.target
+                || draft.text.trim() != record.text
+                || images != record.images
+            {
+                return Err("The draft changed. Check it and try again.".into());
             }
             if let Some(payload) = &record.spawn_payload {
                 let matches = match &payload.params {
-                    protocol::SpawnAgentParams::Fork { from_session_id, .. } => draft.source_session.as_ref() == Some(from_session_id),
-                    protocol::SpawnAgentParams::New { backend_kind, session_settings, .. } => draft.agent.is_none()
-                        && draft.backend.is_none_or(|backend| backend == *backend_kind)
-                        && draft.project.as_ref().map(|project| &project.project_id) == payload.project_id.as_ref()
-                        && draft.custom_agent == payload.custom_agent_id
-                        && draft.settings == session_settings.clone().unwrap_or_default(),
+                    protocol::SpawnAgentParams::Fork {
+                        from_session_id, ..
+                    } => draft.source_session.as_ref() == Some(from_session_id),
+                    protocol::SpawnAgentParams::New {
+                        backend_kind,
+                        session_settings,
+                        ..
+                    } => {
+                        draft.agent.is_none()
+                            && draft.backend.is_none_or(|backend| backend == *backend_kind)
+                            && draft.project.as_ref().map(|project| &project.project_id)
+                                == payload.project_id.as_ref()
+                            && draft.custom_agent == payload.custom_agent_id
+                            && draft.settings == session_settings.clone().unwrap_or_default()
+                    }
                     protocol::SpawnAgentParams::Resume { .. } => false,
                 };
-                if !matches { return Err("The originating draft's launch settings changed; request was not transmitted".into()); }
+                if !matches {
+                    return Err("Chat settings changed. Check them and try again.".into());
+                }
             }
         }
         runtime
@@ -593,7 +696,7 @@ pub async fn prepare_transport(
         runtime.state.pending_submissions.update(|records| {
             records.insert(accepted.local_submission_id, record);
         });
-        if let Err(error) = runtime.commit().await {
+        if let Err(error) = runtime.commit(Commit::Admission).await {
             runtime.state.pending_submissions.update(|records| {
                 records.remove(&accepted.local_submission_id);
             });
@@ -606,13 +709,7 @@ pub async fn prepare_transport(
         Ok(())
     }
     .await;
-    result.map_err(|message| {
-        runtime.state.mobile_shell_error.set(Some(MobileShellError {
-            code: protocol::MobileAccessErrorCode::StoreLoadFailed,
-            message,
-        }));
-        SendRejected::InputCustodyUnavailable
-    })
+    result.map_err(SendRejected::InputCustodyUnavailable)
 }
 
 pub async fn retain_rejected_input(
@@ -620,7 +717,7 @@ pub async fn retain_rejected_input(
     kind: protocol::FrameKind,
     payload: serde_json::Value,
     custody: Option<InputCustody>,
-    uncertain: bool,
+    error: &crate::send::SendFrameError,
 ) {
     let Some(runtime) = RUNTIME.with(|slot| slot.borrow().clone()) else {
         return;
@@ -677,6 +774,12 @@ pub async fn retain_rejected_input(
         .with_untracked(|records| records.keys().map(|id| id.0 + 1).max().unwrap_or(0));
     let local_submission_id = crate::bridge::web::reserve_unsent_submission_id(minimum);
     crate::bridge::web::reserve_recovered_submission_ids(local_submission_id.0 + 1);
+    let (state, failure_reason) = match error {
+        crate::send::SendFrameError::Rejected(SendRejected::ConnectionClosed) => {
+            (PendingSubmissionState::DeliveryUnknown, None)
+        }
+        _ => (PendingSubmissionState::NotSent, Some(error.to_string())),
+    };
     runtime.state.pending_submissions.update(|records| {
         records.insert(
             local_submission_id,
@@ -687,21 +790,17 @@ pub async fn retain_rejected_input(
                 local_submission_id,
                 connection_instance_id: None,
                 spawn_payload,
-                failure_reason: None,
+                failure_reason,
                 action,
                 target: draft.target,
                 text: draft.text.trim().to_owned(),
                 images,
                 tool_response: None,
-                state: if uncertain {
-                    PendingSubmissionState::DeliveryUnknown
-                } else {
-                    PendingSubmissionState::NotSent
-                },
+                state,
             },
         );
     });
-    if let Err(error) = runtime.commit().await {
+    if let Err(error) = runtime.commit(Commit::Snapshot).await {
         fail(&runtime.state, error);
     }
 }
@@ -829,7 +928,7 @@ pub async fn reject_prepared(accepted: Accepted) {
                     });
                 }
             });
-            if let Err(error) = runtime.commit().await {
+            if let Err(error) = runtime.commit(Commit::Snapshot).await {
                 fail(&runtime.state, error);
             }
         }
@@ -841,30 +940,21 @@ pub fn report_restore_failure(state: &AppState, error: String) {
     state.recovery_status.set(RecoveryStatus::RestoreFailed);
 }
 
-pub fn report_write_failure(state: &AppState, error: String) {
-    fail(state, error);
-}
-
 pub async fn retry(state: &AppState) {
     match state.recovery_status.get_untracked() {
         RecoveryStatus::RestoreFailed => {
             state.recovery_status.set(RecoveryStatus::Loading);
             crate::app::restore_native_document(state.clone()).await;
         }
-        RecoveryStatus::Failed => match commit_current().await {
-            Ok(()) => batch(|| {
-                state.recovery_status.set(RecoveryStatus::Ready);
-                state.mobile_shell_error.set(None);
-            }),
-            Err(error) => fail(state, error),
-        },
+        RecoveryStatus::Failed => {
+            if let Err(error) = runtime().and_then(|runtime| runtime.submit(Write::Retry)) {
+                fail(state, error);
+            }
+        }
         _ => {}
     }
 }
 
 pub async fn commit_current() -> Result<(), String> {
-    let runtime = RUNTIME
-        .with(|slot| slot.borrow().clone())
-        .ok_or("Input recovery is not initialized")?;
-    runtime.commit().await
+    runtime()?.commit(Commit::Snapshot).await
 }

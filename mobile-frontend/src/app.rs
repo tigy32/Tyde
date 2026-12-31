@@ -761,7 +761,7 @@ fn apply_boot_auth_without_pending(state: &AppState, auth: MobileServiceAuthStat
     }
 }
 
-fn report_shell_error(state: &AppState, code: MobileAccessErrorCode, message: String) {
+pub(crate) fn report_shell_error(state: &AppState, code: MobileAccessErrorCode, message: String) {
     state
         .mobile_shell_error
         .set(Some(MobileShellError { code, message }));
@@ -2572,6 +2572,157 @@ mod wasm_tests {
         assert!(result.is_ok(), "{}", result.unwrap_err());
     }
 
+    async fn exercise_native_autosave(
+        root: &HtmlElement,
+        input: &web_sys::HtmlTextAreaElement,
+    ) -> Result<(), String> {
+        let flow = js_sys::Function::new_with_args(
+            "root,input",
+            r#"return (async () => {
+                const key = 'input-recovery:"native-baseline-host"';
+                const request = req => new Promise((resolve, reject) => {
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                });
+                const db = await request(indexedDB.open('tyde-mobile'));
+                const read = async () => JSON.parse(await request(
+                    db.transaction('paired_hosts').objectStore('paired_hosts').get(key)
+                ));
+                const navigate = detail => window.dispatchEvent(new CustomEvent('tyde-native-intent', {detail}));
+                const edit = text => {
+                    input.value = text;
+                    input.dispatchEvent(new Event('input', {bubbles:true}));
+                };
+                const retry = () => root.querySelector('[data-mobile-test=recovery-retry]');
+                const saved = Promise.withResolvers(), failed = Promise.withResolvers(), retried = Promise.withResolvers();
+                const sessions = Promise.withResolvers(), rejected = Promise.withResolvers(), retained = Promise.withResolvers();
+                const held = Promise.withResolvers(), edited = Promise.withResolvers();
+                const interrupted = Promise.withResolvers(), corrected = Promise.withResolvers();
+                let saves = 0, retries = 0, admissions = 0, failedRetention = false;
+                const observer = new MutationObserver(() => {
+                    if (!retry()) return;
+                    failed.resolve();
+                    if (failedRetention && root.querySelector('[role=alert]')?.textContent.includes('Message not sent'))
+                        interrupted.resolve();
+                    if (admissions && !root.querySelector('[data-mobile-test=session-resume]:disabled'))
+                        rejected.resolve();
+                });
+                observer.observe(root, {childList:true, subtree:true, characterData:true, attributes:true, attributeFilter:['disabled']});
+                const put = IDBObjectStore.prototype.put;
+                try {
+                    IDBObjectStore.prototype.put = function(value, k) {
+                        const req = Reflect.apply(put, this, arguments);
+                        if (k !== key) return req;
+                        const {text, tab, pending} = JSON.parse(value), tx = this.transaction;
+                        if (pending.length && tab === 'Agents') {
+                            if (!text) req.onsuccess = () => {
+                                edit(pending.length === 1 ? 'Next draft' : 'Later edit');
+                                tx.abort();
+                            };
+                            else if (text === 'Later edit' && !failedRetention) req.onsuccess = () => {
+                                failedRetention = true;
+                                edit('Newest edit');
+                                tx.abort();
+                            };
+                            else if (text === 'Baseline paired draft') tx.addEventListener('complete', edited.resolve);
+                            else tx.addEventListener('complete', pending.length === 1 ? held.resolve : corrected.resolve);
+                        } else if (pending.length) {
+                            if (++admissions > 1) rejected.reject(Error('Replayed a failed admission'));
+                            else req.onsuccess = () => {
+                                if (!root.querySelectorAll('[data-mobile-test=session-resume]')[1].disabled)
+                                    rejected.reject(Error('Both Resume actions must overlap'));
+                                tx.abort();
+                            };
+                        } else if (tab === 'Sessions') {
+                            tx.addEventListener('complete', admissions ? retained.resolve : sessions.resolve);
+                        } else if (text === 'First edit') {
+                            req.onsuccess = () => { edit('Newer edit'); tx.abort(); };
+                        } else if (text === 'Newer edit') {
+                            saves++;
+                            tx.addEventListener('complete', saved.resolve);
+                        } else if (text === 'Interrupted edit') {
+                            req.onsuccess = () => tx.abort();
+                        } else if (text === 'Baseline paired draft') {
+                            retries++;
+                            tx.addEventListener('complete', retried.resolve);
+                        }
+                        return req;
+                    };
+                    edit('First edit');
+                    await Promise.race([saved.promise, failed.promise]);
+                    if (retry() || (await read()).text !== 'Newer edit')
+                        throw Error('The newer draft must autosave without a stale Retry alert');
+                    navigate('background');
+                    navigate('agents');
+                    await read();
+                    edit('Interrupted edit');
+                    await failed.promise;
+                    if (saves !== 1) throw Error('Background or tab reselection rewrote the saved draft');
+                    if (retry().textContent !== 'Retry save'
+                        || input.value !== 'Interrupted edit' || (await read()).text !== 'Newer edit'
+                        || !root.querySelector('[role=alert]').textContent.includes('Couldn’t save changes on this device'))
+                        throw Error('Retry must explain a real failure and preserve both drafts');
+                    edit('Baseline paired draft');
+                    retry().click();
+                    retry().click();
+                    await retried.promise;
+                    if ((await read()).text !== input.value || retry())
+                        throw Error('Retry must save the visible draft and clear the alert');
+
+                    navigate('sessions');
+                    await sessions.promise;
+                    if (retries !== 1) throw Error('Overlapping retries must save the latest edit once');
+                    const buttons = root.querySelectorAll('[data-mobile-test=session-resume]');
+                    if (buttons.length !== 2) throw Error('Both sessions must be resumable');
+                    buttons.forEach(button => button.click());
+                    await rejected.promise;
+                    if ((await read()).pending.length || !root.querySelector('[role=alert]').textContent.includes('Couldn’t resume'))
+                        throw Error('Both unsent requests must be rejected before reaching storage or transport');
+                    retry().click();
+                    await retained.promise;
+                    const journal = await read();
+                    if (retry() || journal.pending.length || journal.text !== 'Baseline paired draft')
+                        throw Error('Retry must retain the draft without restoring unsent requests as uncertain');
+
+                    navigate('agents');
+                    await read();
+                    root.querySelector('[data-mobile-test=chat-send]').click();
+                    await held.promise;
+                    const afterSend = await read();
+                    const card = root.querySelector('[data-mobile-test=pending-submission]');
+                    if (retry() || afterSend.text !== 'Next draft' || afterSend.pending.length !== 1
+                        || afterSend.pending[0].state !== 'NotSent' || afterSend.pending[0].text !== 'Baseline paired draft'
+                        || !card?.textContent.includes('Couldn’t save') || !root.querySelector('[role=alert]').textContent.includes('Message not sent'))
+                        throw Error('Keeping a rejected message with a newer draft must resolve the save alert, not blame the connection');
+                    root.querySelector('[data-mobile-test=mobile-shell-error-dismiss]').click();
+                    root.querySelector('[data-mobile-test=chat-send]').click();
+                    await interrupted.promise;
+                    retry().click();
+                    await corrected.promise;
+                    const latest = await read();
+                    if (retry() || latest.text !== 'Newest edit' || latest.text !== input.value
+                        || latest.pending.length !== 2 || latest.pending[1].text !== 'Next draft'
+                        || latest.pending.some(item => item.state !== 'NotSent'))
+                        throw Error('Retry after an interrupted recovery save must keep both unsent messages and the newest edit');
+                    edit('Baseline paired draft');
+                    await edited.promise;
+                    if ((await read()).text !== input.value) throw Error('Autosave must resume without another Retry');
+                } finally {
+                    observer.disconnect();
+                    IDBObjectStore.prototype.put = put;
+                    db.close();
+                }
+            })()"#,
+        );
+        let done = flow
+            .call2(&wasm_bindgen::JsValue::NULL, root, input)
+            .unwrap();
+        wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(done))
+            .await
+            .map_err(|error| format!("Native autosave: {error:?}"))?;
+        Ok(())
+    }
+
     #[wasm_bindgen_test]
     async fn native_tabs_retain_mounted_draft_selection_and_search_without_web_navigation() {
         use mobile_shell_types::native::{NATIVE_BRIDGE_VERSION, NativeIntent};
@@ -4352,10 +4503,14 @@ mod wasm_tests {
             // Exercise the supported baseline consumer sequentially, never as a
             // second live AppState/editor alongside the Back1 workspace.
             js_sys::Reflect::delete_property(&native, &"backSurfaceVersion".into()).unwrap();
+            let host = LocalHostId("native-baseline-host".into());
+            let outgoing = bridge::web::test_outgoing_queue(host.clone());
             let baseline = AppState::new();
             let baseline_view = baseline.clone();
             let baseline_container = make_container();
             let baseline_handle = mount_to(baseline_container.clone(), move || {
+                crate::recovery::begin(&baseline_view);
+                crate::recovery::observe(&baseline_view);
                 provide_context(baseline_view);
                 view! { <AppSurface /> }
             });
@@ -4364,12 +4519,21 @@ mod wasm_tests {
                 baseline
                     .paired_hosts
                     .set(vec![fixture_host("native-baseline-host", "Baseline host")]);
+                baseline.host_streams.update(|streams| {
+                    streams.insert(host.clone(), make_host_stream());
+                });
+                baseline.sessions.set(vec![
+                    fixture_session(&host, "one"),
+                    fixture_session(&host, "two"),
+                ]);
+                baseline.active_local_host_id.set(Some(host));
                 baseline
-                    .active_local_host_id
-                    .set(Some(LocalHostId("native-baseline-host".into())));
+                    .draft_backend_override
+                    .set(Some(protocol::BackendKind::Claude));
                 baseline.app_mode.set(AppMode::Workspace);
                 baseline.active_tab.set(MobileTab::Agents);
                 baseline.show_chat();
+                crate::recovery::restore(&baseline).await?;
                 next_tick().await;
                 let input = baseline_container
                     .query_selector("[data-mobile-test='chat-input']")
@@ -4377,10 +4541,7 @@ mod wasm_tests {
                     .ok_or("Baseline platform must render its ordinary editor")?
                     .dyn_into::<web_sys::HtmlTextAreaElement>()
                     .map_err(|_| "Missing baseline editor")?;
-                input.set_value("Baseline paired draft");
-                input
-                    .dispatch_event(&web_sys::Event::new("input").unwrap())
-                    .unwrap();
+                exercise_native_autosave(&baseline_container, &input).await?;
                 input.set_selection_range(2, 7).unwrap();
                 next_tick().await;
                 let values = js_sys::Array::from(
@@ -4422,6 +4583,9 @@ mod wasm_tests {
             .await;
             drop(baseline_handle);
             baseline_container.remove();
+            if outgoing() != 0 && result.is_ok() {
+                result = Err("Interrupted submissions must not reach the host".into());
+            }
         }
         PAGE_HIDDEN_SINCE_MS.with(|hidden| hidden.set(None));
         js_sys::Reflect::delete_property(&window, &"__tydeNativeHost".into()).unwrap();

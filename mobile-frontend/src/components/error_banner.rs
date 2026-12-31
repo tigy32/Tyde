@@ -18,7 +18,11 @@ pub fn MobileShellErrorBanner() -> impl IntoView {
                 let message = err.message.clone();
                 let dismiss_state = state.clone();
                 let retry_state = state.clone();
-                let retry = matches!(state.recovery_status.get(), crate::recovery::RecoveryStatus::Failed | crate::recovery::RecoveryStatus::RestoreFailed);
+                let retry = match state.recovery_status.get() {
+                    crate::recovery::RecoveryStatus::Failed => Some("Retry save"),
+                    crate::recovery::RecoveryStatus::RestoreFailed => Some("Retry restore"),
+                    _ => None,
+                };
                 view! {
                     <div
                         class="mobile-shell-error-banner"
@@ -30,14 +34,14 @@ pub fn MobileShellErrorBanner() -> impl IntoView {
                             <span class="mobile-shell-error-code">{code_label.clone()}</span>
                         })}
                         <span class="mobile-shell-error-message">{message}</span>
-                        {retry.then(move || view! {
+                        {retry.map(move |label| view! {
                             <button type="button" style="min-width:44px;min-height:44px" data-mobile-test="recovery-retry"
                                 on:click=move |_| {
                                     let state = retry_state.clone();
                                     wasm_bindgen_futures::spawn_local(async move { crate::recovery::retry(&state).await; });
-                                }>"Retry"</button>
+                                }>{label}</button>
                         })}
-                        {(!retry).then(move || view! {
+                        {retry.is_none().then(move || view! {
                         <button
                             type="button"
                             class="error-banner-dismiss"

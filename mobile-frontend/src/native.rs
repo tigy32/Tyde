@@ -487,17 +487,7 @@ pub(crate) fn handle_intent(state: &AppState, intent: NativeIntent) {
             }
         }
         NativeIntent::Foreground => crate::app::page_foreground(state.clone()),
-        NativeIntent::Background => {
-            crate::app::page_background();
-            if state.recovery_status.get_untracked() == crate::recovery::RecoveryStatus::Ready {
-                let state = state.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    if let Err(error) = crate::recovery::commit_current().await {
-                        crate::recovery::report_write_failure(&state, error);
-                    }
-                });
-            }
-        }
+        NativeIntent::Background => crate::app::page_background(),
         NativeIntent::SendActions => state.chat_send_menu_open.set(true),
         NativeIntent::RenameAgent | NativeIntent::SessionSettings | NativeIntent::CloseAgent => {
             state.native_chat_action.set(Some(intent));
