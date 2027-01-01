@@ -42,6 +42,7 @@ fn region(root: &web_sys::HtmlElement, selector: &str) -> Result<web_sys::Elemen
 fn bind_regions(
     root: &web_sys::HtmlElement,
     mounted: &RefCell<Option<MountedShell>>,
+    resuming: bool,
 ) -> Result<(), JsValue> {
     let active_root = if crate::native::is_native()
         && root.query_selector(".native-workspace")?.is_some()
@@ -62,15 +63,14 @@ fn bind_regions(
         .query_selector(":scope > .shell-flow")?
         .ok_or_else(|| JsValue::from_str("Mobile shell missing content flow"))?;
     let regions = [header, content, bottom];
-    if mounted
-        .borrow()
-        .as_ref()
-        .is_some_and(|shell| shell.regions == regions)
+    if !resuming
+        && mounted
+            .borrow()
+            .as_ref()
+            .is_some_and(|shell| shell.regions == regions)
     {
         return Ok(());
     }
-    // Navigation replaces regions; keyboard changes never replace their DOM.
-    mounted.borrow_mut().take();
     for (element, class) in regions
         .iter()
         .zip(["tws-header", "tws-content", "tws-bottom"])
@@ -92,6 +92,8 @@ fn bind_regions(
     // A focus retained across background lets iOS standalone WebKit return
     // with keyboard geometry for a keyboard that is no longer shown.
     js_sys::Reflect::set(&options, &"endEditingOnHidden".into(), &true.into())?;
+    // Only one handle may own a document. Prepare the new binding first.
+    mounted.borrow_mut().take();
     let handle = attach_shell(root, &options)?;
     log::debug!(
         "Shared mobile shell attached to mounted regions; followEnd=false endEditingOnHidden=true"
@@ -277,7 +279,7 @@ pub fn install(root: NodeRef<leptos::html::Div>) {
                         message: "Native surface geometry could not synchronize".into(),
                     }));
             }
-            if let Err(error) = bind_regions(&target, &owner) {
+            if let Err(error) = bind_regions(&target, &owner, false) {
                 log::error!("Shared mobile shell could not bind regions: {error:?}");
             }
         });
@@ -344,8 +346,44 @@ pub fn install(root: NodeRef<leptos::html::Div>) {
             style_observer
                 .observe_with_options(&document, &style_options)
                 .expect("observe mobile shell stylesheets");
+            if crate::native::is_native() {
+                // Hidden editing ends synchronously, but the shell's keyboard
+                // dismissal can still be waiting on a suspended animation frame.
+                let owner = mounted.clone();
+                let target = root.clone();
+                let page = document.clone();
+                let state = expect_context::<crate::state::AppState>();
+                let resume = Closure::<dyn FnMut()>::new(move || {
+                    if !page.hidden()
+                        && let Err(error) = bind_regions(&target, &owner, true)
+                    {
+                        log::error!("Shared mobile shell could not resume: {error:?}");
+                        crate::app::report_shell_error(
+                            &state,
+                            protocol::MobileAccessErrorCode::Internal,
+                            "Couldn’t resize the screen after waking.".into(),
+                        );
+                    }
+                });
+                document
+                    .add_event_listener_with_callback(
+                        "visibilitychange",
+                        resume.as_ref().unchecked_ref(),
+                    )
+                    .expect("observe native shell visibility");
+                let held = send_wrapper::SendWrapper::new((document, resume));
+                on_cleanup(move || {
+                    let (document, resume) = held.take();
+                    document
+                        .remove_event_listener_with_callback(
+                            "visibilitychange",
+                            resume.as_ref().unchecked_ref(),
+                        )
+                        .expect("stop observing native shell visibility");
+                });
+            }
         }
-        if let Err(error) = bind_regions(&root, &mounted) {
+        if let Err(error) = bind_regions(&root, &mounted, false) {
             log::error!("Shared mobile shell could not mount: {error:?}");
         }
         let held = send_wrapper::SendWrapper::new((

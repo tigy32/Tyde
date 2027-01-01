@@ -4507,7 +4507,7 @@ mod wasm_tests {
             let outgoing = bridge::web::test_outgoing_queue(host.clone());
             let baseline = AppState::new();
             let baseline_view = baseline.clone();
-            let baseline_container = make_container();
+            let (frame, baseline_container) = mobile_frame(382, 562);
             let baseline_handle = mount_to(baseline_container.clone(), move || {
                 crate::recovery::begin(&baseline_view);
                 crate::recovery::observe(&baseline_view);
@@ -4578,11 +4578,61 @@ mod wasm_tests {
                             .into(),
                     );
                 }
-                Ok(())
+                // UIKit can resize the web view while rendering is suspended.
+                // Read the retained list on wake, before any animation callback.
+                let list = baseline_container
+                    .query_selector(".agents-view .view-body")
+                    .unwrap()
+                    .ok_or("Missing native Agents list")?;
+                let window = frame.content_window().unwrap();
+                let wake = |width, height| -> Result<(), String> {
+                    resize_frame(&frame, width, height);
+                    let viewport = frame.get_bounding_client_rect();
+                    set_frame_hidden(&window, false);
+                    let bounds = list.get_bounding_client_rect();
+                    if bounds.left() != 0.0
+                        || bounds.width() != viewport.width()
+                        || bounds.bottom() != viewport.height()
+                    {
+                        return Err(format!(
+                            "Agents must fill {width}×{height} on wake: width={}, bottom={}",
+                            bounds.width(),
+                            bounds.bottom()
+                        ));
+                    }
+                    Ok(())
+                };
+                let focus = |selector: &str| -> Result<(), String> {
+                    let control = baseline_container
+                        .query_selector(selector)
+                        .unwrap()
+                        .ok_or_else(|| format!("Missing {selector}"))?;
+                    control.unchecked_ref::<HtmlElement>().focus().unwrap();
+                    if !control.matches(":focus").unwrap() {
+                        return Err(format!("Could not focus {selector}"));
+                    }
+                    Ok(())
+                };
+                focus("[data-mobile-test='agents-filter-toggle']")?;
+                set_frame_hidden(&window, true);
+                // WebKit can still report the cover-to-inner offset on wake.
+                let left = viewport_reading(&window, "offsetLeft", 287);
+                let top = viewport_reading(&window, "offsetTop", 224);
+                wake(669, 786)?;
+                drop((left, top));
+                focus("[data-mobile-test='agents-search']")?;
+                let keyboard = viewport_reading(&window, "height", 451);
+                render_shell(&frame).await;
+                if list.get_bounding_client_rect().bottom() != 451.0 {
+                    return Err("Filter agents must fit above the open keyboard".into());
+                }
+                set_frame_hidden(&window, true);
+                drop(keyboard);
+                wake(382, 562)
             }
             .await;
             drop(baseline_handle);
-            baseline_container.remove();
+            frame.remove();
             if outgoing() != 0 && result.is_ok() {
                 result = Err("Interrupted submissions must not reach the host".into());
             }
@@ -5901,33 +5951,82 @@ mod wasm_tests {
         }
     }
 
-    #[wasm_bindgen_test]
-    async fn one_chat_mount_preserves_transcript_and_composer_draft() {
+    fn resize_frame(frame: &web_sys::HtmlIFrameElement, width: i32, height: i32) {
+        frame
+            .set_attribute(
+                "style",
+                &format!("width:{width}px;height:{height}px;border:0"),
+            )
+            .unwrap();
+    }
+
+    fn set_frame_hidden(window: &web_sys::Window, hidden: bool) {
+        js_sys::Function::new_with_args(
+            "w,hidden",
+            r#"
+            for (const key of ['hidden', 'visibilityState']) delete w.document[key];
+            if (hidden) {
+                Object.defineProperty(w.document, 'hidden', {configurable:true, value:true});
+                Object.defineProperty(w.document, 'visibilityState', {configurable:true, value:'hidden'});
+            }
+            w.document.dispatchEvent(new w.Event('visibilitychange'));
+        "#,
+        )
+        .call2(&wasm_bindgen::JsValue::NULL, window, &hidden.into())
+        .unwrap();
+    }
+
+    fn viewport_reading(window: &web_sys::Window, key: &str, value: i32) -> BrowserOverride {
+        BrowserOverride(
+            js_sys::Function::new_with_args(
+                "w,key,value",
+                r#"
+                const viewport = w.visualViewport;
+                const saved = Object.getOwnPropertyDescriptor(viewport, key);
+                Object.defineProperty(viewport, key, {configurable:true, value});
+                viewport.dispatchEvent(new w.Event('resize'));
+                return () => {
+                    if (saved) Object.defineProperty(viewport, key, saved);
+                    else delete viewport[key];
+                    viewport.dispatchEvent(new w.Event('resize'));
+                };
+            "#,
+            )
+            .call3(
+                &wasm_bindgen::JsValue::NULL,
+                window,
+                &key.into(),
+                &value.into(),
+            )
+            .unwrap(),
+        )
+    }
+
+    async fn render_shell(frame: &web_sys::HtmlIFrameElement) {
+        next_tick().await;
+        for _ in 0..2 {
+            let rendered = js_sys::Promise::new(&mut |resolve, _reject| {
+                frame
+                    .content_window()
+                    .unwrap()
+                    .request_animation_frame(&resolve)
+                    .unwrap();
+            });
+            wasm_bindgen_futures::JsFuture::from(rendered)
+                .await
+                .unwrap();
+        }
+    }
+
+    fn mobile_frame(width: i32, height: i32) -> (web_sys::HtmlIFrameElement, HtmlElement) {
         let document = web_sys::window().unwrap().document().unwrap();
         let frame = document
             .create_element("iframe")
             .unwrap()
             .dyn_into::<web_sys::HtmlIFrameElement>()
             .unwrap();
-        frame
-            .set_attribute("style", "width:393px;height:852px;border:0")
-            .unwrap();
+        resize_frame(&frame, width, height);
         document.body().unwrap().append_child(&frame).unwrap();
-        async fn render_shell(frame: &web_sys::HtmlIFrameElement) {
-            next_tick().await;
-            for _ in 0..2 {
-                let rendered = js_sys::Promise::new(&mut |resolve, _reject| {
-                    frame
-                        .content_window()
-                        .unwrap()
-                        .request_animation_frame(&resolve)
-                        .unwrap();
-                });
-                wasm_bindgen_futures::JsFuture::from(rendered)
-                    .await
-                    .unwrap();
-            }
-        }
         let frame_document = frame.content_document().unwrap();
         let style = frame_document.create_element("style").unwrap();
         style.set_text_content(Some(concat!(
@@ -5945,6 +6044,13 @@ mod wasm_tests {
             .unwrap()
             .append_child(&container)
             .unwrap();
+        (frame, container)
+    }
+
+    #[wasm_bindgen_test]
+    async fn one_chat_mount_preserves_transcript_and_composer_draft() {
+        let (frame, container) = mobile_frame(393, 852);
+        let frame_document = frame.content_document().unwrap();
         let host = LocalHostId("composer-host".to_owned());
         let agent_id = protocol::AgentId("composer-agent".to_owned());
         let agent_ref = crate::state::AgentRef {
@@ -6274,12 +6380,7 @@ mod wasm_tests {
         scroller.set_scroll_top(scroller.scroll_height());
         render_shell(&frame).await;
         for (width, height) in [(951, 585), (382, 580), (669, 867), (385, 571), (393, 852)] {
-            frame
-                .set_attribute(
-                    "style",
-                    &format!("width:{width}px;height:{height}px;border:0"),
-                )
-                .unwrap();
+            resize_frame(&frame, width, height);
             render_shell(&frame).await;
             assert!(
                 (scroller.scroll_height() - scroller.client_height() - scroller.scroll_top()).abs()
@@ -6323,12 +6424,7 @@ mod wasm_tests {
             (385, 571),
             (393, 852),
         ] {
-            frame
-                .set_attribute(
-                    "style",
-                    &format!("width:{width}px;height:{height}px;border:0"),
-                )
-                .unwrap();
+            resize_frame(&frame, width, height);
             render_shell(&frame).await;
             let current = container
                 .query_selector("[data-mobile-test='chat-input']")
@@ -6423,22 +6519,9 @@ mod wasm_tests {
         // Background ends owned editing; return keeps the draft and selection
         // and waits for a tap instead of refocusing.
         assert!(!frame_document.hidden());
-        let set_hidden = js_sys::Function::new_with_args(
-            "w,hidden",
-            r#"
-            for (const key of ['hidden', 'visibilityState']) delete w.document[key];
-            if (hidden) {
-                Object.defineProperty(w.document, 'hidden', {configurable:true, value:true});
-                Object.defineProperty(w.document, 'visibilityState', {configurable:true, value:'hidden'});
-            }
-            w.document.dispatchEvent(new w.Event('visibilitychange'));
-        "#,
-        );
         let frame_window = frame.content_window().unwrap();
         for hidden in [true, false] {
-            set_hidden
-                .call2(&wasm_bindgen::JsValue::NULL, &frame_window, &hidden.into())
-                .unwrap();
+            set_frame_hidden(&frame_window, hidden);
             render_shell(&frame).await;
             assert_eq!(frame_document.hidden(), hidden);
             assert!(
@@ -6454,24 +6537,7 @@ mod wasm_tests {
         }
         // iOS can report a stale contracted viewport with no keyboard after a
         // foreign-keyboard round trip; unfocused, it must not strand the shell.
-        let contract_viewport = js_sys::Function::new_with_args(
-            "w",
-            r#"
-            const saved = Object.getOwnPropertyDescriptor(w.visualViewport, 'height');
-            Object.defineProperty(w.visualViewport, 'height', {configurable:true, value:492});
-            w.visualViewport.dispatchEvent(new w.Event('resize'));
-            return () => {
-                if (saved) Object.defineProperty(w.visualViewport, 'height', saved);
-                else delete w.visualViewport.height;
-                w.visualViewport.dispatchEvent(new w.Event('resize'));
-            };
-        "#,
-        );
-        let stale_contraction = BrowserOverride(
-            contract_viewport
-                .call1(&wasm_bindgen::JsValue::NULL, &frame_window)
-                .unwrap(),
-        );
+        let stale_contraction = viewport_reading(&frame_window, "height", 492);
         render_shell(&frame).await;
         assert_eq!(frame_window.visual_viewport().unwrap().height(), 492.0);
         assert!(
@@ -6941,12 +7007,7 @@ mod wasm_tests {
             safe_area.set_text_content(Some(&format!(
                 ".mobile-app {{ --tws-safe-bottom: 0px; --tws-safe-left: {safe}px; --tws-safe-right: {safe}px; }}"
             )));
-            frame
-                .set_attribute(
-                    "style",
-                    &format!("width:{width}px;height:{height}px;border:0"),
-                )
-                .unwrap();
+            resize_frame(&frame, width, height);
             render_shell(&frame).await;
             assert!(
                 options.get_bounding_client_rect().bottom()
@@ -7018,9 +7079,7 @@ mod wasm_tests {
                 "introduction remains scroll-reachable"
             );
         }
-        frame
-            .set_attribute("style", "width:393px;height:852px;border:0")
-            .unwrap();
+        resize_frame(&frame, 393, 852);
         state.active_agent.set(Some(crate::state::ActiveAgentRef {
             local_host_id: agent_ref.local_host_id.clone(),
             agent_id: agent_ref.agent_id.clone(),
@@ -7041,11 +7100,7 @@ mod wasm_tests {
                 .unwrap()
                 .is_some()
         );
-        let stale_contraction = BrowserOverride(
-            contract_viewport
-                .call1(&wasm_bindgen::JsValue::NULL, &frame_window)
-                .unwrap(),
-        );
+        let stale_contraction = viewport_reading(&frame_window, "height", 492);
         let heading = container
             .query_selector(".home-hero-host")
             .unwrap()
@@ -7136,12 +7191,7 @@ mod wasm_tests {
             assert_eq!(style.get_property_value("background-color").unwrap(), fill);
         }
         for (width, height) in [(669, 867), (1024, 768), (385, 571), (669, 867)] {
-            frame
-                .set_attribute(
-                    "style",
-                    &format!("width:{width}px;height:{height}px;border:0"),
-                )
-                .unwrap();
+            resize_frame(&frame, width, height);
             render_shell(&frame).await;
             assert!(
                 theme_control.is_same_node(
@@ -7177,33 +7227,11 @@ mod wasm_tests {
                 "wide navigation stays a compact dock"
             );
         }
-        frame
-            .set_attribute("style", "width:594px;height:368px;border:0")
-            .unwrap();
+        resize_frame(&frame, 594, 368);
         safe_area.set_text_content(Some(
             ".mobile-app { --tws-safe-top: 20px; --tws-safe-bottom: 21px; --tws-safe-left: 62px; --tws-safe-right: 47px; }",
         ));
-        let sheet_viewport = BrowserOverride(
-            js_sys::Function::new_with_args(
-                "w",
-                r#"
-                const viewport = w.visualViewport;
-                const saved = Object.getOwnPropertyDescriptor(viewport, 'height');
-                Object.defineProperty(viewport, 'height', {configurable:true, value:180});
-                viewport.dispatchEvent(new w.Event('resize'));
-                return () => {
-                    if (saved) Object.defineProperty(viewport, 'height', saved);
-                    else delete viewport.height;
-                    viewport.dispatchEvent(new w.Event('resize'));
-                };
-            "#,
-            )
-            .call1(
-                &wasm_bindgen::JsValue::NULL,
-                &frame.content_window().unwrap(),
-            )
-            .unwrap(),
-        );
+        let sheet_viewport = viewport_reading(&frame_window, "height", 180);
         for session_settings in [false, true] {
             state.project_picker_open.set(!session_settings);
             state.session_settings_open.set(session_settings);
@@ -7228,9 +7256,7 @@ mod wasm_tests {
         drop(sheet_viewport);
         state.session_settings_open.set(false);
         safe_area.set_text_content(Some(".mobile-app { --tws-safe-bottom: 0px; }"));
-        frame
-            .set_attribute("style", "width:852px;height:130px;border:0")
-            .unwrap();
+        resize_frame(&frame, 852, 130);
         render_shell(&frame).await;
         let nav = container
             .query_selector("[data-mobile-test='bottom-nav']")
@@ -7241,9 +7267,7 @@ mod wasm_tests {
             0.0,
             "compact shell covers tabs rather than competing with content"
         );
-        frame
-            .set_attribute("style", "width:393px;height:852px;border:0")
-            .unwrap();
+        resize_frame(&frame, 393, 852);
         render_shell(&frame).await;
         assert!(
             nav.get_bounding_client_rect().height() >= 44.0,

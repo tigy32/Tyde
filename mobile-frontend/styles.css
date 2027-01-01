@@ -5945,7 +5945,7 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
     min-height: 44px;
 }
 
-/* UIKit reserves system bars; the shared shell alone measures the inner viewport. */
+/* UIKit reserves the system bars outside the web view. */
 .mobile-app[data-native-host] {
     --tws-safe-top: 0px;
     --tws-safe-bottom: 0px;
@@ -5953,6 +5953,15 @@ button.mobile-swarm-member { width: 100%; min-height: 44px; border-left: 0; bord
     --tws-safe-right: 0px;
     --safe-area-top: 0px;
     --safe-area-bottom: 0px;
+}
+
+/* The web view can resize while animation frames are suspended. Fill it
+   directly, leaving editing and keyboard dismissal to the shared shell. */
+.mobile-app[data-native-host]:not(:has(:read-write:focus), [data-tws-keyboard]) {
+    position: absolute;
+    inset: 0;
+    width: auto;
+    height: auto;
 }
 
 [data-native-host] .mobile-shell-error-banner {

@@ -113,8 +113,10 @@ binding/caller, so it remains inactive and measured browser geometry stays the
 sole viewport path. Tyde enables the optional hidden-editing policy described
 below.
 
-`mobile-frontend/src/shell.rs` attaches one document owner after mounting and
-rebinds only when navigation replaces its header, scroller, or bottom region.
+`mobile-frontend/src/shell.rs` attaches one document owner after mounting.
+In a browser or PWA it rebinds only when navigation replaces the header,
+scroller or bottom region. The [native host](37-native-ios-host.md) also
+renews that binding when the document becomes visible.
 Component cleanup disconnects the navigation observer and destroys the owner.
 Keyboard changes never remount the textarea. The shared textarea helper owns
 composer sizing; programmatic draft updates synchronize the native field before

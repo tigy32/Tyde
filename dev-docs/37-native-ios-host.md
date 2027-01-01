@@ -410,9 +410,13 @@ connection retry behavior or server status. Same-host draft retention remains
 covered by the existing Hosts/Back and tab flows.
 
 UIKit lays out the WKWebView within the selected controller's system safe-area
-layout guide. The shared `@tyggs/web-shell` remains the sole inner viewport and
-keyboard owner. Native CSS clears already-consumed safe-area tokens; there is
-no native keyboard-overlap observer, viewport controller or copied shell fork.
+layout guide. Native CSS clears already-consumed safe-area tokens and fills
+the document at rest: UIKit can resize it while WebKit suspends animation
+frames, leaving the last measured size on the first visible layout. The shared
+`@tyggs/web-shell` alone measures the visual viewport for editing and keyboard
+dismissal. When the document becomes visible, the native client reattaches
+that owner to the retained DOM so the previous keyboard's geometry expires
+before the next frame. This neither navigates nor recovers connections.
 Native Home's status row uses the existing spacing token between the unchanged
 indicator and text; its theme sizes and browser/PWA layout remain unchanged.
 Native host-picker and pairing content share onboarding's bounded32rem column,
